@@ -1,0 +1,10 @@
+[Unit]
+Description=Mount AstroApp USB partition %I
+BindsTo=dev-%i.device
+After=dev-%i.device
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/astroapp-usb-mount mount %I
+ExecStop=/usr/local/libexec/astroapp-usb-mount unmount %I

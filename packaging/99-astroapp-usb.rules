@@ -1,0 +1,1 @@
+ACTION=="add", SUBSYSTEM=="block", ENV{DEVTYPE}=="partition", ENV{ID_BUS}=="usb", ENV{ID_FS_TYPE}=="vfat|exfat|ntfs|ext4", TAG+="systemd", ENV{SYSTEMD_WANTS}+="astroapp-usb@%k.service"

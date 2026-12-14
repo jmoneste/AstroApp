@@ -1,0 +1,35 @@
+#!/usr/bin/python3
+"""Unmount a single USB filesystem selected by its current mount ID."""
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+
+def fail(message):
+    sys.exit(message)
+
+
+def decode(value):
+    return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), value)
+
+
+mount_id = sys.stdin.readline(4098).rstrip("\n")
+entries = [line.split() for line in Path("/proc/self/mountinfo").read_text().splitlines()]
+selected = next((entry for entry in entries if f"{entry[0]}:{decode(entry[4])}" == mount_id), None)
+if not selected:
+    fail("The selected USB volume is no longer mounted")
+target = Path(decode(selected[4]))
+sys_block = Path("/sys/dev/block", selected[2]).resolve()
+if (not sys_block.exists() or not any(re.fullmatch(r"usb[0-9]+", part) for part in sys_block.parts)
+        or not any(base in target.parents for base in (Path("/media"), Path("/mnt"), Path("/run/media")))):
+    fail("Only USB volumes mounted under /media, /mnt or /run/media can be ejected")
+disk = sys_block.parent if (sys_block / "partition").exists() else sys_block
+for entry in entries:
+    if entry[0] == selected[0]:
+        continue
+    other = Path("/sys/dev/block", entry[2]).resolve()
+    if other.is_relative_to(disk) or Path(decode(entry[4])).is_relative_to(target):
+        fail("Another filesystem from this drive or beneath this mount is still mounted")
+result = subprocess.run(["/usr/bin/umount", "--no-canonicalize", "--", str(target)], check=False)
+sys.exit(result.returncode)

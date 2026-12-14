@@ -1,0 +1,61 @@
+import {useEffect,useState} from 'react';
+import {mountRequest} from './mount-plan';
+import {cameraName,useRigDevices} from './rig-state';
+
+type Api=<T>(path:string,init?:RequestInit)=>Promise<T>;
+type Target={ra:number;dec:number;name:string};
+type Server={id:number;name:string};
+
+export function FramingPointing({api,servers,target,canOperate,visible,reset}:{
+  api:Api;servers:Server[];target:Target|null;canOperate:boolean;visible:boolean;reset:number;
+}) {
+  const [camera,setCamera]=useState('');
+  const [centered,setCentered]=useState<Target|null>(null);
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState('');
+  const [status,setStatus]=useState('');
+  const server=servers[0]?.id;
+
+  const {rig,mount,ready,cameras}=useRigDevices(api,server,visible);
+  const currentCamera=cameras.find(item=>String(item.DeviceNumber)===camera)||
+    cameras.find(item=>String(item.DeviceNumber)===rig.slots.main)||cameras[0];
+  useEffect(()=>{setCentered(null);setError('');setStatus('')},[reset]);
+
+  const sameTarget=centered?.name===target?.name;
+  const moved=!!(sameTarget&&centered&&target&&(centered.ra!==target.ra||centered.dec!==target.dec));
+
+  async function act(){
+    if(!target||!currentCamera||!server||!ready)return;
+    setError('');setStatus('');
+    try{
+      const config=mountRequest(mount);
+      setBusy(true);
+      await api('/api/acquisition/mount/center-frame',{method:'PUT',body:JSON.stringify({
+        mount:config,target:{ra:target.ra,dec:target.dec},camera_server:server,camera:currentCamera.DeviceNumber,
+      })});
+      setCentered(target);
+      setStatus('Center verified within '+mount.tolerance+' arcseconds.');
+    }catch(e){setError(e instanceof Error?e.message:String(e))}
+    finally{setBusy(false)}
+  }
+  return <section className="panel" hidden={!target&&!busy}>
+    <h2>Point the mount</h2>
+    <p className="muted">Use the current framing center. AstroApp slews, plate-solves an exposure, and corrects the pointing until it reaches the configured tolerance.</p>
+    {rig.side&&<p className="muted">Choose a camera to measure the center. Slewing moves the entire rig. Adjust the other cameras mechanically if their centers differ.</p>}
+    {moved&&<p role="status">Frame center moved. Recenter to point at the updated coordinates.</p>}
+    <form onSubmit={e=>{e.preventDefault();void act()}}>
+      {rig.side&&<label>Plate-solving camera<select required value={currentCamera?.DeviceNumber??''} onChange={e=>setCamera(e.target.value)}>
+        <option value="">Choose a connected camera</option>
+        {cameras.map(item=><option key={item.DeviceNumber} value={item.DeviceNumber}>{cameraName(rig,item)}</option>)}
+      </select></label>}
+      {(!ready||!currentCamera)&&<p className="muted">Connect and assign the mount and main camera in Profile management.</p>}
+      <div className="row">
+        <button disabled={!target||!currentCamera||!ready||busy||!canOperate}>{busy?'Slewing and centering…':sameTarget?'Recenter':'GoTo and center'}</button>
+        {busy&&<button type="button" className="danger" onClick={()=>void api('/api/acquisition/mount/abort',{method:'POST'})
+          .then(()=>setStatus('Abort requested.')).catch(e=>setError(e.message))}>Abort centering</button>}
+      </div>
+    </form>
+    {status&&!moved&&<p role="status">{status}</p>}
+    {error&&<p className="error-box" role="alert">{error}</p>}
+  </section>;
+}

@@ -1,0 +1,1069 @@
+"""Server-owned INDI guiding session with calibrated, bounded corrections."""
+import asyncio
+import hashlib
+import io
+import uuid
+from dataclasses import dataclass
+import json
+import time
+from collections import deque
+from contextlib import suppress
+from datetime import datetime, timezone
+
+import numpy as np
+from astropy.io import fits
+import astropy.units as u
+from astropy.coordinates import AltAz, SkyCoord, TETE, get_sun
+from astropy.time import Time
+from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel, Field
+from typing import Literal
+
+from . import diagnostic_trace
+from . import acquisition, local_indi
+from .database import connection, database_path
+from .guide_measurements import AxisCorrection, calibration_matrix, guide_displacement, guide_stars
+from .images import jpeg_preview, write_fits_atomic
+from .security import require_session
+
+router = APIRouter(prefix="/api/guiding", dependencies=[Depends(require_session)])
+PULSE = (("TELESCOPE_TIMED_GUIDE_WE", "TIMED_GUIDE_W", "TIMED_GUIDE_E"),
+         ("TELESCOPE_TIMED_GUIDE_NS", "TIMED_GUIDE_N", "TIMED_GUIDE_S"))
+
+
+class GuideProfile(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    camera: int = Field(ge=1)
+    mount: int = Field(ge=1)
+    focal_length: float = Field(gt=0, le=20000)
+    exposure: float = Field(default=1.5, ge=.05, le=20)
+    gain: int | None = Field(default=None, ge=0)
+    offset: int | None = Field(default=None, ge=0)
+    binning: int = Field(default=1, ge=1, le=8)
+    roi_x: int = Field(default=0, ge=0)
+    roi_y: int = Field(default=0, ge=0)
+    roi_width: int | None = Field(default=None, ge=32)
+    roi_height: int | None = Field(default=None, ge=32)
+    frame_delay: float = Field(default=.1, ge=0, le=15)
+    timeout: float = Field(default=20, ge=3, le=90)
+    multi_star: bool = True
+    auto_exposure: bool = False
+    min_exposure: float = Field(default=.2, ge=.05, le=20)
+    max_exposure: float = Field(default=5, ge=.05, le=20)
+    snr_target: float = Field(default=25, ge=8, le=100)
+    search_radius: float = Field(default=20, ge=5, le=75)
+    calibration_ms: int = Field(default=600, ge=50, le=2000)
+    calibration_dec_ms: int | None = Field(default=None, ge=50, le=2000)
+    calibration_steps: int = Field(default=8, ge=4, le=24)
+    measure_backlash: bool = False
+    dec_backlash_ms: int = Field(default=0, ge=0, le=2000)
+    ra_algorithm: Literal["hysteresis","predictive","lowpass","resist","proportional"] = "hysteresis"
+    dec_algorithm: Literal["hysteresis","lowpass","resist","proportional"] = "resist"
+    dec_mode: Literal["auto","north","south","off"] = "auto"
+    aggressiveness_ra: float = Field(default=.7, ge=.1, le=1)
+    aggressiveness_dec: float = Field(default=.7, ge=.1, le=1)
+    min_move: float = Field(default=.2, ge=0, le=5)
+    max_pulse: int = Field(default=900, ge=25, le=2000)
+    period: float = Field(default=480, ge=30, le=1800)
+    restore_calibration: bool = True
+    use_darks: bool = True
+    max_ra_ms: int | None = Field(default=None, ge=25, le=2000)
+    max_dec_ms: int | None = Field(default=None, ge=25, le=2000)
+    dither_enabled: bool | None = None
+    dither_pixels: Literal[1,2,3,5,10] = 3
+    dither_every: int = Field(default=1,ge=1,le=1000)
+    dither_ra_only: bool = False
+    dither_stability: Literal[.6,1,2,3,4] = 2
+    dither_settle: Literal[1,3,5,10,15] = 5
+    dither_timeout: int = Field(default=60, ge=30, le=600)
+    settle_arcsec: float | None = Field(default=2, gt=0, le=30)
+    settle_pixels: float = Field(default=1.5, gt=0, le=10)
+    settle_seconds: float = Field(default=6, ge=1, le=30)
+    settle_timeout: float = Field(default=60, ge=10, le=180)
+
+
+class GuideAction(BaseModel):
+    profile: int | None = Field(default=None, ge=1)
+    distance: float = Field(default=2, gt=0, le=15)
+    ra_only: bool = False
+    confirm_slew: bool = False
+    use_current_pier: bool = False
+    rig_profile: int | None = Field(default=None, ge=1)
+    capped: bool = False
+    dark_count: int = Field(default=5, ge=3, le=15)
+    direction: Literal["north","south","east","west"] | None = None
+    pulse_ms: int = Field(default=200, ge=25, le=1000)
+    assistant_seconds: int = Field(default=120, ge=20, le=3600)
+    x: float | None = Field(default=None, ge=0)
+    y: float | None = Field(default=None, ge=0)
+
+
+def profile_for(camera, mount, selected=None):
+    from .dslr import device_is_dslr
+    if device_is_dslr(camera):
+        raise ValueError("DSLR and mirrorless cameras cannot be used as guide cameras")
+    with connection() as db:
+        row = db.execute("SELECT id,settings FROM guide_profiles WHERE camera=? AND mount=? AND (? IS NULL OR id=?) ORDER BY modified DESC LIMIT 1",
+                         (camera,mount,selected,selected)).fetchone()
+    if not row:
+        raise ValueError("Save a guiding profile for this guide camera and mount in the Guiding workspace")
+    return row[0],GuideProfile.model_validate_json(row[1])
+
+
+class CalibrationPoint(BaseModel):
+    seconds: float = Field(ge=0, le=60, allow_inf_nan=False)
+    x: float = Field(allow_inf_nan=False)
+    y: float = Field(allow_inf_nan=False)
+
+
+class ManualCalibration(BaseModel):
+    profile: int = Field(ge=1)
+    ra: list[CalibrationPoint] = Field(min_length=3, max_length=24)
+    dec: list[CalibrationPoint] = Field(min_length=3, max_length=24)
+
+
+def dark_key(compatibility, seconds):
+    raw = json.dumps({**compatibility,"EXPTIME":round(seconds,3)},sort_keys=True)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def dark_directory():
+    return database_path().parent/"guide-darks"
+
+
+def load_dark(compatibility, seconds):
+    key = dark_key(compatibility,seconds)
+    with connection() as db:
+        row = db.execute("SELECT filename FROM guide_darks WHERE match_key=?",(key,)).fetchone()
+    if not row:
+        return None
+    dark = fits.getdata(dark_directory()/row[0],memmap=False).astype(np.float32)
+    median = float(np.median(dark))
+    noise = max(1.,float(np.median(np.abs(dark-median)))*1.4826)
+    return dark,np.abs(dark-median)>8*noise
+
+
+def subtract_dark(pixels, correction):
+    from scipy.ndimage import median_filter
+    dark,bad = correction
+    if pixels.shape != dark.shape:
+        return pixels
+    corrected = np.maximum(pixels.astype(np.float32)-dark,0)
+    if np.any(bad):
+        corrected[bad] = median_filter(corrected,size=3)[bad]
+    return corrected
+
+
+class Guider:
+    def __init__(self):
+        self.task = None
+        self.stop = asyncio.Event()
+        self.profile = None
+        self.ident = None
+        self.mode = "Idle"
+        self.error = ""
+        self.frame = None
+        self.jpeg = None
+        self.stars = []
+        self.reference = []
+        self.selection = None
+        self.matrix = None
+        self.history = deque(maxlen=240)
+        self.target = np.zeros(2)
+        self.comet_drift = None
+        self.last = np.zeros(2)
+        self.scale = None
+        self.dithering = False
+        self.last_match = 0.
+        self.settled_since = None
+        self.frame_stamp = 0.
+        self.context = None
+        self.calibration_trace = []
+        self.measured_backlash = None
+        self.session_id = None
+        self.axes = [AxisCorrection(),AxisCorrection()]
+        self.dec_sign = 0
+        self.calibration_status = None
+        self.fresh_calibration = None
+        self.dark_filename = None
+        self.dark_count = 5
+        self.assistant_seconds = 120
+
+    @property
+    def alive(self):
+        return self.task is not None and not self.task.done()
+
+    @property
+    def camera(self):
+        return self.profile.camera if self.alive and self.profile else None
+
+    @property
+    def moves_mount(self):
+        return self.alive and self.mode not in ("Looping","Assistant","Dark collection")
+
+    def mount_path(self, member):
+        return f"/devices/telescope/{self.profile.mount}/{member}"
+
+    async def mount_read(self, member, optional=False):
+        try:
+            return await local_indi.get(local_indi.URL,self.mount_path(member))
+        except local_indi.Unsupported:
+            if not optional:
+                raise
+
+    async def configure(self, ident, profile, action, dark_count=5, assistant_seconds=120):
+        from .dslr import device_is_dslr
+        if device_is_dslr(profile.camera):
+            raise ValueError("DSLR and mirrorless cameras cannot be used as guide cameras")
+        if self.alive:
+            raise ValueError("Stop the current guiding operation first")
+        coordinator = acquisition.coordinator
+        if any(endpoint == (local_indi.URL, profile.camera) for _,endpoint,_,_ in coordinator.active.values()):
+            raise ValueError("The assigned guide camera is busy acquiring images")
+        profile = profile.model_copy(update={"roi_x":0,"roi_y":0,"roi_width":None,"roi_height":None,"frame_delay":.1})
+        self.ident, self.profile = ident, profile
+        if profile.settle_timeout<=profile.settle_seconds or profile.min_exposure>profile.max_exposure:
+            raise ValueError("Check settling and automatic exposure limits")
+        guide = acquisition.Camera(local_indi.URL,profile.camera)
+        if not await guide.read("connected"):
+            raise ValueError("Connect the guide camera")
+        deadline = time.monotonic() + 8
+        while await guide.read("camerastate") == 2 and time.monotonic() < deadline:
+            await asyncio.sleep(.1)
+        if await guide.read("camerastate") != 0:
+            raise ValueError("The guide camera did not return to idle after the previous exposure")
+        if action not in ("Looping","Dark collection"):
+            await self.check_mount()
+        self.context = await self.calibration_context() if action not in ("Looping","Dark collection") else None
+        self.matrix = (self.saved_matrix() if self.context and (profile.restore_calibration or self.fresh_calibration==ident)
+                       else None)
+        if action in ("Guiding","Assistant") and self.matrix is None:
+            raise ValueError("Calibrate this guiding profile first")
+        self.scale = float(await guide.read("pixelsizex"))*profile.binning*206.265/profile.focal_length
+        if action == "Calibrating":
+            self.calibration_status = await profile_calibration_step(profile, scale=self.scale)
+            self.profile = profile = profile.model_copy(update={
+                "calibration_ms": self.calibration_status["ra_ms"],
+                "calibration_dec_ms": self.calibration_status["dec_ms"],
+                "calibration_steps": min(24, self.calibration_status["steps"] + 4),
+            })
+        self.history.clear()
+        self.reference = []
+        self.target = np.zeros(2)
+        self.comet_drift = None
+        self.last = np.zeros(2)
+        self.axes = [AxisCorrection(),AxisCorrection()]
+        self.dec_sign = 0
+        self.dithering = False
+        self.last_match = 0.
+        self.settled_since = None
+        self.error = ""
+        self.mode = action
+        self.dark_count = dark_count
+        self.assistant_seconds = assistant_seconds
+        self.stop = asyncio.Event()
+        self.session_id = None
+        if action in ("Guiding","Assistant","Calibrating"):
+            with connection() as db:
+                self.session_id = db.execute("INSERT INTO guide_sessions(profile_id,mode,started) VALUES(?,?,?)",
+                                             (ident,action,time.time())).lastrowid
+        self.task = asyncio.create_task(self.run(guide,action))
+
+    async def check_mount(self):
+        if not await self.mount_read("connected") or await self.mount_read("slewing") or not await self.mount_read("tracking"):
+            raise ValueError("Guiding requires a connected, tracking mount that is idle")
+        if await self.mount_read("atpark",optional=True):
+            raise ValueError("The mount is parked")
+        _, device, _, _ = local_indi.selected(local_indi.URL,self.mount_path("connected"))
+        if not all({positive,negative} <= local_indi.writable_vector(device,field).keys()
+                   for field,positive,negative in PULSE):
+            raise ValueError("The mount driver does not expose writable INDI timed guide pulses")
+
+    async def calibration_context(self):
+        settings = self.profile
+        camera = await acquisition.camera_identity(local_indi.URL,settings.camera)
+        mount = await acquisition.motion.identity(local_indi.URL,"telescope",settings.mount)
+        pier = await self.mount_read("sideofpier",optional=True)
+        controls = await self.mount_read("motioncontrols")
+        return {"camera":camera,"mount":mount,"binning":settings.binning,"focal_length":settings.focal_length,
+                "pier":pier,"rate":controls.get("guide_rate"),
+                "declination":await self.mount_read("declination",optional=True)}
+
+    def saved_matrix(self):
+        with connection() as db:
+            row = db.execute("SELECT context,matrix FROM guide_calibrations WHERE profile_id=?",(self.ident,)).fetchone()
+        if row:
+            previous = json.loads(row[0])
+            current = dict(self.context)
+            past_dec, now_dec = previous.pop("declination",None),current.pop("declination",None)
+            if previous==current:
+                matrix = np.array(json.loads(row[1]),dtype=float)
+                if past_dec is not None and now_dec is not None:
+                    original,current = np.cos(np.deg2rad([past_dec,now_dec]))
+                    if original < .2 or current < .2:
+                        return None
+                    matrix[:,0] *= current/original
+                return matrix
+        return None
+
+    async def pulse(self, axis, seconds):
+        if self.stop.is_set() or self.mode in ("Looping","Paused","Assistant") or abs(seconds)<.001:
+            return 0
+        await self.check_mount()
+        backend, device, _, _ = local_indi.selected(local_indi.URL,self.mount_path("connected"))
+        field, positive, negative = PULSE[axis]
+        tag = local_indi.vector(device,field)
+        if tag.state=="Busy":
+            raise ValueError("The mount is still executing a guide pulse")
+        member = positive if seconds>0 else negative
+        limit = local_indi.getfloat(tag.member(member).max)
+        milliseconds = min(round(abs(seconds)*1000), int(limit)) if limit>0 else round(abs(seconds)*1000)
+        if milliseconds < 1:
+            return 0
+        key = (device.devicename,field)
+        updates = backend.guide_updates.get(key,0)
+        await local_indi.send(backend,device,field,{positive:milliseconds if seconds>0 else 0,
+                                                  negative:milliseconds if seconds<0 else 0},wait=False)
+        await asyncio.sleep(milliseconds/1000+.12)
+        deadline = time.monotonic()+2
+        while (tag.state=="Busy" or backend.guide_updates.get(key,0)==updates) and time.monotonic()<deadline:
+            await asyncio.sleep(.05)
+        if tag.state in ("Alert","Busy") or backend.guide_updates.get(key,0)==updates:
+            raise ValueError("The mount rejected a guide pulse or did not confirm completion")
+        return milliseconds if seconds>0 else -milliseconds
+
+    async def expose(self, camera, seconds, width, height, maximum, *, dark=False):
+        if await camera.read("camerastate") != 0:
+            raise ValueError("Guide camera is busy")
+        await camera.write("startexposure",Duration=seconds,Light=not dark,FrameType="Dark" if dark else "Light")
+        try:
+            deadline = time.monotonic()+seconds+self.profile.timeout
+            while not await camera.read("imageready"):
+                if time.monotonic()>deadline or await camera.read("camerastate")==5:
+                    raise ValueError("The guide exposure did not finish")
+                await asyncio.sleep(.075)
+            return await local_indi.camera_image(camera.url,camera.base+"imagearray",width,height,maximum)
+        except BaseException:
+            with suppress(ValueError, OSError):
+                if await camera.read("camerastate") == 2 and await camera.read("canabortexposure",optional=True):
+                    await camera.write("abortexposure")
+                deadline = time.monotonic() + min(30, seconds + 5)
+                while await camera.read("camerastate") == 2 and time.monotonic() < deadline:
+                    await asyncio.sleep(.1)
+            raise
+
+    async def run(self, camera, action):
+        settings = self.profile
+        try:
+            for name,value in (("gain",settings.gain),("offset",settings.offset)):
+                if value is not None:
+                    await camera.write(name,**{name.capitalize():value})
+            for axis in ("x","y"):
+                if settings.binning > await camera.read("maxbin"+axis):
+                    raise ValueError("Guide camera does not support the selected binning")
+                await camera.write("bin"+axis,**{"Bin"+axis.upper():settings.binning})
+                await camera.write("start"+axis,**{"Start"+axis.upper():0})
+                size = await camera.read("camerasize"+axis)
+                await camera.write("num"+axis,**{"Num"+axis.upper():size//settings.binning})
+            width,height = await camera.read("numx"),await camera.read("numy")
+            if settings.roi_width is not None or settings.roi_height is not None:
+                if settings.roi_width is None or settings.roi_height is None:
+                    raise ValueError("Enter both guide ROI dimensions")
+                roi = {"X":settings.roi_x,"Y":settings.roi_y,"WIDTH":settings.roi_width,"HEIGHT":settings.roi_height}
+                if (any(value%settings.binning for value in roi.values())
+                    or settings.roi_x+settings.roi_width>width*settings.binning
+                    or settings.roi_y+settings.roi_height>height*settings.binning):
+                    raise ValueError("The guide ROI must fit the sensor and align with the binning")
+                backend,device,_,_ = local_indi.selected(local_indi.URL,camera.base+"numx")
+                await local_indi.send(backend,device,"CCD_FRAME",roi)
+                width,height = await camera.read("numx"),await camera.read("numy")
+                if width!=settings.roi_width//settings.binning or height!=settings.roi_height//settings.binning:
+                    raise ValueError("The guide camera did not confirm the requested ROI size")
+            maximum = await camera.read("maxadu")
+            if width*height>20_000_000:
+                raise ValueError("Bin the guide camera to a resolution under 20 megapixels")
+            compatibility = None
+            if action=="Dark collection" or (settings.use_darks and dark_directory().exists()):
+                identity = await acquisition.camera_identity(local_indi.URL,settings.camera)
+                compatibility = {"CAMUID":identity,"XBINNING":settings.binning,"ROIX":settings.roi_x if settings.roi_width else 0,
+                                 "ROIY":settings.roi_y if settings.roi_height else 0,"ROIW":width,"ROIH":height}
+                for key,member in (("GAIN","gain"),("OFFSET","offset"),("CCD-TEMP","ccdtemperature"),("READMODE","readoutmode")):
+                    value = await camera.read(member,optional=True)
+                    if value is not None:
+                        compatibility[key] = round(value/2)*2 if key=="CCD-TEMP" else value
+            if action=="Dark collection":
+                if width*height*self.dark_count>42_000_000:
+                    raise ValueError("Limit dark collection to 42 million total pixels. Increase binning or reduce frame count.")
+                frames = []
+                for _ in range(self.dark_count):
+                    if self.stop.is_set():
+                        return
+                    frames.append(await self.expose(camera,settings.exposure,width,height,maximum,dark=True))
+                master = await asyncio.to_thread(lambda:np.median(frames,axis=0).astype(frames[0].dtype))
+                filename = uuid.uuid4().hex+".fits"
+                path = dark_directory()/filename
+                await asyncio.to_thread(write_fits_atomic,path,master,{**compatibility,"EXPTIME":settings.exposure,"IMAGETYP":"Dark"})
+                key = dark_key(compatibility,settings.exposure)
+                with connection() as db:
+                    previous = db.execute("SELECT filename FROM guide_darks WHERE match_key=?",(key,)).fetchone()
+                    db.execute("INSERT OR REPLACE INTO guide_darks VALUES(?,?,?,?)",(key,self.ident,filename,time.time()))
+                if previous:
+                    (dark_directory()/previous[0]).unlink(missing_ok=True)
+                self.dark_filename = filename
+                return
+            corrected_for = None
+            correction = None
+            current_exposure = settings.exposure
+
+            async def measure():
+                nonlocal current_exposure,corrected_for,correction
+                self.frame = await self.expose(camera,current_exposure,width,height,maximum)
+                if compatibility and corrected_for!=round(current_exposure,3):
+                    corrected_for = round(current_exposure,3)
+                    correction = await asyncio.to_thread(load_dark,compatibility,current_exposure)
+                measured = self.frame
+                if correction is not None:
+                    measured = await asyncio.to_thread(subtract_dark,self.frame,correction)
+                self.stars = await asyncio.to_thread(guide_stars,measured,maximum)
+                self.jpeg = await asyncio.to_thread(jpeg_preview,self.frame,max_width=1280,max_height=960,max_adu=maximum)
+                self.frame_stamp = time.time()
+                if settings.auto_exposure:
+                    snr = self.stars[0]["snr"] if self.stars else 2
+                    current_exposure = float(np.clip(current_exposure*np.clip((settings.snr_target/snr)**.7,.65,1.6),
+                                                      settings.min_exposure,settings.max_exposure))
+                return self.stars
+
+            if action=="Calibrating":
+                await self.calibrate(measure)
+                return
+            lost = 0
+            started = time.monotonic()
+            while not self.stop.is_set():
+                if action=="Assistant" and time.monotonic()-started>=self.assistant_seconds:
+                    return
+                stars = await measure()
+                if self.mode=="Looping":
+                    await asyncio.sleep(settings.frame_delay)
+                    continue
+                if not self.reference and stars:
+                    self.reference = self.select_reference(stars)
+                shift = guide_displacement(self.reference,stars,self.last,settings.search_radius) if self.reference else None
+                now = time.monotonic()
+                if shift is None:
+                    lost += 1
+                    self.settled_since = None
+                    if lost>12:
+                        raise ValueError("Guide stars were lost for twelve consecutive exposures")
+                    await asyncio.sleep(settings.frame_delay)
+                    continue
+                lost = 0
+                self.last = shift
+                self.last_match = now
+                delta = shift-self.target-self.comet_offset(now)
+                if self.mode in ("Paused","Assistant"):
+                    axes = (np.linalg.solve(self.matrix,delta)*np.linalg.norm(self.matrix,axis=0)
+                            if self.matrix is not None else delta)
+                    self.record({"utc":time.time(),"ra":float(axes[0]*self.scale),"dec":float(axes[1]*self.scale),
+                                         "snr":stars[0]["snr"],"ra_ms":0,"dec_ms":0})
+                elif self.matrix is not None:
+                    await self.correct(delta,now,stars[0]["snr"])
+                await asyncio.sleep(settings.frame_delay)
+        except Exception as exc:
+            if not self.stop.is_set():
+                diagnostic_trace.record("guiding", "failure", error=type(exc).__name__)
+                self.error = str(exc)
+        finally:
+            self.mode = "Error" if self.error else "Idle"
+            if self.session_id is not None:
+                with connection() as db:
+                    db.execute("UPDATE guide_sessions SET ended=?,detail=? WHERE id=?",(time.time(),self.error,self.session_id))
+
+    def record(self, row):
+        self.history.append(row)
+        if self.session_id is not None:
+            with connection() as db:
+                db.execute("INSERT INTO guide_samples(session_id,utc,payload) VALUES(?,?,?)",
+                           (self.session_id,row["utc"],json.dumps(row)))
+
+    def select_reference(self, stars):
+        if self.selection:
+            x,y = self.selection
+            closest = min(stars,key=lambda star:np.hypot(star["x"]-x,star["y"]-y))
+            if np.hypot(closest["x"]-x,closest["y"]-y)>self.profile.search_radius:
+                raise ValueError("The selected guide star was not found")
+            return [closest]+[star for star in stars if star is not closest][:7] if self.profile.multi_star else [closest]
+        return stars[:8 if self.profile.multi_star else 1]
+
+    def set_comet_drift(self, east, north):
+        """Move the guide-star lock with the expected drift during comet tracking."""
+        now = time.monotonic()
+        offset = self.comet_offset(now)
+        axes = self.matrix / np.linalg.norm(self.matrix, axis=0)
+        # The calibration's positive directions are West and North.
+        speed = axes @ np.array([-east, north]) / (3600 * self.scale)
+        self.comet_drift = (now, offset, speed)
+
+    def comet_offset(self, now):
+        if self.comet_drift is None:
+            return np.zeros(2)
+        start, offset, speed = self.comet_drift
+        return offset + max(0, now-start)*speed
+
+    async def correct(self, delta, now, snr):
+        profile = self.profile
+        error_seconds = np.linalg.solve(self.matrix,delta)
+        rates = np.linalg.norm(self.matrix,axis=0)
+        error_px = error_seconds*rates
+        threshold = (profile.dither_stability/self.scale if self.dithering else
+                     profile.settle_arcsec/self.scale if profile.settle_arcsec is not None else profile.settle_pixels)
+        within = np.linalg.norm(error_px)<=threshold
+        self.settled_since = (self.settled_since or now) if within else None
+        correction = []
+        for i,(algorithm,aggression) in enumerate(((profile.ra_algorithm, profile.aggressiveness_ra),
+                                                   (profile.dec_algorithm, profile.aggressiveness_dec))):
+            maximum = ((profile.max_ra_ms if i==0 else profile.max_dec_ms) or profile.max_pulse)/1000
+            value = self.axes[i].correction(error_seconds[i],now,algorithm,aggression,profile.min_move/rates[i],
+                                           profile.period,profile.exposure,maximum)
+            if i==1:
+                if profile.dec_mode=="off" or (profile.dec_mode=="north" and value<0) or (profile.dec_mode=="south" and value>0):
+                    value = 0.
+                sign = int(np.sign(value))
+                if sign and self.dec_sign and sign!=self.dec_sign:
+                    value = np.copysign(min(maximum,abs(value)+profile.dec_backlash_ms/1000),value)
+                if sign:
+                    self.dec_sign = sign
+            sent_ms = await self.pulse(i,value)
+            correction.append(round(value*1000) if sent_ms is None else sent_ms)
+        self.record({"utc":time.time(),"ra":float(error_px[0]*self.scale),"dec":float(error_px[1]*self.scale),
+                             "snr":snr,"ra_ms":correction[0],"dec_ms":correction[1],
+                             "ra_correction":correction[0]*rates[0]*self.scale/1000,
+                             "dec_correction":correction[1]*rates[1]*self.scale/1000})
+
+    async def calibrate(self, measure):
+        settings = self.profile
+        self.calibration_trace = []
+        if settings.dec_backlash_ms:
+            await self.pulse(1,settings.dec_backlash_ms/1000)
+        stars = await measure()
+        if not stars:
+            raise ValueError("No usable stars for calibration")
+        reference = self.select_reference(stars)
+        series = []
+        for axis in range(2):
+            step = (settings.calibration_dec_ms or settings.calibration_ms)/1000 if axis else settings.calibration_ms/1000
+            stars = await measure()
+            anchor = guide_displacement(reference,stars,self.last,settings.search_radius)
+            if anchor is None:
+                raise ValueError("Calibration lost its guide stars")
+            points = [(0.,anchor)]
+            self.last = anchor
+            elapsed = 0.
+            for i in range(1,settings.calibration_steps+1):
+                if self.stop.is_set():
+                    return
+                elapsed += (await self.pulse(axis,step))/1000
+                for _ in range(3):
+                    if self.stop.is_set():
+                        return
+                    stars = await measure()
+                    shift = guide_displacement(reference,stars,self.last,settings.search_radius)
+                    if shift is not None:
+                        break
+                else:
+                    raise ValueError(f"{'RA' if axis == 0 else 'Dec'} calibration lost its guide stars after three frames")
+                self.last = shift
+                points.append((elapsed,shift))
+                self.calibration_trace.append({"axis":axis,"step":i,"x":float(shift[0]),"y":float(shift[1])})
+                if np.linalg.norm(shift-anchor)>=25:
+                    break
+            reverse = []
+            if axis == 1 and settings.measure_backlash:
+                vector = self.last-anchor
+                span = np.linalg.norm(vector)
+                if span>3:
+                    unit = vector/span
+                    slope = span/(step*(len(points)-1))
+                    for i in range(1,len(points)+5):
+                        if self.stop.is_set():
+                            return
+                        await self.pulse(axis,-step)
+                        shift = guide_displacement(reference,await measure(),self.last,settings.search_radius)
+                        if shift is None:
+                            raise ValueError("Guide stars were lost during backlash measurement")
+                        self.last = shift
+                        travelled = float((points[-1][1]-shift)@unit)
+                        reverse.append((i,travelled))
+                        if travelled >= span-1:
+                            break
+                    matched = [i*step-distance/slope for i,distance in reverse if distance>=2]
+                    self.measured_backlash = round(max(0,float(np.median(matched)))*1000) if matched else None
+            if not reverse:
+                for _ in range(len(points)-1):
+                    if self.stop.is_set():
+                        return
+                    await self.pulse(axis,-step)
+            if axis == 0:
+                returned = guide_displacement(reference,await measure(),anchor,settings.search_radius)
+                if returned is None:
+                    raise ValueError("Calibration lost its guide stars after returning in RA")
+                self.last = returned
+            if self.calibration_status is not None and np.linalg.norm(points[-1][1]-anchor)<18:
+                raise ValueError("Calibration did not reach enough travel. Check the guide rate, star field and mount response.")
+            series.append(points)
+        matrix = calibration_matrix(*series)
+        self.store_matrix(matrix)
+        if self.calibration_status is not None:
+            self.calibration_status["saved"] = True
+
+    def store_matrix(self, matrix):
+        with connection() as db:
+            db.execute("""INSERT OR REPLACE INTO guide_calibrations(profile_id,context,matrix,created)
+                          VALUES(?,?,?,?)""",(self.ident,json.dumps(self.context),json.dumps(matrix.tolist()),time.time()))
+        self.matrix = matrix
+        self.fresh_calibration = self.ident
+
+    async def stop_capture(self):
+        if self.alive:
+            self.stop.set()
+            await self.task
+
+    async def wait_for_tracking(self, stop):
+        freshness = max(5, 3 * (self.profile.max_exposure if self.profile.auto_exposure else self.profile.exposure))
+        deadline = time.monotonic() + self.profile.settle_timeout
+        while time.monotonic() < deadline:
+            acquisition.motion.ensure_not_cancelled(stop)
+            if not self.alive or self.mode != "Guiding":
+                raise ValueError(self.error or "Guiding stopped before the next exposure")
+            if self.last_match and time.monotonic() - self.last_match <= freshness:
+                return
+            await asyncio.sleep(.25)
+        raise ValueError("The guide camera did not reacquire stars before the next exposure")
+
+    async def settle(self, stop):
+        timeout = self.profile.dither_timeout if self.dithering else self.profile.settle_timeout
+        duration = self.profile.dither_settle if self.dithering else self.profile.settle_seconds
+        deadline = time.monotonic()+timeout
+        while time.monotonic()<deadline:
+            acquisition.motion.ensure_not_cancelled(stop)
+            if not self.alive or self.mode!="Guiding":
+                raise ValueError(self.error or "Guiding stopped before settling")
+            fresh = time.time()-self.frame_stamp < self.profile.max_exposure+self.profile.timeout
+            if fresh and self.settled_since is not None and time.monotonic()-self.settled_since>=duration:
+                self.dithering = False
+                return
+            await asyncio.sleep(.25)
+        if self.dithering:
+            self.dithering = False
+            if self.alive and self.mode=="Guiding" and time.monotonic()-self.last_match <= max(5,2*self.profile.max_exposure):
+                import logging
+                logging.getLogger(__name__).warning("Dither settle timeout. Continuing with guide stars still tracked.")
+                return
+        raise ValueError("Guide corrections did not settle within the configured timeout")
+
+
+@dataclass
+class CalibrationSlew:
+    task: asyncio.Task | None = None
+    stop: asyncio.Event | None = None
+
+
+calibration_slew = CalibrationSlew()
+
+
+def calibration_target(location, stamp, minimum_altitude, pier=None):
+    # INDI east pier points west of the meridian, and west pier points east.
+    now = TETE(obstime=stamp,location=location)
+    offset = -4 if pier == 0 else 4
+    ra = stamp.sidereal_time("apparent",longitude=location.lon)+offset*u.deg
+    target = SkyCoord(ra=ra,dec=0*u.deg,frame=now)
+    altitude = target.transform_to(AltAz(obstime=stamp,location=location)).alt.deg
+    if altitude < max(15,minimum_altitude):
+        raise ValueError("The celestial equator is below the safe altitude for this site")
+    if target.separation(get_sun(stamp).transform_to(now)).deg < 25:
+        raise ValueError("The calibration position is too close to the Sun")
+    return target.icrs
+
+
+def calibration_pulses(scale, ra_rate, dec_rate, limits=(60000, 60000)):
+    if not all(np.isfinite(value) and value > 0 for value in (scale, ra_rate, dec_rate)):
+        raise ValueError("Calibration requires a positive camera scale and pulse-guide rates from the mount")
+    rates = (ra_rate, dec_rate)
+    calculated = [max(1, round(scale * 2000 / (15 * rate))) for rate in rates]
+    durations = [min(duration, limit) for duration, limit in zip(calculated, limits)]
+    steps = min(24, max(int(np.ceil(25 * scale * 1000 / (15 * rate * duration)))
+                        for rate, duration in zip(rates, durations)))
+    return (*durations, steps)
+
+
+async def profile_calibration_step(profile, *, scale=None):
+    path = f"/devices/telescope/{profile.mount}/"
+    _, device, _, _ = local_indi.selected(local_indi.URL, path + "connected")
+    control = await local_indi.get(local_indi.URL, path + "motioncontrols")
+    rates = control.get("axis_guide_rates") or {}
+    ra, dec = (rates.get(axis) or control.get("guide_rate") for axis in ("ra", "dec"))
+    if not ra or not dec:
+        raise ValueError("The mount has not reported its pulse-guide rates")
+    if abs(ra - dec) > .001:
+        raise ValueError("Set the same pulse-guide rate for RA and Dec in Device Management before calibrating")
+    if scale is None:
+        guide = acquisition.Camera(local_indi.URL, profile.camera)
+        scale = float(await guide.read("pixelsizex")) * profile.binning * 206.265 / profile.focal_length
+    limits = []
+    for field, positive, negative in PULSE:
+        vector = local_indi.writable_vector(device, field)
+        if not {positive, negative} <= vector.keys():
+            raise ValueError("The mount does not expose timed guide pulses on both axes")
+        bounds = [local_indi.getfloat(vector.member(key).max) for key in (positive, negative)]
+        limits.append(min([60000] + [int(bound) for bound in bounds if np.isfinite(bound) and bound >= 1]))
+    ra_ms, dec_ms, steps = calibration_pulses(scale, ra, ra, limits)
+    return {"ra_ms": ra_ms, "dec_ms": dec_ms, "steps": steps, "saved": False}
+
+
+async def run_assisted_calibration(ident, profile, mount, target, stop, pier=None):
+    try:
+        await profile_calibration_step(profile)
+        async with local_indi.same_pier_slew(local_indi.URL, mount.path, pier):
+            await mount.slew(target,stop,expected_pier=pier)
+            acquisition.motion.ensure_not_cancelled(stop)
+            if pier is not None and await mount.read("sideofpier") != pier:
+                raise ValueError("The mount did not stay on the selected pier side. Calibration stopped before guide pulses.")
+        await guider.configure(ident,profile,"Calibrating")
+        await guider.task
+    except Exception as exc:
+        guider.error = "" if stop.is_set() else str(exc)
+        guider.mode = "Error" if guider.error else "Idle"
+    finally:
+        if acquisition.coordinator.mount_job=="guide-calibration":
+            acquisition.coordinator.mount_job = None
+        calibration_slew.task = None
+
+
+@router.post("/calibration/assist")
+async def assisted_calibration(data: GuideAction):
+    from .astronomy import saved_location
+
+    if not data.confirm_slew:
+        raise HTTPException(422,"Confirm that the mount may slew to the calibration position")
+    coordinator = acquisition.coordinator
+    async with coordinator.controls:
+        if guider.alive or coordinator.active or coordinator.mount_job or coordinator.manual_hold:
+            raise HTTPException(409,"Stop guiding and acquisition before assisted calibration")
+        with connection() as db:
+            row = db.execute("SELECT settings FROM guide_profiles WHERE id=?",(data.profile,)).fetchone()
+            rig = db.execute("SELECT configuration FROM rig_profiles WHERE id=?",(data.rig_profile,)).fetchone()
+        if not row:
+            raise HTTPException(404,"Select a saved guiding profile")
+        profile = GuideProfile.model_validate_json(row[0])
+        location = None
+        minimum_altitude = 15.
+        if rig:
+            configuration = json.loads(rig[0])
+            location = configuration.get("location") or location
+            minimum_altitude = configuration.get("minimum_altitude",minimum_altitude)
+        if location is None:
+            try:
+                location = saved_location()
+            except HTTPException as exc:
+                raise HTTPException(409, "Save the observing location in Device Management before calibrating") from exc
+        try:
+            devices = await local_indi.devices(local_indi.URL)
+            if not any(d["DeviceNumber"] == profile.camera and d["DeviceType"] == "camera"
+                       and d["Connected"] for d in devices):
+                raise ValueError("Connect the guide camera assigned to this guiding profile")
+            guide = acquisition.Camera(local_indi.URL,profile.camera)
+            if await guide.read("camerastate") != 0:
+                raise ValueError("Wait for the guide camera to become idle")
+            identity = await acquisition.motion.identity(local_indi.URL,"telescope",profile.mount)
+            mount = acquisition.motion.Mount(local_indi.URL,acquisition.motion.MountConfig(
+                server_id=1,number=profile.mount,identity=identity,**location))
+            await mount.preflight()
+            pier = None
+            if data.use_current_pier:
+                try:
+                    pier = await mount.read("sideofpier")
+                except local_indi.Unsupported:
+                    pier = None
+                if pier not in (0, 1):
+                    raise ValueError("The mount has no known pier side. Select a known mount position or uncheck Use current side of pier.")
+            target = await asyncio.to_thread(calibration_target,mount.location,Time.now(),minimum_altitude,pier)
+            if rig and configuration.get("slots", {}).get("mount") == profile.mount:
+                rate = configuration.get("guide_rate")
+                if rate is not None:
+                    controls = await mount.read("motioncontrols")
+                    if rate in controls["guide_rates"] and rate != controls["guide_rate"]:
+                        await local_indi.put(local_indi.URL, mount.path + "guiderate", Rate=rate)
+        except ValueError as exc:
+            raise HTTPException(409,str(exc)) from exc
+        guider.mode = "Slewing to calibrate"
+        guider.error = ""
+        guider.calibration_status = None
+        guider.calibration_trace = []
+        coordinator.mount_job = "guide-calibration"
+        calibration_slew.stop = asyncio.Event()
+        calibration_slew.task = asyncio.create_task(run_assisted_calibration(data.profile,profile,mount,target,calibration_slew.stop,pier))
+    return {"state":guider.mode}
+
+
+guider = Guider()
+
+async def stop_all():
+    task = calibration_slew.task
+    if task:
+        calibration_slew.stop.set()
+    await guider.stop_capture()
+    if task:
+        await task
+
+
+
+@router.get("/calibration/step/{ident}")
+async def calibration_step(ident: int):
+    with connection() as db:
+        row = db.execute("SELECT settings FROM guide_profiles WHERE id=?", (ident,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "Select a saved guiding profile")
+    try:
+        return await profile_calibration_step(GuideProfile.model_validate_json(row[0]))
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.get("")
+def status():
+    with connection() as db:
+        profiles = [{"id":row[0],**json.loads(row[1])} for row in db.execute("SELECT id,settings FROM guide_profiles ORDER BY modified DESC")]
+    history = list(guider.history)
+    rms = {axis:float(np.sqrt(np.mean([row[axis]**2 for row in history]))) if history else None for axis in ("ra","dec")}
+    return {"session":guider.session_id,"state":guider.mode,"error":guider.error,"profile":guider.ident,"profiles":profiles,
+            "dark":guider.dark_filename,"backlash_ms":guider.measured_backlash,"calibrated":guider.matrix is not None,"calibration_result":guider.calibration_status,"calibration":guider.calibration_trace,"history":history,
+            "rms":rms,"scale":guider.scale,"stars":guider.stars,"frame_stamp":guider.frame_stamp,
+            "width":guider.frame.shape[1] if guider.frame is not None else None,
+            "height":guider.frame.shape[0] if guider.frame is not None else None}
+
+
+@router.post("/profile")
+async def save_profile(profile: GuideProfile):
+    if guider.alive:
+        raise HTTPException(409,"Stop guiding before editing a guide profile")
+    with connection() as db:
+        db.execute("""INSERT INTO guide_profiles(name,camera,mount,settings,modified) VALUES(?,?,?,?,?)
+                      ON CONFLICT(name,camera,mount) DO UPDATE SET settings=excluded.settings,modified=excluded.modified""",
+                   (profile.name.strip(),profile.camera,profile.mount,profile.model_dump_json(),time.time()))
+        ident = db.execute("SELECT id FROM guide_profiles WHERE name=? AND camera=? AND mount=?",
+                           (profile.name.strip(),profile.camera,profile.mount)).fetchone()[0]
+    return {"id":ident}
+
+
+@router.get("/sessions/{ident}/assistant")
+def assistant_report(ident: int):
+    from scipy.signal import lombscargle
+
+    with connection() as db:
+        session = db.execute("SELECT mode FROM guide_sessions WHERE id=?",(ident,)).fetchone()
+        samples = [json.loads(row[0]) for row in db.execute(
+            "SELECT payload FROM guide_samples WHERE session_id=? ORDER BY utc",(ident,))]
+    if not session or session[0]!="Assistant" or len(samples)<8:
+        raise HTTPException(409,"Run at least eight exposures with Measure drift to generate an assistant report")
+    times = np.array([row["utc"] for row in samples])
+    times -= times[0]
+    output = {"duration":float(times[-1]),"samples":len(samples)}
+    for axis in ("ra","dec"):
+        values = np.array([row[axis] for row in samples])
+        slope,intercept = np.polyfit(times,values,1)
+        residual = values-(times*slope+intercept)
+        output[axis] = {"drift_arcsec_min":float(slope*60),"peak_to_peak_arcsec":float(np.ptp(values)),
+                        "fast_motion_arcsec":float(np.std(np.diff(residual))/np.sqrt(2))}
+        if axis=="ra" and times[-1]>=90 and np.std(residual)>0:
+            periods = np.linspace(20,times[-1]/2,256)
+            power = lombscargle(times,residual,2*np.pi/periods,normalize=True)
+            peak = int(np.argmax(power))
+            if power[peak]>.3:
+                output["candidate_period_s"] = float(periods[peak])
+    return output
+
+
+@router.get("/sessions/{ident}/csv")
+def session_report(ident: int):
+    import csv
+    with connection() as db:
+        if not db.execute("SELECT 1 FROM guide_sessions WHERE id=?",(ident,)).fetchone():
+            raise HTTPException(404,"Guiding session not found")
+        samples = db.execute("SELECT payload FROM guide_samples WHERE session_id=? ORDER BY utc",(ident,)).fetchall()
+    output=io.StringIO()
+    writer=csv.DictWriter(output,fieldnames=["utc","ra","dec","snr","ra_ms","dec_ms","ra_correction","dec_correction"])
+    writer.writeheader()
+    writer.writerows(json.loads(row[0]) for row in samples)
+    return Response(output.getvalue(), media_type="text/csv", headers={"Content-Disposition":f'attachment; filename="guiding-{ident}.csv"'})
+
+
+@router.get("/dark/{filename}")
+def export_dark(filename: str):
+    from fastapi.responses import FileResponse
+    with connection() as db:
+        row = db.execute("SELECT filename FROM guide_darks WHERE filename=?",(filename,)).fetchone()
+    if not row:
+        raise HTTPException(404,"Master dark not found")
+    return FileResponse(dark_directory()/row[0],media_type="application/fits",filename="guide-master-dark.fits")
+
+
+@router.get("/calibration/inputs")
+async def calibration_inputs(camera: int, mount: int):
+    try:
+        guide = acquisition.Camera(local_indi.URL, camera)
+        base = f"/devices/telescope/{mount}/"
+        pixels = await guide.read("pixelsizex")
+        declination = await local_indi.get(local_indi.URL,base+"declination")
+        control = await local_indi.get(local_indi.URL,base+"motioncontrols")
+        return {"pixel_size":pixels,"declination":declination,"guide_rate":control.get("guide_rate")}
+    except ValueError as exc:
+        raise HTTPException(409,str(exc)) from exc
+
+
+@router.get("/frame/{kind}")
+def frame(kind: Literal["jpeg","fits"]):
+    if guider.frame is None:
+        raise HTTPException(404,"Start looping to capture a guide frame")
+    if kind=="jpeg":
+        if guider.jpeg is None:
+            raise HTTPException(404,"The first guide preview is being generated")
+        return Response(guider.jpeg,media_type="image/jpeg",headers={"Cache-Control":"no-store"})
+    buffer = io.BytesIO()
+    header = fits.Header({"DATE-OBS":datetime.fromtimestamp(guider.frame_stamp,timezone.utc).isoformat()})
+    fits.writeto(buffer,guider.frame,header)
+    return Response(buffer.getvalue(),media_type="application/fits",
+                    headers={"Content-Disposition":'attachment; filename="guide-frame.fits"'})
+
+
+@router.post("/calibration/manual")
+async def manual_calibration(data: ManualCalibration):
+    async with acquisition.coordinator.controls:
+        if guider.alive or acquisition.coordinator.active or acquisition.coordinator.mount_job:
+            raise HTTPException(409,"Finish active hardware operations before saving calibration")
+        with connection() as db:
+            row = db.execute("SELECT settings FROM guide_profiles WHERE id=?",(data.profile,)).fetchone()
+        if not row:
+            raise HTTPException(404,"Guiding profile not found")
+        state = Guider()
+        state.profile = GuideProfile.model_validate_json(row[0])
+        state.ident = data.profile
+        try:
+            await state.check_mount()
+            state.context = await state.calibration_context()
+            samples = [[(sample.seconds,(sample.x,sample.y)) for sample in values] for values in (data.ra,data.dec)]
+            matrix = calibration_matrix(*samples)
+        except ValueError as exc:
+            raise HTTPException(422,str(exc)) from exc
+        state.store_matrix(matrix)
+        return {"matrix":matrix.tolist()}
+
+
+class GuideTuning(BaseModel):
+    aggressiveness_ra: float = Field(ge=.1,le=1)
+    aggressiveness_dec: float = Field(ge=.1,le=1)
+    dec_mode: Literal["auto","north","south","off"]
+
+
+@router.post("/tune")
+async def tune(data: GuideTuning):
+    async with acquisition.coordinator.controls:
+        if guider.mode not in ("Guiding","Paused") or not guider.alive:
+            raise HTTPException(409,"Start guiding before tuning live corrections")
+        with connection() as db:
+            row = db.execute("SELECT settings FROM guide_profiles WHERE id=?",(guider.ident,)).fetchone()
+            if not row:
+                raise HTTPException(404,"Guiding profile not found")
+            settings = GuideProfile.model_validate_json(row[0]).model_copy(update=data.model_dump())
+            db.execute("UPDATE guide_profiles SET settings=? WHERE id=?",(settings.model_dump_json(),guider.ident))
+        guider.profile = guider.profile.model_copy(update=data.model_dump())
+    return data
+
+
+@router.post("/manual-pulse")
+async def manual_pulse(data: GuideAction):
+    if data.direction is None:
+        raise HTTPException(422,"Select a pulse direction")
+    coordinator = acquisition.coordinator
+    async with coordinator.controls:
+        if guider.alive or coordinator.active or coordinator.mount_job or coordinator.manual_hold:
+            raise HTTPException(409,"Stop guiding and acquisition before sending a manual pulse")
+        with connection() as db:
+            row = db.execute("SELECT settings FROM guide_profiles WHERE id=?",(data.profile,)).fetchone()
+        if not row:
+            raise HTTPException(404,"Select a saved guide profile")
+        session = Guider()
+        session.profile = GuideProfile.model_validate_json(row[0])
+        axis = 0 if data.direction in ("east","west") else 1
+        sign = 1 if data.direction in ("west","north") else -1
+        try:
+            await session.pulse(axis,sign*data.pulse_ms/1000)
+        except ValueError as exc:
+            raise HTTPException(409,str(exc)) from exc
+    return {"direction":data.direction,"pulse_ms":data.pulse_ms}
+
+
+@router.post("/dither")
+async def dither_now(data: GuideAction):
+    coordinator = acquisition.coordinator
+    async with coordinator.controls:
+        if coordinator.active or coordinator.mount_job:
+            raise HTTPException(409,"Wait for active exposures before dithering")
+        if guider.mode != "Guiding" or not guider.alive:
+            raise HTTPException(409,"Start guiding before dithering")
+        try:
+            dither(guider.profile.dither_pixels,guider.profile.dither_ra_only)
+        except ValueError as exc:
+            raise HTTPException(409,str(exc)) from exc
+        coordinator.mount_job = "manual-dither"
+    try:
+        await guider.settle(guider.stop)
+    except (ValueError, acquisition.Cancelled) as exc:
+        raise HTTPException(409,str(exc)) from exc
+    finally:
+        if coordinator.mount_job=="manual-dither":
+            coordinator.mount_job = None
+    return {"state":guider.mode}
+
+
+@router.post("/{action}")
+async def command(action: str, data: GuideAction):
+    async with acquisition.coordinator.controls:
+        try:
+            if action=="stop":
+                await stop_all()
+            elif action=="select" and data.x is not None and data.y is not None and guider.mode in ("Looping","Idle"):
+                guider.selection = (data.x,data.y)
+            elif action=="pause" and guider.mode=="Guiding":
+                guider.mode = "Paused"
+                guider.settled_since = None
+            elif action=="resume" and guider.mode=="Paused":
+                guider.mode = "Guiding"
+            elif action in ("loop","calibrate","start","assistant","collect-dark"):
+                if action=="collect-dark" and not data.capped:
+                    raise ValueError("Cover the guide camera before collecting dark frames")
+                if acquisition.coordinator.mount_job or acquisition.coordinator.manual_hold:
+                    raise ValueError("Wait for the current mount operation")
+                with connection() as db:
+                    row = db.execute("SELECT settings FROM guide_profiles WHERE id=?",(data.profile,)).fetchone()
+                if not row:
+                    raise ValueError("Select a saved guiding profile")
+                await guider.configure(data.profile,GuideProfile.model_validate_json(row[0]),
+                                       {"loop":"Looping","calibrate":"Calibrating","start":"Guiding","assistant":"Assistant","collect-dark":"Dark collection"}[action],data.dark_count,data.assistant_seconds)
+            else:
+                raise ValueError("This guiding action is unavailable in the current state")
+        except (ValueError,OSError) as exc:
+            raise HTTPException(409,str(exc)) from exc
+    return {"state":guider.mode}
+
+
+def dither(distance, ra_only):
+    angle = np.random.uniform(0,2*np.pi)
+    offset = np.array([np.sign(np.cos(angle)),0]) if ra_only else np.array([np.cos(angle),np.sin(angle)])
+    if guider.matrix is None:
+        raise ValueError("Dither requires valid calibration")
+    if ra_only or guider.profile.dec_mode in ("off","north","south"):
+        offset = np.array([np.sign(np.cos(angle)),0])
+    magnitude = float(np.random.uniform(.25,1))*distance
+    shift = guider.matrix @ (offset/np.linalg.norm(guider.matrix,axis=0))
+    guider.target = guider.last + magnitude*shift/np.linalg.norm(shift)
+    guider.dithering = True
+    guider.settled_since = None

@@ -1,0 +1,151 @@
+import asyncio
+from datetime import datetime, timezone
+
+import pytest
+
+from astroapp import mount_workflows as motion
+from astroapp.acquisition import Plan
+
+
+def config(**changes):
+    values=dict(server_id=1,number=0,latitude=10,longitude=-84,elevation=300,
+                minimum_altitude=20,maximum_hour_angle=6,clearance_confirmed=True,identity="test")
+    return motion.MountConfig(**{**values,**changes})
+
+
+def test_scheduled_mount_does_not_require_legacy_safety_limits():
+    plan = Plan(server_id=1,camera=0,target="test",groups=[{"seconds":1}],mount=config(),
+                pointings=[{"ra":120,"dec":45}],start="2025-06-04T18:00:00Z")
+    assert "maximum_hour_angle" not in plan.mount.model_dump()
+    assert "safety_number" not in plan.mount.model_dump()
+
+
+def test_center_waits_for_first_successful_solve(monkeypatch):
+    actions=[]
+    class MountFixture:
+        config=config()
+        async def slew(self, target, stop, *, correction_deg=None):
+            actions.append(("slew",target.ra.deg,correction_deg))
+
+    async def fake_probe(camera, mount, seconds, stop, update, *, use_filter):
+        assert use_filter
+        actions.append(("solve",seconds))
+        return {"ra_icrs_deg":119 if len(actions)==2 else 120,"dec_icrs_deg":45}, datetime.now(timezone.utc)
+
+    monkeypatch.setattr(motion,"probe",fake_probe)
+    asyncio.run(motion.center(object(),MountFixture(),motion.Pointing(ra=120,dec=45),asyncio.Event(),lambda *_:None))
+    assert [action[0] for action in actions]==["slew","solve","slew","solve"]
+    assert actions[0][1] == 120
+    assert actions[2][1] == pytest.approx(121,abs=.01)
+    assert actions[0][2] is None
+    assert actions[2][2] == pytest.approx(.7071,abs=.001)
+
+
+def test_polar_takes_three_frames_and_two_equal_ra_steps(monkeypatch):
+    commands=[]
+    class MountFixture:
+        config=config()
+        async def current(self):
+            return 23.5,30
+        async def slew_driver(self,ra,dec,stop):
+            commands.append(("slew",ra,dec))
+
+    async def fake_probe(camera,mount,seconds,stop,update):
+        commands.append(("probe",seconds))
+        return {"ra_icrs_deg":2,"dec_icrs_deg":3,"positive_y_angle_at_center_deg_east_of_north":20,"parity":"positive"},datetime.now(timezone.utc)
+
+    import astroapp.astronomy as astronomy
+    monkeypatch.setattr(motion,"probe",fake_probe)
+    monkeypatch.setattr(astronomy,"polar_alignment",lambda data: {"count":len(data.samples)})
+    result=asyncio.run(motion.polar(object(),MountFixture(),motion.PolarConfig(degrees=15),asyncio.Event(),lambda *_:None))
+    assert result["count"]==3
+    assert result["reference"]["angle"]==20
+    assert commands==[("probe",3),("slew",.5,30),("probe",3),("slew",1.5,30),("probe",3)]
+
+
+def test_mount_slew_rejects_busy_guider(monkeypatch):
+    from types import SimpleNamespace
+    from astroapp import guiding
+    monkeypatch.setattr(guiding,"guider",SimpleNamespace(moves_mount=True))
+    with pytest.raises(ValueError,match="Stop guiding"):
+        asyncio.run(motion.require_idle_guider())
+
+
+def test_centering_tolerance_accepts_arcseconds_and_reads_legacy_plans():
+    baseline=config().model_dump()
+    baseline.pop("pointing_tolerance_arcsec")
+    assert motion.MountConfig.model_validate({**baseline,"pointing_tolerance_arcsec":5}).pointing_tolerance_arcsec==5
+    assert motion.MountConfig.model_validate({**baseline,"pointing_tolerance_arcmin":3}).pointing_tolerance_arcsec==180
+
+
+def test_slew_rate_uses_largest_for_goto_and_slows_for_corrections():
+    rates=[{"id":label,"label":label} for label in ("600x","1x","20x","60x","120x")]
+    assert motion.select_slew_rate(rates)=="600x"
+    assert motion.select_slew_rate(rates,.05)=="1x"
+    assert motion.select_slew_rate(rates,.3)=="20x"
+    assert motion.select_slew_rate(rates,1)=="120x"
+
+
+def test_target_altitude_explains_horizon_and_profile_minimum(monkeypatch):
+    import astropy.units as u
+    from astropy.coordinates import AltAz, SkyCoord
+    from astropy.time import Time
+    from datetime import datetime,timezone
+
+    stamp=Time.now()
+    mount=motion.Mount("fixture",config(minimum_altitude=35))
+    async def read(member):
+        assert member=="siteclock"
+        return {"latitude":10,"longitude":-84,"elevation":300,
+                "utc":datetime.now(timezone.utc).isoformat(),"sampled_at":datetime.now(timezone.utc).isoformat()}
+    monkeypatch.setattr(mount,"read",read)
+    frame=AltAz(obstime=stamp,location=mount.location)
+    for angle,error in [(-10,"below the horizon"),(20,"below the configured 35° minimum")]:
+        target=SkyCoord(az=90*u.deg,alt=angle*u.deg,frame=frame).icrs
+        with pytest.raises(ValueError,match=error) as raised:
+            asyncio.run(mount.check_target_altitude(target))
+        assert "mount’s location and time" in str(raised.value)
+
+
+@pytest.mark.parametrize(("filter_connected","expected"), [(True, (12,180)), (False, (8,100))])
+def test_centering_exposure_uses_current_filter_and_restores_gain(monkeypatch,filter_connected,expected):
+    from types import SimpleNamespace
+    import numpy as np
+    from astroapp import astronomy
+
+    choices = config().model_copy(update={
+        "solve_filterwheel": 7, "solve_filters": {2: motion.SolveFilter(exposure=12, gain=180)},
+    })
+    events = []
+
+    class Camera:
+        url = "indi"
+        base = "/devices/camera/1/"
+
+        async def read(self, key, **_):
+            return {"exposuremin": .1, "exposuremax": 90, "numx": 8, "numy": 8, "maxadu": 65535,
+                    "camerastate": 0, "canabortexposure": True, "gain": 40, "imageready": True}[key]
+
+        async def write(self, key, **params):
+            events.append((key, params))
+
+    async def get(url, path):
+        return filter_connected if path.endswith("connected") else 2
+
+    async def image(*args):
+        return np.zeros((8, 8), dtype=np.uint16)
+
+    async def solve(*args):
+        assert events[-1] == ("gain", {"Gain": 40})
+        return {"solved": True}
+
+    monkeypatch.setattr(motion.local_indi, "get", get)
+    monkeypatch.setattr(motion.local_indi, "camera_image", image)
+    monkeypatch.setattr(astronomy, "solve_path", solve)
+    monkeypatch.setattr(motion, "solve_defaults", lambda:motion.SolveDefaults(exposure=8,gain=100))
+    asyncio.run(motion.probe(Camera(), SimpleNamespace(config=choices), 3, asyncio.Event(),
+                             lambda *args, **kwargs: None, use_filter=True))
+    assert events == [
+        ("gain", {"Gain": expected[1]}), ("startexposure", {"Duration": expected[0], "Light": True}),
+        ("gain", {"Gain": 40}),
+    ]

@@ -1,0 +1,67 @@
+#!/usr/bin/python3 -I
+"""The only root command the AstroApp service can invoke."""
+import os
+import pwd
+import subprocess
+import sys
+from pathlib import PurePosixPath
+
+flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+
+
+def prepare(line):
+    path = PurePosixPath(line)
+    safe_roots = ("/home", "/srv", "/mnt", "/media", "/run/media")
+    if not path.is_absolute() or ".." in path.parts or str(path) in safe_roots:
+        raise ValueError("Choose an existing capture parent directory")
+    if not any(path.is_relative_to(root) for root in safe_roots):
+        raise ValueError("Choose a folder under /home, /srv, /mnt, /media or /run/media")
+    if path.is_relative_to("/home") and len(path.parts) < 4:
+        raise ValueError("Choose a subfolder inside the home directory")
+    base = path if path.name != "Astro Captures" else path.parent
+    service = pwd.getpwnam("astroapp")
+    opened = [os.open("/", flags)]
+    try:
+        for part in base.parts[1:]:
+            opened.append(os.open(part, flags, dir_fd=opened[-1]))
+        try:
+            os.mkdir("Astro Captures", 0o777, dir_fd=opened[-1])
+        except FileExistsError:
+            pass
+        child = os.open("Astro Captures", flags, dir_fd=opened[-1])
+        try:
+            # Ownership can be fixed by the OS mount options on FAT-family volumes.
+            try:
+                os.fchown(child, service.pw_uid, service.pw_gid)
+            except PermissionError:
+                pass
+            if os.fstat(child).st_mode & 0o777 != 0o777:
+                try:
+                    os.fchmod(child, 0o777)
+                except PermissionError:
+                    pass
+            if os.fstat(child).st_mode & 0o777 != 0o777:
+                raise ValueError("The volume masks folder permissions. Mount it with dmask=0000 and fmask=0111.")
+        finally:
+            os.close(child)
+        for fd in opened[1:]:
+            if os.fstat(fd).st_mode & 0o001:
+                continue
+            result = subprocess.run(["/usr/bin/setfacl", "-m", "u:astroapp:--x", f"/proc/self/fd/{fd}"],
+                                    pass_fds=(fd,), capture_output=True)
+            if result.returncode:
+                raise ValueError("AstroApp needs traverse permission. For USB volumes, check the mount options.")
+        print(base / "Astro Captures")
+    finally:
+        for fd in opened:
+            os.close(fd)
+
+
+try:
+    line = sys.stdin.readline(4097).rstrip("\n")
+    if not line or len(line) > 4096 or "\x00" in line:
+        raise ValueError("Invalid folder path")
+    prepare(line)
+except (ValueError, OSError) as exc:
+    print(str(exc), file=sys.stderr)
+    sys.exit(1)

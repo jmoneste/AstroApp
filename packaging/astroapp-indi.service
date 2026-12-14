@@ -1,0 +1,28 @@
+[Unit]
+Description=AstroApp local INDI equipment drivers
+Before=astroapp.service
+
+[Service]
+User=astroapp
+Group=astroapp
+SupplementaryGroups=dialout plugdev
+RuntimeDirectory=astroapp-indi
+RuntimeDirectoryMode=0750
+StateDirectory=astroapp-indi
+WorkingDirectory=/var/lib/astroapp-indi
+Environment=HOME=/var/lib/astroapp-indi
+Environment=ASTROAPP_PLAYERONE_WHEEL=/usr/bin/indi_playerone_wheel
+EnvironmentFile=-/etc/astroapp/playerone-wheel.env
+ExecStartPre=/usr/bin/mkfifo -m 0600 /run/astroapp-indi/dslr-control
+ExecStart=/usr/bin/indiserver -f /run/astroapp-indi/dslr-control -p 7624 -u /tmp/astroapp-indi -m 768 -r 0 /usr/bin/indi_asi_ccd /usr/bin/indi_asi_focuser /usr/bin/indi_asi_wheel /usr/bin/indi_asi_rotator /usr/bin/indi_playerone_ccd ${ASTROAPP_PLAYERONE_WHEEL} /usr/bin/indi_toupcam_ccd /usr/bin/indi_toupcam_wheel /usr/bin/indi_svbony_ccd /usr/bin/indi_svbonycam_ccd /usr/bin/indi_qhy_ccd /usr/bin/indi_terrans_powerboxgo_v2 /usr/bin/indi_wandererbox_pro_v3 /usr/bin/indi_canon_ccd /usr/bin/indi_nikon_ccd /usr/bin/indi_sony_ccd /usr/bin/indi_lx200_OnStep /usr/bin/indi_lx200am5 /usr/bin/indi_eqmod_telescope /usr/bin/indi_myfocuserpro2_focus
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

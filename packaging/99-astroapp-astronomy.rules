@@ -1,0 +1,4 @@
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="03c3", GROUP="astroapp", MODE="0660"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="a0a0", GROUP="astroapp", MODE="0660"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="03c3", GROUP="astroapp", MODE="0660"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="a0a0", GROUP="astroapp", MODE="0660"

@@ -1,0 +1,24 @@
+[Unit]
+Description=AstroApp observatory web application
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=astroapp
+Group=astroapp
+WorkingDirectory=/opt/astroapp/current
+EnvironmentFile=/etc/astroapp/astroapp.env
+Environment=PYTHONPATH=/opt/astroapp/current/server
+ExecStart=/opt/astroapp/current/venv/bin/python -m uvicorn astroapp.main:app --host 127.0.0.1 --port 8000 --workers 1 --proxy-headers --forwarded-allow-ips 127.0.0.1
+Restart=on-failure
+TimeoutStopSec=180
+UMask=0027
+NoNewPrivileges=false
+Environment=ASTROAPP_STORAGE_HELPER=/usr/local/libexec/astroapp-storage-prepare
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=false
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,39 @@
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name _;
+    ssl_certificate /etc/astroapp/tls/server.crt;
+    ssl_certificate_key /etc/astroapp/tls/server.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    location = /astroapp-local-ca.crt {
+        alias /etc/astroapp/tls/local-ca.crt;
+    }
+    client_max_body_size 1m;
+
+    location = /api/login {
+        limit_req zone=astroapp_login burst=5 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location = /api/astronomy/solve-upload {
+        client_max_body_size 128m;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 630s;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $astroapp_connection_upgrade;
+        proxy_read_timeout 630s;
+    }
+}

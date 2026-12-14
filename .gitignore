@@ -1,0 +1,31 @@
+.gradle/
+local.properties
+**/build/
+.idea/
+*.iml
+.venv/
+.pytest_cache/
+__pycache__/
+*.pyc
+dev-data/
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo
+.playwright-mcp/
+
+# Local observatory data and distributable archives
+/Framing Cache/
+/GUI Example/
+/releases/
+.env
+.env.*
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.fits
+*.fit
+*.fts
+*.pem
+*.key
+*.p12

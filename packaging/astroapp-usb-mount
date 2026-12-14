@@ -1,0 +1,41 @@
+#!/bin/bash
+set -euo pipefail
+[[ ${2:-} =~ ^[a-zA-Z0-9]+$ ]]
+part="/dev/$2"
+case "$1" in
+  mount)
+    [[ -b "$part" ]]
+    properties=$(udevadm info --query=property --name="$part")
+    grep -qx 'ID_BUS=usb' <<< "$properties"
+    filesystem=$(blkid -s TYPE -o value "$part")
+    uuid=$(blkid -s UUID -o value "$part")
+    [[ "$uuid" =~ ^[a-zA-Z0-9-]+$ ]]
+    folder="/mnt/astroapp-$uuid"
+    if findmnt -rn -S "$part" >/dev/null; then exit 0; fi
+    install -d -m 0755 "$folder"
+    options=nosuid,nodev,noexec
+    case "$filesystem" in
+      vfat|exfat|ntfs) options+=",uid=$(id -u astroapp),gid=$(id -g astroapp),umask=0002" ;;
+      ext4) ;;
+      *) exit 1 ;;
+    esac
+    mount -o "$options" "$part" "$folder"
+    printf '%s\n' "$folder" > "/run/astroapp-usb-$2"
+    if [[ "$filesystem" == ext4 ]]; then
+      export_folder="$folder/Astro Exports"
+      [[ ! -L "$export_folder" ]]
+      install -d -o astroapp -g astroapp -m 0775 "$export_folder"
+    fi
+    ;;
+  unmount)
+    state="/run/astroapp-usb-$2"
+    if [[ -f "$state" ]]; then
+      read -r folder < "$state"
+      [[ "$folder" =~ ^/mnt/astroapp-[a-zA-Z0-9-]+$ ]]
+      if mountpoint -q "$folder"; then umount "$folder"; fi
+      rm -f "$state"
+      rmdir "$folder"
+    fi
+    ;;
+  *) exit 1 ;;
+esac

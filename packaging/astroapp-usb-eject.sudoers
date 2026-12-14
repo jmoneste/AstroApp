@@ -1,0 +1,1 @@
+astroapp ALL=(root) NOPASSWD: /usr/local/libexec/astroapp-usb-eject ""

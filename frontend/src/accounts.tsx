@@ -1,0 +1,54 @@
+import {useEffect, useState} from 'react';
+
+type Api = <T>(path:string, init?:RequestInit)=>Promise<T>;
+type Account = {id:number; username:string; role:string};
+const post = (body:unknown):RequestInit => ({method:'POST',body:JSON.stringify(body)});
+
+export function Accounts({api, administrator}: {api:Api; administrator:boolean}) {
+  const [accounts,setAccounts] = useState<Account[]>([]);
+  const [username,setUsername] = useState('');
+  const [password,setPassword] = useState('');
+  const [role,setRole] = useState('viewer');
+  const [current,setCurrent] = useState('');
+  const [replacement,setReplacement] = useState('');
+  const [message,setMessage] = useState('');
+  const [error,setError] = useState('');
+  const [busy,setBusy] = useState(false);
+  useEffect(()=>{
+    if(administrator) void api<Account[]>('/api/accounts').then(setAccounts).catch(e=>setError(e.message));
+  },[api,administrator]);
+  async function perform(operation:()=>Promise<void>) {
+    setBusy(true); setError(''); setMessage('');
+    try {await operation()} catch(e) {setError(e instanceof Error ? e.message : String(e))}
+    finally {setBusy(false)}
+  }
+  return <section className="panel">
+    <h2>Account security</h2>
+    {message&&<p role="status">{message}</p>}{error&&<p className="error-box" role="alert">{error}</p>}
+    <form onSubmit={e=>{e.preventDefault();void perform(async()=>{
+      await api('/api/account/password',post({current_password:current,new_password:replacement}));
+      setCurrent('');setReplacement('');setMessage('Password changed. Other sessions were signed out.');
+    })}}>
+      <label>Current password<input autoComplete="current-password" type="password" required value={current} onChange={e=>setCurrent(e.target.value)}/></label>
+      <label>New password<input autoComplete="new-password" type="password" minLength={12} required value={replacement} onChange={e=>setReplacement(e.target.value)}/></label>
+      <button disabled={busy}>Change password</button>
+    </form>
+    {administrator&&<>
+      <h2>Viewer and operator accounts</h2>
+      <form onSubmit={e=>{e.preventDefault();void perform(async()=>{
+        await api('/api/accounts',post({username,password,role}));
+        setUsername('');setPassword('');setAccounts(await api<Account[]>('/api/accounts'));
+      })}}>
+        <label>New account username<input autoComplete="off" required pattern="[a-zA-Z0-9_.\-]{2,40}" value={username} onChange={e=>setUsername(e.target.value)}/></label>
+        <label>Initial password<input type="password" autoComplete="new-password" minLength={12} required value={password} onChange={e=>setPassword(e.target.value)}/></label>
+        <label>Role<select value={role} onChange={e=>setRole(e.target.value)}><option value="viewer">Viewer</option><option value="operator">Operator</option></select></label>
+        <button disabled={busy}>Create account</button>
+      </form>
+      {accounts.map(account=><div className="list-row" key={account.id}><span>{account.username} · {account.role}</span><button className="danger" disabled={busy}
+        onClick={()=>{if(confirm(`Remove account ${account.username}?`))void perform(async()=>{
+          await api('/api/accounts/'+account.id,{method:'DELETE'});
+          setAccounts(await api<Account[]>('/api/accounts'));
+        })}}>Remove account</button></div>)}
+    </>}
+  </section>;
+}

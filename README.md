@@ -38,5 +38,3 @@ Contributions are welcome. Reproductions from different cameras, drivers, tablet
 - [Current architecture and code layout](ARCHITECTURE.md)
 - [Contributors](CONTRIBUTORS.md)
 - [Third-party notices](THIRD_PARTY_LICENSES.md)
-
-The `app/` and Gradle files are the earlier Android client source. This README, the Ubuntu installer and the in-app manual describe the current WebApp.

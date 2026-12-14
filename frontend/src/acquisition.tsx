@@ -406,7 +406,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
     if(deviceName&&!grouped&&!readExposureGroups(groupStorageKey))setGroups(current=>current.map(group=>({...group,gain:defaultGain,offset:defaultOffset,binning:defaultBinning,temperature:defaultTemperature})));
   },[deviceName,defaultGain,defaultOffset,defaultBinning,defaultTemperature,groupStorageKey,grouped]);
   for (const entry of equipment.filter(item=>cameraCategories.includes(item.category))) {
-    const model=String(entry.properties.driver_model||entry.properties.alpaca_model||entry.model);
+    const model=String(entry.properties.driver_model||entry.model);
     const key=cameraKey(model);
     const full=cameraKey(entry.manufacturer+' '+entry.model);
     const driver=savedCameraNames.find(name=>[key,full].includes(cameraKey(name)));

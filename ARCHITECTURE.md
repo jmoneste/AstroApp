@@ -26,5 +26,3 @@ flowchart LR
 - `server/astroapp/local_indi.py` and `indi_stream.py` handle the local transport and device semantics.
 - `server/astroapp/images.py`, `astronomy.py` and `calculations.py` process images, solves and observing information.
 - `migrations/` defines the database schema. The root scripts and `packaging/` configure Ubuntu services.
-
-The earlier Android/Alpaca source is retained in `app/` and is independent of the current local INDI WebApp. [Current setup](INSTALLATION.md)

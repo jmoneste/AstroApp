@@ -13,11 +13,7 @@ if [[ "${ID:-}" != ubuntu ]]; then
     exit 1
 fi
 case "$(dpkg --print-architecture)" in amd64|arm64) ;; *) echo "Unsupported CPU architecture." >&2; exit 1;; esac
-case "${ASTROAPP_PROFILE:-alpaca}" in
-    alpaca) packages=() ;;
-    indi) packages=(indi-bin) ;;
-    *) echo "ASTROAPP_PROFILE must be alpaca or indi." >&2; exit 1 ;;
-esac
+packages=()
 if [[ ! -d /run/systemd/system ]]; then
     echo "A booted Ubuntu system with systemd is required." >&2
     exit 1

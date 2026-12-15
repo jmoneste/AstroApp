@@ -1,3 +1,4 @@
+import {NumberInput} from './number-input';
 import {useEffect,useRef,useState} from 'react';
 
 type Fix = {latitude:number; longitude:number; elevation?:number|null};
@@ -53,7 +54,7 @@ export function LocationFields({values,update,api}:{
   return <fieldset><legend>Observatory location</legend>
     <label>Latitude<input required placeholder="9.934 or 9° 56′ 2″ N" value={values.latitude} onChange={e=>update({latitude:e.target.value})}/></label>
     <label>Longitude<input required placeholder="-84.09 or 84° 5′ 24″ W" value={values.longitude} onChange={e=>update({longitude:e.target.value})}/></label>
-    <label>Elevation (m)<input type="number" step="any" value={values.elevation} onChange={e=>update({elevation:e.target.value})}/></label>
+    <label>Elevation (m)<NumberInput step="any" value={values.elevation} onChange={e=>update({elevation:e.target.value})}/></label>
     <button type="button" className="secondary" disabled={pending} onClick={()=>void locate()}>Location</button>
     {!window.isSecureContext&&<button type="button" className="secondary" onClick={()=>{
       popup.current=window.open(secureOrigin+'/?location-permission=1','astroapp-location','popup,width=540,height=420');

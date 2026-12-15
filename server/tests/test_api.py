@@ -161,3 +161,30 @@ def test_offline_catalog_designations(tmp_path, monkeypatch):
         with connection() as db:
             values=" ".join(row[0]+" "+row[1] for row in db.execute("SELECT name,aliases FROM celestial_objects"))
         assert set(map(int,re.findall(r"\bC0*(\d+)\b",values))) >= set(range(1,110))
+
+
+def test_oag_focal_length_follows_main_telescope(tmp_path, monkeypatch):
+    import time
+    from astroapp.database import connection
+
+    monkeypatch.setenv("ASTROAPP_DB", str(tmp_path/"state.sqlite"))
+    with TestClient(app) as client:
+        initialize_admin("test-password-long-enough")
+        client.post("/api/login", json={"password":"test-password-long-enough"})
+        scope = client.post("/api/equipment", json={"category":"Telescope", "model":"Main scope",
+                                                     "properties":{"focal_length_mm":750}}).json()["id"]
+        oag = client.post("/api/equipment", json={"category":"OAG", "model":"Off-axis fixture", "properties":{}}).json()["id"]
+        with connection() as db:
+            guide = db.execute(
+                "INSERT INTO guide_profiles(name,camera,mount,settings,modified) VALUES(?,?,?,?,?)",
+                ("OAG fixture", 2, 3, '{"focal_length":200}', time.time()),
+            ).lastrowid
+        response = client.post("/api/profiles",json={
+            "name":"OAG rig","slots":{"guide":2,"mount":3},"telescope_id":scope,"guide_scope_id":oag,
+            "guiding_profile_id":guide,"location":{"latitude":10,"longitude":-84,"elevation":100},"minimum_altitude":20,
+        })
+        assert response.status_code == 201, response.text
+        assert response.json()["guide_scope_id"] == oag
+        with connection() as db:
+            assert db.execute("SELECT json_extract(settings,'$.focal_length') FROM guide_profiles WHERE id=?",
+                              (guide,)).fetchone()[0] == 750

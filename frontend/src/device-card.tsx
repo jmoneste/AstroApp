@@ -1,4 +1,5 @@
-import {PowerBox,PowerBoxSerial} from './power-box';
+import {NumberInput} from './number-input';
+import {PowerBox,PowerBoxSerial,type PowerChange,type PowerData} from './power-box';
 import {useEffect,useState} from 'react';
 import {Cooling} from './cooling';
 import {AccessoryControls} from './accessories';
@@ -12,7 +13,7 @@ export function DeviceControls({api,path,kind,dslr=false,canOperate,openMount,vi
   const [reading,setReading]=useState<Readings>();
   const [error,setError]=useState('');
   const [busy,setBusy]=useState(false);
-  const [powerPending,setPowerPending]=useState<Set<string>>(new Set());
+  const [powerSaving,setPowerSaving]=useState(false);
   const [gain,setGain]=useState('');
   const [offset,setOffset]=useState(()=>typeof savedSettings?.offset==='number'?String(savedSettings.offset):'');
   useEffect(()=>{
@@ -38,20 +39,17 @@ export function DeviceControls({api,path,kind,dslr=false,canOperate,openMount,vi
     } catch(e){setError(e instanceof Error?e.message:String(e))}
     finally{setBusy(false)}
   }
-  async function changePower(bank:'dc'|'usb'|'restore',channel:string,enabled:boolean) {
-    const key=channel||bank;
-    setPowerPending(current=>new Set(current).add(key));
-    setError('');
+  async function changePower(changes:PowerChange[]) {
+    setPowerSaving(true);setError('');
     try {
-      await api(path+'/state',{method:'PUT',body:JSON.stringify({bank,channel,enabled})});
-      const result=await api<{readings:Readings}>(path);
-      setReading(result.readings);
+      const status=await api<PowerData>(path+'/state',{method:'PUT',body:JSON.stringify({changes})});
+      setReading(current=>({...current,powerstatus:{value:status,error:null}}));
+      return true;
     } catch(e) {
       setError(e instanceof Error?e.message:String(e));
+      return false;
     } finally {
-      setPowerPending(current=>{
-        const next=new Set(current);next.delete(key);return next;
-      });
+      setPowerSaving(false);
     }
   }
   async function mountRate(kind:'tracking'|'guiding', body:{mode:string}|{rate:number}) {
@@ -75,14 +73,15 @@ export function DeviceControls({api,path,kind,dslr=false,canOperate,openMount,vi
   return <>
     {reading&&<div className="row">
       <span className="device-status" data-connected={connected}>{connected?'Connected':'Disconnected'}</span>
-      {canOperate&&<button className="secondary" disabled={busy||powerPending.size>0} onClick={()=>void send('connection',{connected:!connected})}>{connected?'Disconnect':'Connect'}</button>}
+      {canOperate&&<button className="secondary" disabled={busy||powerSaving} onClick={()=>void send('connection',{connected:!connected})}>{connected?'Disconnect':'Connect'}</button>}
     </div>}
     {kind==='switch'&&canOperate&&reading&&!connected&&<PowerBoxSerial api={api} disabled={busy}
       port={typeof reading.serialport?.value==='string'?reading.serialport.value:''}
       save={port=>void send('serial',{port})}/>}
-    {kind==='switch'&&connected&&reading?.powerstatus?.value!=null&&
-      <PowerBox data={reading.powerstatus.value as Parameters<typeof PowerBox>[0]['data']} disabled={busy||!canOperate} pending={powerPending}
-        save={(bank,channel,enabled)=>void changePower(bank,channel,enabled)}/>}
+    {kind==='switch'&&<div hidden={!connected}>
+      <PowerBox key={path} data={reading?.powerstatus?.value as PowerData|undefined}
+        disabled={busy||!canOperate||!connected} saving={powerSaving} save={changePower}/>
+    </div>}
     {connected&&reading&&<>
       {kind==='camera'&&<>
         {!dslr&&<><dl className="device-values">
@@ -103,8 +102,8 @@ export function DeviceControls({api,path,kind,dslr=false,canOperate,openMount,vi
               <select value={gain} onChange={e=>setGain(e.target.value)}><option value="">Current ISO</option>
                 {(reading.isochoices.value as number[]).map(iso=><option key={iso} value={iso}>{iso}</option>)}
               </select></label>}
-            {!dslr&&typeof reading.gain?.value==='number'&&<label>Gain<input type="number" min="0" step="1" placeholder={value('gain')} value={gain} onChange={e=>setGain(e.target.value)}/></label>}
-            {typeof reading.offset?.value==='number'&&<label>Offset<input type="number" min="0" step="1" placeholder={value('offset')} value={offset} onChange={e=>setOffset(e.target.value)}/></label>}
+            {!dslr&&typeof reading.gain?.value==='number'&&<label>Gain<NumberInput min="0" step="1" placeholder={value('gain')} value={gain} onChange={e=>setGain(e.target.value)}/></label>}
+            {typeof reading.offset?.value==='number'&&<label>Offset<NumberInput min="0" step="1" placeholder={value('offset')} value={offset} onChange={e=>setOffset(e.target.value)}/></label>}
           </div>
           <button type="submit" className="secondary" disabled={busy||(!gain&&!offset)}>Apply camera settings</button>
         </form>}

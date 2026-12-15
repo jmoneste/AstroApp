@@ -14,7 +14,7 @@ Pending frames are complete only after the FITS has been stored. **Delete all fi
 
 1. Attach and power your equipment. Expand **Driver connection and diagnostics** and select **Refresh local devices**. The list should contain physically detected equipment. **Read state** shows the current driver readings.
 2. For a generic USB serial adapter, open **Identify a USB serial device**, select the matching driver and attached port, and set the baud rate only if your controller requires a specific value. **Verify and connect** runs the driver handshake. Keep generic adapters in their verified USB sockets.
-3. Assign equipment under its device submenu. Select **Telescope or lens** and **Guide scope** from the Equipment Database. The telescope supplies focal length for framing. The guide scope supplies focal length to the guiding profile.
+3. Assign equipment under its device submenu. Select **Telescope or lens** and **Guide scope** from the Equipment Database. The telescope supplies focal length for framing. The guide scope supplies focal length to the guiding profile. Select an OAG from the same dropdown to use the main telescope or lens focal length automatically.
 4. Choose **New profile** or **Edit profile**. Give the rig a name, enter its latitude and longitude in decimal or degrees/minutes/seconds, set elevation in metres, and enter the minimum altitude used by visibility and pointing workflows. Save when done.
 5. Select a saved profile to reconnect its assigned equipment. **Connect All** verifies connections. If an assigned device is missing, AstroApp names it in a dismissible message. **Disconnect All** releases connected drivers. **Delete profile** removes the configuration after confirmation.
 
@@ -245,3 +245,37 @@ Manual coordinates provide a position. Comet-rate compensation needs a motion es
 ## Help
 
 Use the contents and search to find a workspace by name, control or task. Open a section for the workflow and setting explanations, then choose **Open workspace** to try it. Use the repository's installation and hardware guides for Ubuntu setup and device compatibility.
+
+## Video Capture
+
+Use Video Capture for short, continuously streamed exposures of the planets, Moon, or Sun. Assign a video-capable INDI main camera and the mount in Profile management. Set the observing site and telescope or lens in the profile before using visual GoTo. Use one main camera per video session.
+
+### Planetary
+
+1. Open **Video Capture → Planetary**. AstroApp requests sidereal tracking on the connected mount. Confirm the reported rate in the status line.
+2. Select Mercury, Venus, Mars, Jupiter, Saturn, Uranus, or Neptune. **GoTo** uses the current time and observing site to calculate its apparent position. The same targets are accessible from the Solar system selector in **GoTo**.
+3. Start at **Native (Full Sensor)** so the target is easier to find. Start video preview and adjust exposure and gain until the disk is visible with a dark background and minimal clipping. The exposure field is in milliseconds. Leave gain blank to use the camera's current gain.
+4. Use **GoTo and center** with a connected mount, the effective focal length, and the camera orientation. The tracker isolates the resolved disk from background noise. If the planet is too faint or cloud obscures it, restore a visible image before trying again.
+
+### Lunar
+
+1. Select **Lunar** to request the mount's lunar tracking rate. Aim at the Moon with **GoTo**.
+2. Select **Full disk** when the entire Moon fits. Visual centering fits the illuminated outer limb with an apparent radius calculated for the observing site and time. A crescent can lack enough visible arc for a confident fit.
+3. Select **Partial disk** when the outer limb is visible in a limited field. Set the effective focal length, including a Barlow or reducer. The fit can infer the disk center beyond the current view. To keep a specific region in frame, choose **Select tracking feature** and click a visible crater or terminator detail, then stop preview and select **Center selected feature**.
+4. Select **Surface features** when the limb is out of view. Click a high-contrast crater or mare edge away from the border. A feature lock uses normalized cross-correlation and subpixel refinement. Choose a new feature if clouds or a large movement break the lock.
+
+### Solar
+
+1. Inspect and install a properly secured, undamaged front-aperture solar filter or use a certified solar telescope. Secure any unfiltered finder. Open **Solar** and acknowledge the warning only after the filter is installed. Every selection of the Solar tab presents the blocking warning again. Cancel returns to the previous mode.
+2. The mount status shows whether solar tracking was accepted. A mount that lacks the solar rate reports the current rate and a warning. Solar GoTo requires the mount to accept solar tracking.
+3. Use **Full disk** for the complete photosphere, **Partial disk** for a shorter limb arc, and **Solar flares and prominences** with a solar H-alpha system. Prominence mode uses the limb as its reference. Frame an individual feature with the feature selector when appropriate.
+4. Avoid clipping the limb. If the fit reports insufficient visual evidence, choose a larger or more distinct arc before issuing a centering command. The software cannot verify the physical filter.
+
+### Resolution, preview, and recording
+
+1. **Native** reads the full sensor. The presets center a fixed crop, subject to sensor geometry and the driver's alignment limits. **Custom** uses pixel coordinates measured from the upper-left of the full sensor. Enter X, Y, width and height, or draw a rectangle on a live preview. A drawn ROI applies on the next start.
+2. Fixed crops request camera subframing. **Center & Track within ROI** keeps the camera on full sensor readout and moves the output crop within it. This maintains constant recorded dimensions and Bayer parity. It requires enough margin to follow the target and uses full-sensor bandwidth. When the target is lost, the output crop holds its last position.
+3. The top edge angle is the camera's sky position angle east of north. At zero, north is up and east is right unless **Image east is left at 0°** is checked. Enter the effective focal length in mm. **Centering tolerance** is in sensor pixels. Corrections are bounded, and an ambiguous frame or a mount error ends visual centering. Use **Abort slew** for an active pointing operation.
+4. Stop preview and choose **Record SER**. Select 8-bit or 16-bit where supported. Set a duration or leave it blank to stop manually. AstroApp records the raw stream and serves a separate JPEG preview. The rate depends on camera settings, driver stream limits, USB, ROI, and storage. The display shows skipped frames when processing cannot keep up.
+5. **Stop video** closes the recording. Download the latest SER from the workspace or retrieve it from `Video/<UTC date>/<target>/` under the configured capture root. A recording continues on the mini PC when the browser disconnects. **Cancel acquisitions** also requests video stop.
+6. If no raw preview appears, check whether the driver exposes INDI video streaming and the requested pixel depth. A video job reserves the camera and mount resources, so stop it before starting DSO acquisition or changing tracking modes.

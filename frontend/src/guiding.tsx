@@ -1,3 +1,4 @@
+import {NumberInput} from './number-input';
 import {useEffect,useId,useRef,useState} from 'react';
 import {useRigDevices} from './rig-state';
 
@@ -196,7 +197,7 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
         }}>
           <div className="guide-settings">
             {([['aggressiveness_ra','RA aggressiveness (%)'],['aggressiveness_dec','DEC aggressiveness (%)']] as const).map(([key,label])=>
-              <label key={key}>{label}<input required type="number" min="10" max="100" step="1"
+              <label key={key}>{label}<NumberInput required min="10" max="100" step="1"
                 value={Math.round((useProfile[key]??.7)*100)} onChange={e=>handle({[key]:+e.target.value/100})}/></label>)}
             <label>DEC mode<select value={useProfile.dec_mode} onChange={e=>handle({dec_mode:e.target.value})}>
               {['auto','north','south','off'].map(mode=><option key={mode}>{mode}</option>)}</select></label>
@@ -212,7 +213,7 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
       <details><summary>Guide dark library</summary>
         <p>Cover the guide camera and select a saved profile. Dark collection uses that profile’s exposure, gain, offset and binning.</p>
         <form onSubmit={e=>{e.preventDefault();void run('collect-dark',{profile:useProfile.id,capped,dark_count:darkCount})}}>
-          <label>Dark exposures<input type="number" required min="3" max="15" step="1" value={darkCount} onChange={e=>setDarkCount(+e.target.value)}/></label>
+          <label>Dark exposures<NumberInput required min="3" max="15" step="1" value={darkCount} onChange={e=>setDarkCount(+e.target.value)}/></label>
           <label className="check"><input type="checkbox" checked={capped} onChange={e=>setCapped(e.target.checked)}/>Guide camera is covered</label>
           <button disabled={disabled||!!active||!guide?.Connected||!capped||!useProfile.id}>Collect guide darks</button>
         </form>
@@ -223,7 +224,7 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
     </section>}
     {settingsOnly&&<section className="rig-device"><h2>Guiding profile</h2>
       {error&&<p role="alert" className="error-box">{error}</p>}
-      <form id={formId} onSubmit={e=>{
+      <form key={profileId+':'+creating} id={formId} onSubmit={e=>{
         e.preventDefault();
         void run('profile',{...useProfile,dither_enabled:!!useProfile.dither_enabled}).then(result=>{if(result?.id){selectProfile(result.id);setProfile({...useProfile,id:result.id});onSettingsSaved?.(result.id)}});
       }}>
@@ -232,13 +233,13 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
             <option value="">New profile</option>{available.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
           </select></label>
           <label>Profile name<input name="guide-profile-name" required maxLength={80} value={useProfile.name} onChange={e=>handle({name:e.target.value})}/></label>
-          <div className="guide-settings">{numeric.map(([name,label,min,max])=><label key={name}>{label}<input type="number" min={min} max={max}
+          <div className="guide-settings">{numeric.map(([name,label,min,max])=><label key={name}>{label}<NumberInput min={min} max={max}
             step={['gain','max_ra_ms','max_dec_ms'].includes(name)?1:'any'}
             required={name==='focal_length'||name==='exposure'} readOnly={name==='focal_length'&&!!guideFocalLength} value={useProfile[name]??(name==='max_ra_ms'||name==='max_dec_ms'?useProfile.max_pulse:name==='settle_arcsec'?2:'')}
             onChange={e=>handle({[name]:e.target.value===''?undefined:+e.target.value})}/></label>)}</div>
           <div className="guide-settings">
             {([['aggressiveness_ra','RA aggressiveness (%)'],['aggressiveness_dec','DEC aggressiveness (%)']] as const).map(([key,name])=>
-              <label key={key}>{name}<input type="number" min="10" max="100" step="1" value={Math.round((useProfile[key]??.7)*100)}
+              <label key={key}>{name}<NumberInput min="10" max="100" step="1" value={Math.round((useProfile[key]??.7)*100)}
                 onChange={e=>handle({[key]:+e.target.value/100})}/></label>)}
             <label>DEC mode<select value={useProfile.dec_mode} onChange={e=>handle({dec_mode:e.target.value})}>
               {['auto','north','south','off'].map(mode=><option key={mode}>{mode}</option>)}</select></label>
@@ -259,9 +260,9 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
                 <label key={key}>{label}<select value={useProfile[key]??defaultValue} onChange={e=>handle({[key]:+e.target.value})}>
                   {options.map(option=><option key={option}>{option}</option>)}
                 </select></label>)}
-              <label>Dither every N light frames<input type="number" required min="1" max="1000" step="1"
+              <label>Dither every N light frames<NumberInput required min="1" max="1000" step="1"
                 value={useProfile.dither_every??1} onChange={e=>handle({dither_every:+e.target.value})}/></label>
-              <label>Timeout (seconds)<input type="number" required min="30" max="600" step="1"
+              <label>Timeout (seconds)<NumberInput required min="30" max="600" step="1"
                 value={useProfile.dither_timeout??60} onChange={e=>handle({dither_timeout:+e.target.value})}/></label>
               <label className="check"><input type="checkbox" checked={!!useProfile.dither_ra_only}
                 onChange={e=>handle({dither_ra_only:e.target.checked})}/>RA only</label>

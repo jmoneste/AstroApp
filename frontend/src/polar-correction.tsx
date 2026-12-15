@@ -1,3 +1,4 @@
+import {NumberInput} from './number-input';
 import {AduHistogram} from './adu-histogram';
 import {useCallback,useEffect,useRef,useState} from 'react';
 
@@ -114,9 +115,9 @@ export function PolarCorrection({api,baseline,canOperate}:{api:Api;baseline:Base
         </dl>
         <p role="status"><strong>{good?'Within tolerance':'Adjust the mount'}</strong> · {solvedPreview?(solvedPreview===preview?'Latest solved measurement':'Previous solved measurement'):'Three-point baseline'}</p>
         <div className="row">
-          <label>Exposure (s)<input type="number" min=".1" max="30" step=".1" value={exposure} onChange={e=>setExposure(+e.target.value)}/></label>
-          <label>Refresh interval (s)<input type="number" min="2" max="120" step="1" value={seconds} onChange={e=>setSeconds(+e.target.value)}/></label>
-          <label>Tolerance (arcsec)<input type="number" min="5" max="600" step="1" value={tolerance} onChange={e=>setTolerance(+e.target.value)}/></label>
+          <label>Exposure (s)<NumberInput min=".1" max="30" step=".1" value={exposure} onChange={e=>setExposure(+e.target.value)}/></label>
+          <label>Refresh interval (s)<NumberInput min="2" max="120" step="1" value={seconds} onChange={e=>setSeconds(+e.target.value)}/></label>
+          <label>Tolerance (arcsec)<NumberInput min="5" max="600" step="1" value={tolerance} onChange={e=>setTolerance(+e.target.value)}/></label>
         </div>
         <div className="row">
           <button type="button" disabled={!canOperate||busy||exposure<.1||exposure>30} onClick={()=>void measure()}>{busy?'Capturing or solving…':'Take correction exposure'}</button>

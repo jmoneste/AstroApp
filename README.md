@@ -11,6 +11,7 @@ AstroApp is a local astrophotography controller for an Ubuntu mini PC. It grew o
 - **Plan the night.** Search Messier, NGC, IC and Caldwell objects, calculate visibility and Moon separation, frame single panels or mosaics, and send them to Session Planner. Store and exchange compatible project JSON.
 - **Point and verify.** Use GoTo, plate-solve centering, a measured camera-angle overlay, automatic or manual polar alignment and supported rotator controls. Use the optional local N.I.N.A. survey cache when offline.
 - **Focus, guide and automate.** Use manual focus, autofocus and configured refocus triggers. Native INDI guiding includes calibration, per-axis correction plots, dark libraries, dither settlement and supported meridian-flip workflows. The scheduler runs on the mini PC after the browser disconnects.
+- **Capture planetary, lunar and solar video.** Record SER from a streaming-capable INDI camera, use native or cropped frames, and point using site-aware ephemerides and visual centering. Solar mode requires explicit filter acknowledgment.
 - **Capture scientific data.** Save full-resolution FITS locally, inspect JPEG previews and linear ADU histograms, build calibration frames, and copy or move files to USB with progress and safe eject.
 - **Analyze your setup.** Use equipment-linked sampling and guidescope calculators, automatic offset measurement, a measured exposure estimate and offline plate solving. Online comet lookup, DSS images and Clear Outside forecasts are optional.
 

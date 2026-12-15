@@ -1,3 +1,4 @@
+import {NumberInput} from './number-input';
 import {useProfileRig} from './rig';
 import {useEffect, useState} from 'react';
 
@@ -160,7 +161,7 @@ export function OpticsCalculator({mode,items,api}:{mode:Mode;items:Equipment[];a
     {Object.entries(notes).filter(([,note])=>note).map(([key,note])=><p key={key} className="muted">{note}</p>)}
     {mode==='Sampling'&&<div className="row">{[['Good seeing',1],['Average seeing',2],['Poor seeing',3.5]].map(([label,fwhm])=>
       <button key={label} className="secondary" onClick={()=>setValues(v=>({...v,fwhm_arcsec:String(fwhm)}))}>{label} · {fwhm}″</button>)}</div>}
-    <div className="form-fields">{fields.map(([key,label])=><label key={key}>{label}<input type="number" min={key.includes('binning')?1:0.000001}
+    <div className="form-fields">{fields.map(([key,label])=><label key={key}>{label}<NumberInput min={key.includes('binning')?1:0.000001}
       max={key.includes('binning')?16:undefined} step={key.includes('binning')?1:'any'} value={values[key]}
       readOnly={key.includes('focal_mm')||key.includes('pixel_um')||key.includes('multiplier')}
       onChange={e=>setValues({...values,[key]:e.target.value})}/></label>)}</div>

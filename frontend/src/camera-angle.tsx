@@ -1,3 +1,4 @@
+import {NumberInput} from './number-input';
 import {useCallback,useEffect,useRef,useState} from 'react';
 import {useRigDevices,cameraName,rotatorFor} from './rig-state';
 
@@ -86,7 +87,7 @@ export function useCameraAngle({api,target,servers,canOperate,visible}:{
       {rig.side&&<label>Main camera<select disabled={!!phase} value={camera} onChange={e=>{setCamera(e.target.value);setResult(null);setFrame(null)}}>
         <option value="">Choose a connected camera</option>{devices.map(item=><option value={item.DeviceNumber} key={item.DeviceNumber}>{cameraName(rig,item)}</option>)}
       </select></label>}
-      <label>Angle exposure (s)<input type="number" min=".1" max="30" step=".1" value={exposure} disabled={!!phase} onChange={e=>setExposure(+e.target.value)}/></label>
+      <label>Angle exposure (s)<NumberInput min=".1" max="30" step=".1" value={exposure} disabled={!!phase} onChange={e=>setExposure(+e.target.value)}/></label>
       <button disabled={!camera||!!phase||!canOperate||exposure<.1||exposure>30} onClick={()=>void run(capture)}>Get camera angle</button>
     </div>
     {phase&&<p role="status">{phase}</p>}

@@ -1,3 +1,4 @@
+import {NumberInput} from './number-input';
 import {SurveySourceSelect,surveyURL,surveyError,useSurveySource} from './survey';
 import {VisibleTargetCard,type CatalogObject,type VisibilityList} from './visible-target-card';
 import {AccessorySelect,cameraCategories,profileCamera,type Equipment} from './equipment-optics';
@@ -211,7 +212,7 @@ export function Astronomy({view, api, equipment=[],onFraming}: {view: AstronomyV
           })}
         </select></label>}
         {view==='Plate Solving'&&<label>Or select a FITS, JPEG or PNG from this device (up to 128 MiB)<input type="file" accept=".fits,.fit,.fts,.jpeg,.jpg,.png" onChange={e=>setFile(e.target.files?.[0]??null)}/></label>}
-        {fields.filter(([key])=>key!=='min_altitude').map(([key,label]) => <label key={key}>{label}<input type="number" step="any" required={key !== 'scale'}
+        {fields.filter(([key])=>key!=='min_altitude').map(([key,label]) => <label key={key}>{label}<NumberInput step="any" required={key !== 'scale'}
           value={values[key]} onChange={e => setValues({...values,[key]:e.target.value})}/></label>)}
         {view === 'Sky Atlas and GoTo' && <label>Start time (browser local time)<input type="datetime-local" value={start} onChange={e => setStart(e.target.value)}/></label>}
         {view === 'Sky Atlas and GoTo'&&<LocationFields values={site} update={change=>setSite(current=>({...current,...change}))} api={api}/>}
@@ -222,7 +223,7 @@ export function Astronomy({view, api, equipment=[],onFraming}: {view: AstronomyV
         <form onSubmit={event=>{event.preventDefault();void listVisible(0)}}>
           <label>Filter target name<input maxLength={100} value={targetFilter} onChange={e=>setTargetFilter(e.target.value)}/></label>
           <div className="visible-target-filter-grid">
-            <label>Minimum altitude (°)<input type="number" required min="0" max="90" step="any" value={values.min_altitude}
+            <label>Minimum altitude (°)<NumberInput required min="0" max="90" step="any" value={values.min_altitude}
               onChange={e=>setValues(current=>({...current,min_altitude:e.target.value}))}/></label>
             <label>Object type<select value={objectType} onChange={e=>setObjectType(e.target.value)}>
               <option value="all">All types</option><option value="nebula">Nebula</option>
@@ -232,9 +233,9 @@ export function Astronomy({view, api, equipment=[],onFraming}: {view: AstronomyV
               <option value="popularity">Popularity</option><option value="altitude">Peak altitude</option>
               <option value="hours">Hours above minimum altitude</option><option value="size">Angular size</option>
             </select></label>
-            <label>Minimum size (arcmin)<input type="number" min="0" max="10800" step="any" value={minSize}
+            <label>Minimum size (arcmin)<NumberInput min="0" max="10800" step="any" value={minSize}
               onChange={e=>setMinSize(e.target.value)}/></label>
-            <label>Maximum size (arcmin)<input type="number" min="0" max="10800" step="any" value={maxSize}
+            <label>Maximum size (arcmin)<NumberInput min="0" max="10800" step="any" value={maxSize}
               onChange={e=>setMaxSize(e.target.value)}/></label>
           </div>
           <label className="check"><input type="checkbox" checked={filterField} onChange={e=>setFilterField(e.target.checked)}/>
@@ -248,13 +249,13 @@ export function Astronomy({view, api, equipment=[],onFraming}: {view: AstronomyV
               <option value="">Choose equipment</option>{equipment.filter(item=>cameraCategories.includes(item.category)&&Number(item.properties.sensor_width_mm)>0&&Number(item.properties.sensor_height_mm)>0)
                 .map(item=><option key={item.id} value={item.id}>{item.manufacturer} {item.model}</option>)}
             </select></label>
-            <label>Minimum frame fill (%)<input type="number" required min="1" max="100" step="any" value={fieldFill}
+            <label>Minimum frame fill (%)<NumberInput required min="1" max="100" step="any" value={fieldFill}
               onChange={e=>setFieldFill(e.target.value)}/></label>
             <AccessorySelect label="Reducer or Barlow" items={equipment} onChange={setMultiplier}/>
             {field&&<p className="muted">{field.width_deg.toFixed(2)}° × {field.height_deg.toFixed(2)}° field</p>}
           </div>}
           <label className="check"><input type="checkbox" checked={avoidMoon} onChange={e=>setAvoidMoon(e.target.checked)}/>Avoid targets near a full moon</label>
-          {avoidMoon&&<label>Minimum separation (°) when the Moon is at least 90% lit<input type="number" min="0" max="180" value={moonSeparation} onChange={e=>setMoonSeparation(e.target.value)}/></label>}
+          {avoidMoon&&<label>Minimum separation (°) when the Moon is at least 90% lit<NumberInput min="0" max="180" value={moonSeparation} onChange={e=>setMoonSeparation(e.target.value)}/></label>}
           <button disabled={pending}>Find visible targets</button>
         </form>
       </section>}

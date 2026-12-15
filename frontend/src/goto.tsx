@@ -1,3 +1,5 @@
+import {solarTargets} from './video-capture';
+import {NumberInput} from './number-input';
 import {SkyThumbnail} from './sky-thumbnail';
 import {useEffect,useRef,useState} from 'react';
 import {mountRequest} from './mount-plan';
@@ -10,7 +12,7 @@ const oppositeDirection:Record<string,string>={up:'down',down:'up',left:'right',
 type Hold={id?:string;timer?:ReturnType<typeof setTimeout>;stopped:boolean};
 type Readings=Record<string,{value:unknown;error:string|null}>;
 
-export function GoTo({api,servers,canOperate,visible=true}: {api:Api;servers:{id:number;name:string}[];canOperate:boolean;visible?:boolean}) {
+export function GoTo({api,servers,canOperate,visible=true,onSolarSystem}: {api:Api;servers:{id:number;name:string}[];canOperate:boolean;visible?:boolean;onSolarSystem:(target:string)=>void}) {
   const {rig,mount,ready}=useRigDevices(api,servers[0]?.id,visible);
   const [target,setTarget]=useState({ra:'',dec:''});
   const [query,setQuery]=useState('');
@@ -95,6 +97,9 @@ export function GoTo({api,servers,canOperate,visible=true}: {api:Api;servers:{id
   }
   return <div className="two">
     <section className="panel"><h2>Choose a target</h2>
+      <label>Solar system target<select value="" onChange={event=>{if(event.target.value)onSolarSystem(event.target.value)}}>
+        <option value="">Select a target for video GoTo</option>{solarTargets.map(body=><option key={body}>{body}</option>)}
+      </select></label>
       <form onSubmit={event=>{
         event.preventDefault();
         void act(async()=>setMatches(await api<ObjectMatch[]>('/api/catalog/objects?q='+encodeURIComponent(query.trim()))));
@@ -119,8 +124,8 @@ export function GoTo({api,servers,canOperate,visible=true}: {api:Api;servers:{id
           setMessage(`GoTo finished at RA ${result.ra_hours.toFixed(4)} h, Dec ${result.dec_degrees.toFixed(4)}°.`);
         });
       }}>
-        <label>RA (ICRS degrees)<input type="number" required min="0" max="359.999999" step="any" value={target.ra} onChange={e=>setTarget({...target,ra:e.target.value})}/></label>
-        <label>Declination (ICRS degrees)<input type="number" required min="-90" max="90" step="any" value={target.dec} onChange={e=>setTarget({...target,dec:e.target.value})}/></label>
+        <label>RA (ICRS degrees)<NumberInput required min="0" max="359.999999" step="any" value={target.ra} onChange={e=>setTarget({...target,ra:e.target.value})}/></label>
+        <label>Declination (ICRS degrees)<NumberInput required min="-90" max="90" step="any" value={target.dec} onChange={e=>setTarget({...target,dec:e.target.value})}/></label>
         <button disabled={busy||!connected||parked||moving||!canOperate}>GoTo target</button>
       </form>
       {error&&<p className="error-box" role="alert">{error}</p>}

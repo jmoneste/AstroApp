@@ -148,7 +148,7 @@ def test_power_box_uses_reported_ports_voltage_and_state_save(monkeypatch):
         members = {element.attrib["name"]: element.text for element in message}
         commands.append((field, list(members.items())))
         device[field].state = "Alert"
-        alerts[key] = updates[key] = 1
+        alerts[key] = updates[key] = updates.get(key, 0) + 1
 
         async def readback():
             await asyncio.sleep(.02)
@@ -159,15 +159,64 @@ def test_power_box_uses_reported_ports_voltage_and_state_save(monkeypatch):
 
     backend = SimpleNamespace(power_updates=updates, power_alerts=alerts, send_newVector=send, send=send_bank)
     monkeypatch.setattr(local_indi, "service", lambda _: backend)
-    assert local_indi.power_status(device)["voltage"] == 12.3
-    assert len(local_indi.power_status(device)["channels"]) == 5
-    asyncio.run(local_indi.set_power_state(backend, device, "usb", "USB_PORT_1", True))
-    asyncio.run(local_indi.set_power_state(backend, device, "restore", "", True))
-    assert commands == [("USB_PORTS", [("USB_PORT_1", "On"), ("USB_PORT_2", "Off"), ("USB_PORT_3", "On")]),
+    assert local_indi.power_status(device, backend)["voltage"] == 12.3
+    assert len(local_indi.power_status(device, backend)["channels"]) == 5
+    device["USB_PORTS"].state = device["POWER_CHANNELS"].state = "Idle"
+    assert all(port["enabled"] is None for port in local_indi.power_status(device, backend)["channels"])
+    with pytest.raises(ValueError, match="has not confirmed USB"):
+        asyncio.run(local_indi.set_power_states(backend, device, [("usb", "USB_PORT_1", True)]))
+    assert commands == []
+    updates[device.devicename, "USB_PORTS"] = 1
+    asyncio.run(local_indi.set_power_states(backend, device, [
+        ("usb", "USB_PORT_1", True), ("usb", "USB_PORT_2", True), ("restore", "", True),
+    ]))
+    assert commands == [("USB_PORTS", [("USB_PORT_1", "On"), ("USB_PORT_2", "On"), ("USB_PORT_3", "On")]),
                         ("STATE_SAVE", [("SAVE_STATE", "On"), ("DISABLE_SAVE", "Off")])]
-    assert local_indi.power_status(device)["restore"]
+    assert local_indi.power_status(device, backend)["restore"]
     with pytest.raises(local_indi.Unsupported):
-        asyncio.run(local_indi.set_power_state(backend, device, "dc", "POWER_CHANNEL_99", False))
+        asyncio.run(local_indi.set_power_states(backend, device, [("dc", "POWER_CHANNEL_99", False)]))
+
+
+@pytest.mark.parametrize("usb_reset", [False, True])
+def test_patched_terrans_targets_only_named_outlets(monkeypatch, usb_reset):
+    import asyncio
+    from types import SimpleNamespace
+
+    class Property(dict):
+        enable = True
+        perm = "rw"
+        state = "Alert"
+
+    class Device(dict):
+        devicename = "TerransPowerBoxGoV2"
+
+    device = Device(CONNECTION=Property(CONNECT="On", DISCONNECT="Off"),
+                    DRIVER_INFO=Property(DRIVER_VERSION="1.3"),
+                    USB_PORTS=Property(USB_PORT_1="Off", USB_PORT_2="Off"))
+    device["CONNECTION"].state = "Ok"
+    key = (device.devicename, "USB_PORTS")
+
+    async def send(message):
+        assert [(member.attrib["name"], member.text) for member in message] == [("USB_PORT_2", "On")]
+        device["USB_PORTS"]["USB_PORT_2"] = "On"
+        device["USB_PORTS"].state = "Ok"
+        backend.power_updates[key] = 1
+
+    backend = SimpleNamespace(power_updates={}, power_alerts={}, send=send)
+    async def settle(seconds):
+        assert seconds == 1
+        if usb_reset:
+            device["USB_PORTS"]["USB_PORT_2"] = "Off"
+
+    monkeypatch.setattr(local_indi, "service", lambda _: backend)
+    monkeypatch.setattr(local_indi.asyncio, "sleep", settle)
+    changes = [("usb", "USB_PORT_2", True)]
+    if usb_reset:
+        with pytest.raises(ValueError, match="did not retain"):
+            asyncio.run(local_indi.set_power_states(backend, device, changes))
+    else:
+        asyncio.run(local_indi.set_power_states(backend, device, changes))
+    assert device["USB_PORTS"]["USB_PORT_1"] == "Off"
 
 
 def test_wanderer_pro_v3_independent_outlet_confirmation(monkeypatch):
@@ -210,11 +259,13 @@ def test_wanderer_pro_v3_independent_outlet_confirmation(monkeypatch):
     backend = SimpleNamespace(power_updates=updates, power_alerts=alerts, send_newVector=send)
     monkeypatch.setattr(local_indi, "service", lambda _: backend)
     assert "switch" in local_indi.kinds(device)
-    assert local_indi.power_status(device)["voltage"] == 12.4
-    assert local_indi.power_status(device)["restore"] is None
-    asyncio.run(local_indi.set_power_state(backend, device, "usb", "USB2.0_1-3", False))
+    assert local_indi.power_status(device, backend)["voltage"] == 12.4
+    assert local_indi.power_status(device, backend)["restore"] is None
+    for field in ("DC3-4", "USB3.0_2"):
+        updates[device.devicename, field] = 1
+    asyncio.run(local_indi.set_power_states(backend, device, [("usb", "USB2.0_1-3", False)]))
     assert readback
-    assert {p["id"]: p["enabled"] for p in local_indi.power_status(device)["channels"]} == {
+    assert {p["id"]: p["enabled"] for p in local_indi.power_status(device, backend)["channels"]} == {
         "DC3-4": True, "USB3.0_2": True, "USB2.0_1-3": False,
     }
 

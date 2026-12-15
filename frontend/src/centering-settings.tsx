@@ -1,3 +1,4 @@
+import {NumberInput} from './number-input';
 import {useEffect,useState} from 'react';
 
 type Api=<T>(path:string, init?:RequestInit)=>Promise<T>;
@@ -26,8 +27,8 @@ export function CenteringSettings({api,canOperate}:{api:Api;canOperate:boolean})
         .then(()=>setSaved(true)).catch(error=>setError(String(error))).finally(()=>setBusy(false));
     }}>
       <fieldset disabled={!canOperate||busy}>
-        <label>Exposure (s)<input required type="number" min=".001" max="120" step="any" value={exposure} onChange={e=>{setExposure(e.target.value);setSaved(false)}}/></label>
-        <label>Gain<input type="number" min="0" max="1000000" step="1" placeholder="Current camera gain" value={gain} onChange={e=>{setGain(e.target.value);setSaved(false)}}/></label>
+        <label>Exposure (s)<NumberInput required min=".001" max="120" step="any" value={exposure} onChange={e=>{setExposure(e.target.value);setSaved(false)}}/></label>
+        <label>Gain<NumberInput min="0" max="1000000" step="1" placeholder="Current camera gain" value={gain} onChange={e=>{setGain(e.target.value);setSaved(false)}}/></label>
         <button>Save defaults</button>
       </fieldset>
     </form>

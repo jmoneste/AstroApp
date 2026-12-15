@@ -5,6 +5,8 @@ import {DiagnosticTrace} from './diagnostic-trace';
 import type {FramingTarget} from './astronomy';
 import {Focus} from './focus';
 import {Guiding} from './guiding';
+import {VideoCapture} from './video-capture';
+import {NumberInput} from './number-input';
 import {CacheSettings} from "./cache-settings";
 import {Navigation,names,type DeviceMenu} from "./navigation";
 import {LocationPermission} from "./location";
@@ -24,6 +26,9 @@ import {Accounts} from './accounts';
 
 import {OpticsCalculator, opticalKeys, opticalLabels, type Equipment} from './equipment-optics';
 const Help=lazy(()=>import('./help').then(module=>({default:module.Help})));
+function OpticalInput({text,...props}:{text:boolean}&React.ComponentPropsWithoutRef<'input'>) {
+  return text?<input {...props} type="text"/>:<NumberInput {...props}/>;
+}
 type Server = {id:number;name:string;url:string};
 type Device = {DeviceName:string;DeviceType:string;DeviceNumber:number;UniqueID:string;Connected?:boolean;SerialConfigurable?:boolean;Port?:string};
 async function api<T>(path:string, init:RequestInit={}):Promise<T> {
@@ -40,6 +45,7 @@ function App(){
  const [brightness,setBrightness]=useState(()=>Number(localStorage.getItem('astro-brightness')||'100'));
  useEffect(()=>{localStorage.setItem('astro-night',String(night));localStorage.setItem('astro-brightness',String(brightness))},[night,brightness]);
  const [tab,setTab]=useState('Dashboard'),[items,setItems]=useState<Equipment[]>([]),[servers,setServers]=useState<Server[]>([]),[devices,setDevices]=useState<Device[]>([]);
+ const [videoTarget,setVideoTarget]=useState<{target:string;sequence:number}>();
  const [incomingFraming,setIncomingFraming]=useState<FramingTarget|null>(null);
  const [framing,setFraming]=useState<FramingSelection|null>(null);
  const [framingDraft,setFramingDraft]=useState<FramingSelection|null>(null);
@@ -109,7 +115,11 @@ function App(){
  {['Dashboard','Imaging','AutoRun','Calibration Frames','Offset','Image Gallery','Session Planner','Polar Alignment'].includes(tab)&&<Acquisition onOffsetSaved={(id,offset)=>setItems(current=>current.map(item=>item.id===id
    ?{...item,properties:{...item.properties,offset}}:item))} key={tab} view={tab} visible={visible} api={api} servers={servers} equipment={items} framing={tab==='Session Planner'?framing:null} onPlanLoaded={setFraming} canShutdown={role==='administrator'} importFraming={()=>{if(framingDraft)setFraming(framingDraft);else setTab('Framing and Mosaic')}} canOperate={role!=='viewer'}/>}
 
- {tab==='GoTo'&&<GoTo visible={visible} api={api} servers={servers} canOperate={role!=='viewer'}/>}
+ {tab==='GoTo'&&<GoTo visible={visible} api={api} servers={servers} canOperate={role!=='viewer'} onSolarSystem={target=>{
+   setVideoTarget(current=>({target,sequence:(current?.sequence??0)+1}));setTab('Video Capture');
+ }}/>}
+ {tab==='Video Capture'&&<VideoCapture visible={visible} api={api} server={servers[0]?.id} equipment={items}
+   requested={videoTarget} canOperate={role!=='viewer'}/>}
  {tab==='Guiding'&&<Guiding visible={visible} api={api} server={servers[0]?.id} canOperate={role!=='viewer'}/>}
  {tab==='Comet Imaging'&&<CometImaging visible={visible} api={api} server={servers[0]?.id} canOperate={role!=='viewer'}/>}
  {tab==='Focus'&&<Focus visible={visible} api={api} server={servers[0]?.id} canOperate={role!=='viewer'}/>} 
@@ -189,7 +199,7 @@ function App(){
    key==='ccdtemperature'&&typeof value.value==='number'?`${value.value.toFixed(1)} °C`:value.error?'Unavailable':typeof value.value==='object'?JSON.stringify(value.value):String(value.value)}</b></div>)}
  </>}
  </section></div></details>}
- {tab==='Equipment Database'&&<div className="two"><section className="panel"><h2>{editing?'Edit equipment':'Add equipment'}</h2><form onSubmit={e=>{e.preventDefault();void action(async()=>{const properties={...editing?.properties};for(const key of opticalKeys(category)){delete properties[key];const value=optical[key]?.trim();if(value)properties[key]=key==='driver_model'?value:Number(value);}const body={category,manufacturer,model,properties};await api(editing?`/api/equipment/${editing.id}`:'/api/equipment',editing?{method:'PUT',body:JSON.stringify(body)}:post(body));setEditing(null);setModel('');setManufacturer('');setOptical({});await refresh()})}}><label>Category<select value={category} onChange={e=>setCategory(e.target.value)}>{['Telescope','Camera lens','Main camera','Guide camera','Mount','Guide scope','OAG','Reducer','Barlow','Extender','Focuser','Filter wheel','Filter','Accessory'].map(x=><option key={x}>{x}</option>)}</select></label><label>Manufacturer<input value={manufacturer} onChange={e=>setManufacturer(e.target.value)}/></label><label>Model<input value={model} onChange={e=>setModel(e.target.value)} required/></label>{opticalKeys(category).map(key=><label key={key}>{opticalLabels[key]}<input type={key==='driver_model'?'text':'number'}
+ {tab==='Equipment Database'&&<div className="two"><section className="panel"><h2>{editing?'Edit equipment':'Add equipment'}</h2><form onSubmit={e=>{e.preventDefault();void action(async()=>{const properties={...editing?.properties};for(const key of opticalKeys(category)){delete properties[key];const value=optical[key]?.trim();if(value)properties[key]=key==='driver_model'?value:Number(value);}const body={category,manufacturer,model,properties};await api(editing?`/api/equipment/${editing.id}`:'/api/equipment',editing?{method:'PUT',body:JSON.stringify(body)}:post(body));setEditing(null);setModel('');setManufacturer('');setOptical({});await refresh()})}}><label>Category<select value={category} onChange={e=>setCategory(e.target.value)}>{['Telescope','Camera lens','Main camera','Guide camera','Mount','Guide scope','OAG','Reducer','Barlow','Extender','Focuser','Filter wheel','Filter','Accessory'].map(x=><option key={x}>{x}</option>)}</select></label><label>Manufacturer<input value={manufacturer} onChange={e=>setManufacturer(e.target.value)}/></label><label>Model<input value={model} onChange={e=>setModel(e.target.value)} required/></label>{opticalKeys(category).map(key=><label key={key}>{opticalLabels[key]}<OpticalInput text={key==='driver_model'}
  min={key==='gain'||key==='offset'?0:0.000001} step={key==='gain'||key==='offset'?1:'any'} value={optical[key]??''} onChange={e=>setOptical({...optical,[key]:e.target.value})}/></label>)}<button disabled={busy||role!=='administrator'}>{editing?'Save changes' :'Add to inventory'}</button>{editing&&<button type="button" className="secondary" onClick={()=>{setEditing(null);setModel('');setManufacturer('');setOptical({})}}>Cancel</button>}</form></section><section className="panel"><h2>Inventory</h2><button className="secondary" disabled={busy} onClick={()=>{if(confirm('Import the supplied equipment list and available verified specifications?'))void action(async()=>{await api('/api/equipment/import-initial',post({}));await refresh()})}}>Import supplied inventory</button>{items.length===0&&<p className="muted">No equipment added yet.</p>}{[...new Set(items.map(item=>item.category))].sort().map(section=>
  <details key={section}><summary>{section} · {items.filter(item=>item.category===section).length}</summary>
  {items.filter(item=>item.category===section).map(i=><div className="list-row" key={i.id}><div><b>{i.manufacturer} {i.model}</b><small>{i.category}</small>{i.properties.derived&&typeof i.properties.derived==='object'?<details><summary>Telescope capabilities</summary>

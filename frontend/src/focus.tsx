@@ -1,3 +1,4 @@
+import {NumberInput} from './number-input';
 import {RefocusSettings} from './refocus-settings';
 import {useEffect,useState} from 'react';
 import {cameraName,useRigDevices} from './rig-state';
@@ -95,7 +96,7 @@ export function Focus({api,server,canOperate,visible=true}:{api:Api;server?:numb
       <fieldset disabled={movingDisabled}><legend>Manual focus</legend>
         <div className="guide-settings">
           {([['fine','Fine step',1,10000],['coarse','Coarse step',1,10000],['limit','Travel limit (steps)',1,reading?.maximum]] as const).map(([key,label,min,max])=>
-            <label key={key}>{label}<input type="number" min={min} max={max} step="1" value={settings[key]}
+            <label key={key}>{label}<NumberInput min={min} max={max} step="1" value={settings[key]}
               onChange={e=>setSettings({...settings,[key]:key==='limit'?e.target.value:Number(e.target.value)})}/></label>)}
         </div>
         <label className="check"><input type="checkbox" checked={settings.reverse} onChange={e=>setSettings({...settings,reverse:e.target.checked})}/>Reverse direction</label>
@@ -103,7 +104,7 @@ export function Focus({api,server,canOperate,visible=true}:{api:Api;server?:numb
           {([['In · coarse',settings.coarse,-sign],['In · fine',settings.fine,-sign],['Out · fine',settings.fine,sign],['Out · coarse',settings.coarse,sign]] as const)
             .map(([label,step,direction])=><button key={label} className="secondary" disabled={movingDisabled||!valid} onClick={()=>void submit('move',step,direction)}>{label}</button>)}
         </div>
-        <label>Go to position (steps)<input type="number" min="0" max={settings.limit?+settings.limit:reading?.maximum} step="1"
+        <label>Go to position (steps)<NumberInput min="0" max={settings.limit?+settings.limit:reading?.maximum} step="1"
           value={absolute} onChange={e=>setAbsolute(e.target.value)}/></label>
         <button className="secondary" disabled={movingDisabled||!valid||absolute===''||+absolute<0||!Number.isInteger(+absolute)}
           onClick={()=>void submit('goto')}>Move and preview</button>
@@ -112,7 +113,7 @@ export function Focus({api,server,canOperate,visible=true}:{api:Api;server?:numb
         <div className="guide-settings">
           {([['exposure','Exposure (seconds)',.05,30,'any'],['step','Autofocus step size',1,10000,1],
             ['initial_steps','Initial offset (steps × step size)',1,8,1],['backlash','Backlash (motor steps)',0,10000,1]] as const)
-            .map(([key,label,min,max,step])=><label key={key}>{label}<input type="number" min={min} max={max} step={step}
+            .map(([key,label,min,max,step])=><label key={key}>{label}<NumberInput min={min} max={max} step={step}
               value={settings[key]} onChange={e=>setSettings({...settings,[key]:Number(e.target.value)})}/></label>)}
         </div>
         <p className="muted">Start from rough focus. AstroApp tracks one unsaturated star, measures both sides of focus, then verifies the best position.</p>

@@ -1,3 +1,4 @@
+import {NumberInput} from './number-input';
 import {useState} from 'react';
 
 type Api = <T>(path: string, init?: RequestInit)=>Promise<T>;
@@ -28,7 +29,7 @@ export function BackgroundEstimate({api,job,sequence}: {api: Api; job: string; s
         job_id:job,sequence,...Object.fromEntries(Object.entries(settings).map(([key,value])=>[key,+value]))
       })}).then(setResult).catch(e=>setError(e.message)).finally(()=>setPending(false));
     }}>
-      {inputFields.map(([key,label])=><label key={key}>{label}<input type="number" min="0" step="any" required
+      {inputFields.map(([key,label])=><label key={key}>{label}<NumberInput min="0" step="any" required
         value={settings[key]} onChange={e=>setSettings({...settings,[key]:e.target.value})}/></label>)}
       <button disabled={pending}>Estimate threshold</button>
     </form></details>

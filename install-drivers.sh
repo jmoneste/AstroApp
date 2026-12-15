@@ -46,6 +46,12 @@ check_drivers || { echo "The installed INDI packages do not include the complete
 if ! command -v gphoto2 >/dev/null; then
     apt-get install -y --no-install-recommends gphoto2
 fi
+# Build the driver with per-member writes and hardware outlet readback.
+if ! command -v g++ >/dev/null || ! command -v patch >/dev/null || ! command -v curl >/dev/null ||
+    [[ ! -f /usr/include/libindi/indipowerinterface.h ]]; then
+    apt-get install -y --no-install-recommends g++ patch curl libindi-dev
+fi
+bash packaging/build-terrans-powerbox.sh /usr/local/libexec/astroapp/indi_terrans_powerboxgo_v2
 if [[ "${1:-}" == --prepare ]]; then exit 0; fi
 if ! systemctl is-active --quiet astroapp-indi && [[ -n $(ss -H -ltn 'sport = :7624') ]]; then
     echo "Another service is already using the INDI port 7624." >&2

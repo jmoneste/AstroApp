@@ -1,3 +1,4 @@
+import {NumberInput} from './number-input';
 import {useState} from 'react';
 
 export function Cooling({api,path,setpoint,canSet,canSwitch,onChanged}: {
@@ -19,7 +20,7 @@ export function Cooling({api,path,setpoint,canSet,canSwitch,onChanged}: {
     finally{setBusy(false)}
   }
   return <form onSubmit={event=>{event.preventDefault();if(canSet&&temperature!=='')void command({temperature:Number(temperature)})}}>
-    {canSet&&<label>Cooling setpoint (°C)<input type="number" required min="-15" max="30" step="any"
+    {canSet&&<label>Cooling setpoint (°C)<NumberInput required min="-15" max="30" step="any"
       placeholder="Enter setpoint" value={temperature} onChange={event=>setDraft(event.target.value)}/></label>}
     <div className="row">
       {canSet&&<button disabled={busy||temperature===''}>Set temperature</button>}

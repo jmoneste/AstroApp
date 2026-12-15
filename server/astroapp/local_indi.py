@@ -34,6 +34,7 @@ class Client(IPyClient):
         super().__init__(indihost="127.0.0.1",indiport=7624)
         self.images = {}
         self.pending = set()
+        self.video_receivers = {}
         self.cooler_updates = {}
         self.guide_updates = {}
         self.slew_updates = {}
@@ -70,6 +71,13 @@ class Client(IPyClient):
             self.power_updates[key] = self.power_updates.get(key, 0) + 1
             if event.state == "Alert":
                 self.power_alerts.setdefault(key, self.power_updates[key])
+        if event.eventtype == "Delete" or (
+            event.eventtype == "Set" and event.vectorname == "CONNECTION" and event.get("DISCONNECT") == "On"
+        ):
+            for key in tuple(self.power_updates):
+                if key[0] == event.devicename and (event.vectorname in (None, "CONNECTION", key[1])):
+                    self.power_updates.pop(key, None)
+                    self.power_alerts.pop(key, None)
         if event.eventtype == "ConnectionLost":
             self.power_updates.clear()
             self.power_alerts.clear()
@@ -102,6 +110,11 @@ class Client(IPyClient):
             self.motion_updates[key] = self.motion_updates.get(key, 0) + 1
         if event.eventtype == "Set" and event.vectorname == "TELESCOPE_HOME":
             self.home_updates[event.devicename] = self.home_updates.get(event.devicename, 0) + 1
+        if event.eventtype == "SetBLOB" and event.vectorname == "CCD1":
+            receiver = self.video_receivers.get(event.devicename)
+            if receiver:
+                for name, payload in event.items():
+                    receiver(payload, event.sizeformat[name][1].lower(), time.time_ns())
         if event.eventtype == "SetBLOB" and event.devicename in self.pending and event.vectorname == "CCD1":
             for name, value in event.items():
                 if event.sizeformat[name][1].lower() == ".fits" and len(value) <= 256*1024**2:
@@ -464,7 +477,7 @@ async def get(url,path,**params):
     if member=="connected":
         return device_connected(device)
     if kind == "switch" and member == "powerstatus":
-        return power_status(device)
+        return power_status(device, backend)
     if kind == "switch" and member == "serialport":
         return value(device, "DEVICE_PORT", "PORT")
     if member=="name":return device.devicename
@@ -768,26 +781,50 @@ WANDERER_OUTLETS = {
     "usb": {"USB3.0_1": "USB 3.0 port 1", "USB3.0_2": "USB 3.0 port 2", "USB3.0_3": "USB 3.0 port 3",
             "USB2.0_1-3": "USB 2.0 ports 1–3", "USB2.0_4-6": "USB 2.0 ports 4–6"},
 }
-POWER_FIELDS = frozenset(POWER_BANKS.values()) | {"POWER_Monitor"} | {
+POWER_FIELDS = frozenset(POWER_BANKS.values()) | {"POWER_Monitor", "POWER_SENSORS"} | {
     field for outlets in WANDERER_OUTLETS.values() for field in outlets
 }
 
 
-def power_status(device):
+def power_state_known(backend, device, field, prop):
+    if field in ("POWER_CHANNELS", "USB_PORTS") and terrans_named_outlets(device):
+        return prop.state == "Ok"
+    if prop.state == "Busy":
+        return False
+    key = (device.devicename, field)
+    if backend.power_updates.get(key, 0) > backend.power_alerts.get(key, 0):
+        return True
+    # Terrans publishes unchanged defaults only in the definition. The
+    # voltage update follows its DC and USB polling in the same timer cycle.
+    sensors = device.get("POWER_SENSORS")
+    if (field in ("POWER_CHANNELS", "USB_PORTS") and prop.state != "Alert"
+            and sensors is not None and sensors.state == "Ok"):
+        with suppress(Unsupported, ValueError):
+            voltage = number(device, "POWER_SENSORS", "SENSOR_VOLTAGE")
+            return math.isfinite(voltage) and voltage > 0 and (
+                prop.state == "Ok" or all(value == "Off" for value in prop.values())
+            )
+    return False
+
+
+def power_status(device, backend):
     channels = []
     wanderer = device.devicename == WANDERER_PRO_V3
     for bank in ("dc", "usb"):
         if wanderer:
             for field, label in WANDERER_OUTLETS[bank].items():
                 prop = writable_vector(device, field)
-                if prop.get("INDI_ENABLED") == "On" or prop.get("INDI_DISABLED") == "On":
+                if {"INDI_ENABLED", "INDI_DISABLED"} <= prop.keys():
+                    valid = {prop["INDI_ENABLED"], prop["INDI_DISABLED"]} == {"On", "Off"}
+                    valid = valid and power_state_known(backend, device, field, prop)
                     channels.append({"bank": bank, "id": field, "label": label,
-                                     "enabled": prop["INDI_ENABLED"] == "On"})
+                                     "enabled": prop["INDI_ENABLED"] == "On" if valid else None})
         else:
             prop = writable_vector(device, POWER_BANKS[bank])
             if prop:
+                valid = power_state_known(backend, device, POWER_BANKS[bank], prop)
                 channels.extend({"bank": bank, "id": key, "label": prop.member(key).label or key,
-                                 "enabled": prop[key] == "On"} for key in prop)
+                                 "enabled": prop[key] == "On" if valid else None} for key in prop)
     restore = writable_vector(device, POWER_BANKS["restore"])
     readings = {}
     field = "POWER_Monitor" if wanderer else "POWER_SENSORS"
@@ -802,31 +839,76 @@ def power_status(device):
             "SAVE_STATE" in restore and "DISABLE_SAVE" in restore else None, **readings}
 
 
-async def set_power_state(backend, device, bank, channel, enabled):
+def terrans_named_outlets(device):
+    with suppress(Unsupported):
+        return (device.devicename == "TerransPowerBoxGoV2"
+                and value(device, "DRIVER_INFO", "DRIVER_VERSION") in ("1.2", "1.3"))
+    return False
+
+
+async def set_power_states(backend, device, requested):
     if not device_connected(device):
         raise ValueError("Connect the power box first")
-    separate_outlet = device.devicename == WANDERER_PRO_V3 and bank != "restore"
-    field = POWER_BANKS[bank]
-    if separate_outlet:
-        if channel not in WANDERER_OUTLETS[bank]:
-            raise Unsupported("The driver does not expose that outlet")
-        field = channel
-    prop = writable_vector(device, field)
-    if separate_outlet:
-        if not {"INDI_ENABLED", "INDI_DISABLED"} <= prop.keys():
-            raise Unsupported("The driver does not expose that outlet")
-        changes = {"INDI_ENABLED": "On" if enabled else "Off", "INDI_DISABLED": "Off" if enabled else "On"}
-    elif bank == "restore":
-        if "SAVE_STATE" not in prop or "DISABLE_SAVE" not in prop:
-            raise Unsupported("The driver does not expose power-off state retention")
-        changes = {"SAVE_STATE": "On" if enabled else "Off", "DISABLE_SAVE": "Off" if enabled else "On"}
-    else:
-        if channel not in prop:
-            raise Unsupported("The driver does not expose that outlet")
-        changes = dict(prop.items())
-        changes[channel] = "On" if enabled else "Off"
-    if all(prop[k] == v for k, v in changes.items()):
-        return
+    vectors = {}
+    for bank, channel, enabled in requested:
+        separate = device.devicename == WANDERER_PRO_V3 and bank != "restore"
+        field = channel if separate else POWER_BANKS[bank]
+        prop = writable_vector(device, field)
+        if separate:
+            if channel not in WANDERER_OUTLETS[bank] or not {"INDI_ENABLED", "INDI_DISABLED"} <= prop.keys():
+                raise Unsupported("The driver does not expose that outlet")
+            members = {"INDI_ENABLED": enabled, "INDI_DISABLED": not enabled}
+        elif bank == "restore":
+            if not {"SAVE_STATE", "DISABLE_SAVE"} <= prop.keys():
+                raise Unsupported("The driver does not expose power-off state retention")
+            members = {"SAVE_STATE": enabled, "DISABLE_SAVE": not enabled}
+        else:
+            if channel not in prop:
+                raise Unsupported("The driver does not expose that outlet")
+            members = {channel: enabled}
+        vectors.setdefault((field, bank, separate), {}).update(
+            {member: "On" if selected else "Off" for member, selected in members.items()}
+        )
+
+    for (field, bank, separate), members in vectors.items():
+        prop = writable_vector(device, field)
+        if not members.keys() <= prop.keys():
+            raise Unsupported("A power outlet became unavailable. Refresh the power box before retrying.")
+        if not separate and bank != "restore" and not terrans_named_outlets(device):
+            # Fetch current values immediately before writing the ordered vector.
+            if members.keys() != prop.keys() and not power_state_known(backend, device, field, prop):
+                raise ValueError(f"The power box has not confirmed {bank.upper()} outlet states.")
+            changes = {member: members.get(member, prop[member]) for member in prop}
+        else:
+            changes = members
+        if (all(prop[k] == v for k, v in changes.items()) and
+                power_state_known(backend, device, field, prop)):
+            continue
+        if terrans_named_outlets(device) and bank != "restore":
+            # Stagger outlet power-up to let downstream USB devices enumerate.
+            for member, desired in changes.items():
+                if not device_connected(device):
+                    raise ValueError("The power box lost its USB connection during Save. Check which outlets applied before retrying.")
+                prop = vector(device, field)
+                if prop[member] != desired or not power_state_known(backend, device, field, prop):
+                    await write_power_vector(backend, device, field, bank, separate, {member: desired})
+                    if bank == "usb" and desired == "On":
+                        await asyncio.sleep(1)
+        else:
+            await write_power_vector(backend, device, field, bank, separate, changes)
+
+    if terrans_named_outlets(device):
+        if not device_connected(device):
+            raise ValueError("The power box lost its USB connection during Save. Check which outlets applied before retrying.")
+        for (field, _, _), members in vectors.items():
+            prop = writable_vector(device, field)
+            if not all(prop.get(member) == value for member, value in members.items()) or not power_state_known(
+                backend, device, field, prop
+            ):
+                raise ValueError(f"The power box did not retain all requested {field} settings. Check the outlet readings before retrying.")
+
+
+async def write_power_vector(backend, device, field, bank, separate_outlet, changes):
     key = (device.devicename, field)
     revision = backend.power_updates.get(key, 0)
     monitor_key = (device.devicename, "POWER_Monitor")
@@ -845,6 +927,8 @@ async def set_power_state(backend, device, bank, channel, enabled):
     deadline = asyncio.get_running_loop().time() + 10
     while asyncio.get_running_loop().time() < deadline:
         service(URL)
+        if not device_connected(device):
+            raise ValueError("The power box lost its USB connection during Save. Check which outlets applied before retrying.")
         current = vector(device, field)
         updated = backend.power_updates.get(key, 0)
         if updated > revision:
@@ -853,12 +937,14 @@ async def set_power_state(backend, device, bank, channel, enabled):
             if separate_outlet:
                 # Most Wanderer vectors echo the requested state before serial telemetry reports it.
                 # USB 3.0 port 1 publishes only the device telemetry.
-                first_readback = revision + (1 if channel == "USB3.0_1" else 2)
+                first_readback = revision + (1 if field == "USB3.0_1" else 2)
                 if (updated >= first_readback and backend.power_updates.get(monitor_key, 0) > monitor_revision
                         and matches and current.state in ("Ok", "Idle")):
                     return
-            elif matches and (current.state == "Ok" or
-                              alert_revision is not None and updated > alert_revision and current.state != "Busy"):
+            elif matches and current.state == "Ok":
+                return
+            elif (matches and not terrans_named_outlets(device) and alert_revision is not None
+                  and updated > alert_revision and current.state != "Busy"):
                 return
         await asyncio.sleep(.1)
     raise ValueError("The power box did not confirm the requested outlet states. Check the current readings before retrying.")
@@ -934,7 +1020,7 @@ async def assign_serial(backend, device, path, baud_rate=None):
 async def put(url,path,**params):
     backend,device,kind,member=selected(url,path)
     if kind == "switch" and member == "powerstate":
-        await set_power_state(backend, device, params["Bank"], params["Channel"], params["Enabled"])
+        await set_power_states(backend, device, params["Changes"])
         return
     if member=="connected":
         async with backend.connection_lock:

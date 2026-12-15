@@ -1,3 +1,4 @@
+import {NumberInput} from './number-input';
 import {useEffect,useState,type ReactNode} from 'react';
 import {loadRig} from './rig';
 
@@ -49,9 +50,9 @@ export function OffsetCalibration({api, settings, disabled, apply, cameraSelecto
       })}).then(value=>{setJob(value.id);localStorage.setItem('astroapp.offset.job',value.id)})
         .catch(e=>setError(e.message)).finally(()=>setBusy(false));
     }}>
-      <fieldset><legend>Advanced sweep range</legend><label>First offset<input type="number" required min="0" max="65535" value={first} onChange={e=>setFirst(e.target.value)}/></label>
-      <label>Offset increment<input type="number" required min="1" max="1000" value={step} onChange={e=>setStep(e.target.value)}/></label>
-      <label>Number of offsets<input type="number" required min="3" max="24" value={points} onChange={e=>setPoints(e.target.value)}/></label>
+      <fieldset><legend>Advanced sweep range</legend><label>First offset<NumberInput required min="0" max="65535" value={first} onChange={e=>setFirst(e.target.value)}/></label>
+      <label>Offset increment<NumberInput required min="1" max="1000" value={step} onChange={e=>setStep(e.target.value)}/></label>
+      <label>Number of offsets<NumberInput required min="3" max="24" value={points} onChange={e=>setPoints(e.target.value)}/></label>
       </fieldset><label className="check"><input type="checkbox" required checked={capped} onChange={e=>setCapped(e.target.checked)}/>The camera is capped and ready for dark exposures</label>
       <button disabled={disabled||busy||!capped}>Start Offset calculation</button>
     </form>

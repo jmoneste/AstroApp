@@ -1,0 +1,184 @@
+--- a/Terrans_PowerBoxGo_V2.cpp
++++ b/Terrans_PowerBoxGo_V2.cpp
+@@ -34,0 +35 @@
++#include <poll.h>
+@@ -40,0 +42,9 @@
++static int reconnectAttempts = 0;
++
++static bool serialAvailable(int fd)
++{
++    if (fd < 0)
++        return false;
++    pollfd descriptor {fd, 0, 0};
++    return poll(&descriptor, 1, 0) >= 0 && !(descriptor.revents & (POLLERR | POLLHUP | POLLNVAL));
++}
+@@ -58 +68 @@
+-    setVersion(1, 1);
++    setVersion(1, 3);
+@@ -290,7 +300,4 @@
+-            // Check response based on command sent
+-            char expectedRes[CMD_LEN] = {0};
+-            if (port == 0 || port == 1) // USB3.0 A, B
+-                snprintf(expectedRes, CMD_LEN, "*U%c%d11N", static_cast<int>('A' + port), enabled ? 1 : 0);
+-            else // USB2.0 E, F
+-                snprintf(expectedRes, CMD_LEN, "*U%c%d1NN", static_cast<int>('E' + (port - 2)), enabled ? 1 : 0);
+-            return !strcmp(res, expectedRes);
++            // Firmware uses different trailing flags for enabled and disabled
++            // ports. Validate the response type, port letter and state bit.
++            return strlen(res) >= 4 && res[0] == '*' && res[1] == 'U'
++                   && res[2] == "ABEF"[port] && res[3] == (enabled ? '1' : '0');
+@@ -312,0 +320,38 @@
++        if (strcmp(name, "CONNECTION") == 0)
++            reconnectAttempts = 0;
++
++        // Match by name. Older libindi builds interpret the incoming
++        // vector by index, which is unsafe for partial USB or DC updates.
++        auto applyOutlets = [&](auto &outlets, auto writeOutlet)
++        {
++            if (!outlets.isNameMatch(name))
++                return false;
++            bool ok = serialAvailable(serialConnection->getPortFD());
++            if (!ok)
++            {
++                outlets.setState(IPS_ALERT);
++                outlets.apply();
++                return true;
++            }
++            for (int j = 0; j < n; ++j)
++            {
++                const int i = outlets.findWidgetIndexByName(names[j]);
++                if (i < 0)
++                {
++                    ok = false;
++                    continue;
++                }
++                if (outlets.getState() == IPS_OK && outlets[i].getState() == states[j])
++                    continue;
++                if (!(this->*writeOutlet)(i, states[j] == ISS_ON))
++                    ok = false;
++            }
++            // TimerHit publishes physical state after polling the device.
++            outlets.setState(ok ? IPS_BUSY : IPS_ALERT);
++            outlets.apply();
++            return true;
++        };
++        if (applyOutlets(PI::PowerChannelsSP, &TerransPowerBoxGoV2::SetPowerPort) ||
++                applyOutlets(PI::USBPortSP, &TerransPowerBoxGoV2::SetUSBPort))
++            return true;
++
+@@ -416 +461 @@
+-    if (!isConnected() || setupComplete == false)
++    if (isConnected() && !serialAvailable(serialConnection->getPortFD()))
+@@ -418 +463,5 @@
+-        SetTimer(100);
++        Disconnect();
++        setConnected(false, IPS_ALERT, "Power box USB serial connection lost");
++        updateProperties();
++        reconnectAttempts = 8;
++        SetTimer(1000);
+@@ -421,11 +470 @@
+-
+-    // Update PowerInterface properties
+-    char res[CMD_LEN] = {0};
+-    bool powerChanged = false;
+-    bool usbChanged = false;
+-    bool stateSaveChanged = false;
+-    bool sensorsChanged = false;
+-    bool mcuTempChanged = false;
+-
+-    // Get Power Channel States
+-    for (size_t i = 0; i < PI::PowerChannelsSP.size(); ++i)
++    if (!isConnected())
+@@ -433,2 +472 @@
+-        const char *portCmds[] = {">GDA#", ">GDB#", ">GDC#", ">GDD#", ">GDE#"};
+-        if (i < sizeof(portCmds) / sizeof(portCmds[0]))
++        if (reconnectAttempts > 0)
+@@ -436 +474,2 @@
+-            if (sendCommand(portCmds[i], res))
++            --reconnectAttempts;
++            if (access(serialConnection->port(), F_OK) == 0 && Connect())
+@@ -438,13 +477,3 @@
+-                // Response format: *DA1NNN (channel A, state 1), *DB0NNN (channel B, state 0), etc.
+-                // res[2] is the channel letter (A, B, C, D, E)
+-                // res[3] is the state ('1' for ON, '0' for OFF)
+-                char expectedChannel = 'A' + i;
+-                if (strlen(res) >= 4 && res[2] == expectedChannel)
+-                {
+-                    ISState newState = (res[3] == '1') ? ISS_ON : ISS_OFF;
+-                    if (PI::PowerChannelsSP[i].getState() != newState)
+-                    {
+-                        PI::PowerChannelsSP[i].setState(newState);
+-                        powerChanged = true;
+-                    }
+-                }
++                reconnectAttempts = 0;
++                setConnected(true, IPS_OK, "Power box USB serial connection restored");
++                updateProperties();
+@@ -452,0 +482,2 @@
++        SetTimer(1000);
++        return;
+@@ -454 +485 @@
+-    if (powerChanged)
++    if (!setupComplete)
+@@ -456 +487,2 @@
+-        PI::PowerChannelsSP.apply();
++        SetTimer(100);
++        return;
+@@ -459,2 +491,7 @@
+-    // Get USB Port States
+-    for (size_t i = 0; i < PI::USBPortSP.size(); ++i)
++    // Update PowerInterface properties
++    char res[CMD_LEN] = {0};
++    bool stateSaveChanged = false;
++    bool sensorsChanged = false;
++    bool mcuTempChanged = false;
++
++    auto pollOutlets = [&](auto &outlets, const auto &commands, char kind, const char *letters)
+@@ -462,2 +499,3 @@
+-        const char *usbCmds[] = {">GUA#", ">GUB#", ">GUE#", ">GUF#"};
+-        if (i < sizeof(usbCmds) / sizeof(usbCmds[0]))
++        bool complete = outlets.size() == sizeof(commands) / sizeof(commands[0]);
++        bool changed = false;
++        for (size_t i = 0; i < outlets.size() && i < sizeof(commands) / sizeof(commands[0]); ++i)
+@@ -465 +503,2 @@
+-            if (sendCommand(usbCmds[i], res))
++            if (!sendCommand(commands[i], res) || strlen(res) < 4 || res[0] != '*' ||
++                    res[1] != kind || res[2] != letters[i] || (res[3] != '0' && res[3] != '1'))
+@@ -467,15 +506,2 @@
+-                // Response format: *UA000N (USB A, OFF), *UB111N (USB B, ON) for USB3.0 A/B
+-                // Response format: *UE00NN (USB E, OFF), *UF11NN (USB F, ON) for USB2.0 E/F
+-                // res[2] is the USB port letter (A, B, E, F)
+-                // res[3] is the first state bit ('1' for ON, '0' for OFF)
+-                const char *portLetters = "ABEF";
+-                char expectedPort = portLetters[i];
+-                if (strlen(res) >= 4 && res[2] == expectedPort)
+-                {
+-                    ISState newState = (res[3] == '1') ? ISS_ON : ISS_OFF;
+-                    if (PI::USBPortSP[i].getState() != newState)
+-                    {
+-                        PI::USBPortSP[i].setState(newState);
+-                        usbChanged = true;
+-                    }
+-                }
++                complete = false;
++                continue;
+@@ -482,0 +509,3 @@
++            const ISState state = res[3] == '1' ? ISS_ON : ISS_OFF;
++            changed |= outlets[i].getState() != state;
++            outlets[i].setState(state);
+@@ -484,5 +513,10 @@
+-    }
+-    if (usbChanged)
+-    {
+-        PI::USBPortSP.apply();
+-    }
++        const IPState status = complete ? IPS_OK : IPS_ALERT;
++        changed |= outlets.getState() != status;
++        outlets.setState(status);
++        if (changed)
++            outlets.apply();
++    };
++    const char *dcCommands[] = {">GDA#", ">GDB#", ">GDC#", ">GDD#", ">GDE#"};
++    const char *usbCommands[] = {">GUA#", ">GUB#", ">GUE#", ">GUF#"};
++    pollOutlets(PI::PowerChannelsSP, dcCommands, 'D', "ABCDE");
++    pollOutlets(PI::USBPortSP, usbCommands, 'U', "ABEF");

@@ -1,3 +1,4 @@
+import {NumberInput} from './number-input';
 import {profileFields,profileSite} from './profiles';
 import {loadRig} from './rig';
 import {siteAngle} from './coordinates';
@@ -33,7 +34,7 @@ export function mountRequest(values:MountValues) {
 export function MountPointing({values,update}:{values:{probe:string;tolerance:string};
   update:(change:Partial<{probe:string;tolerance:string}>)=>void}) {
   return <>
-    <label>Centering tolerance (arcseconds)<input type="number" step="any" min="1" max="1800" required value={values.tolerance}
+    <label>Centering tolerance (arcseconds)<NumberInput step="any" min="1" max="1800" required value={values.tolerance}
       onChange={e=>update({tolerance:e.target.value})}/></label>
   </>;
 }

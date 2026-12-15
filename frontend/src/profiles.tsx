@@ -1,3 +1,4 @@
+import {NumberInput} from './number-input';
 import {useEffect,useRef,useState} from 'react';
 import {LocationFields} from './location';
 import {siteAngle} from './coordinates';
@@ -151,7 +152,7 @@ export function Profiles({api,rig,apply,canOperate,onConnected}:{api:Api;rig:Rig
     })}}>
       <label>Profile name<input required maxLength={80} value={name} onChange={e=>setName(e.target.value)} placeholder="Home or remote site"/></label>
       <LocationFields api={api} values={site} update={change=>setSite(old=>({...old,...change}))}/>
-      <label>Minimum altitude for target visibility (°)<input required type="number" min="0" max="90" step="any" value={minimum} onChange={e=>setMinimum(e.target.value)}/></label>
+      <label>Minimum altitude for target visibility (°)<NumberInput required min="0" max="90" step="any" value={minimum} onChange={e=>setMinimum(e.target.value)}/></label>
       <div className="row"><button disabled={busy}>Save profile</button><button type="button" className="secondary" onClick={()=>setEditing(null)}>Cancel</button></div>
     </form>}
     <dialog ref={warningDialog} onClose={()=>setConnectionWarnings([])} aria-labelledby="profile-connection-title">

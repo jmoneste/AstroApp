@@ -1,3 +1,4 @@
+import {NumberInput} from './number-input';
 import {MountSite} from './mount-site';
 import {MountPointing,mountDefaults,type FilterCentering} from './mount-plan';
 import type {Equipment} from './equipment-optics';
@@ -67,8 +68,9 @@ export function RigDevices({api,server,canOperate,openMount,equipment,visible=tr
   },[api,server,wheel?.DeviceNumber,refreshKey,menu,visible]);
   const activeSite=profileSite();
   const mainDslr=devices.some(device=>device.DSLR&&String(device.DeviceNumber)===rig.slots.main);
-  const scope=equipment.find(item=>item.id===rig.guideScope&&item.category==='Guide scope');
-  const guideFocal=Number(scope?.properties.focal_length_mm)||undefined;
+  const scope=equipment.find(item=>item.id===rig.guideScope&&['Guide scope','OAG'].includes(item.category));
+  const guideOptics=scope?.category==='OAG'?equipment.find(item=>item.id===rig.telescope):scope;
+  const guideFocal=Number(guideOptics?.properties.focal_length_mm)||undefined;
   async function saveCurrent(guidingProfile?:number){
     if(guidingProfile)save({...loadRig(),guidingProfile});
     setSaving(true);setSaveMessage('');setSaveError('');
@@ -93,9 +95,10 @@ export function RigDevices({api,server,canOperate,openMount,equipment,visible=tr
     <label>Guide scope<select value={rig.guideScope??''} disabled={!canOperate}
       onChange={event=>save({...rig,guideScope:event.target.value?+event.target.value:null})}>
       <option value="">Select from Equipment Database</option>
-      {equipment.filter(item=>item.category==='Guide scope').map(item=>
-        <option key={item.id} value={item.id}>{item.manufacturer} {item.model}</option>)}
+      {equipment.filter(item=>['Guide scope','OAG'].includes(item.category)).map(item=>
+        <option key={item.id} value={item.id}>{item.manufacturer} {item.model}{item.category==='OAG'?' (off-axis guider)':''}</option>)}
     </select></label>
+    {scope?.category==='OAG'&&<small>{guideFocal?'Guiding uses the main optics at '+guideFocal+' mm.':'Select main optics with a focal length to use this OAG.'}</small>}
   </section>;
   const menuRoles=activeRoles.filter(([role])=>role===menu||
     menu==='main'&&['second','third'].includes(role)||menu==='caa'&&['caaSecond','caaThird'].includes(role));
@@ -149,7 +152,7 @@ export function RigDevices({api,server,canOperate,openMount,equipment,visible=tr
               const settings=centering.filters?.[slot]??{exposure:'',gain:''};
               return <div key={slot} className="rig-device"><strong>{name||`Slot ${slot+1}`}</strong>
                 <div className="row">{(['exposure','gain'] as const).map(field=><label key={field}>
-                  {field==='exposure'?'Exposure (s)':'Gain'}<input type="number" min={field==='exposure'?'.001':'0'}
+                  {field==='exposure'?'Exposure (s)':'Gain'}<NumberInput min={field==='exposure'?'.001':'0'}
                     max={field==='exposure'?'120':'1000000'} step={field==='exposure'?'any':'1'} value={settings[field]??''}
                     onChange={e=>save({...rig,centering:{...centering,filters:{...centering.filters,[slot]:{...settings,[field]:e.target.value}}}})}/>
                 </label>)}</div>

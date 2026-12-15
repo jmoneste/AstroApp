@@ -1,3 +1,4 @@
+import {NumberInput} from './number-input';
 import {useEffect,useState} from 'react';
 
 type TriggerSettings={start:boolean;filter:boolean;flip:boolean;hours:string;temperature:string};
@@ -49,9 +50,9 @@ export function RefocusSettings({canOperate}:{canOperate:boolean}){
           <label className="check"><input type="checkbox" checked={value.flip} onChange={e=>change({flip:e.target.checked})}/>After an automated meridian flip</label>
         </>}
         <div className="guide-settings">
-          <label>Refocus every (hours)<input type="number" min=".01" max="48" step="any" value={value.hours}
+          <label>Refocus every (hours)<NumberInput min=".01" max="48" step="any" value={value.hours}
             placeholder="Off" onChange={e=>change({hours:e.target.value})}/></label>
-          <label>Focuser temperature change (°C)<input type="number" min=".1" max="50" step="any" value={value.temperature}
+          <label>Focuser temperature change (°C)<NumberInput min=".1" max="50" step="any" value={value.temperature}
             placeholder="Off" onChange={e=>change({temperature:e.target.value})}/></label>
         </div>
       </fieldset>;

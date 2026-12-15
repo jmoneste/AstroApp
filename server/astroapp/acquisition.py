@@ -1615,6 +1615,9 @@ async def hide_activity(job: str):
 
 @router.post("/acquisition/cancel-all")
 async def cancel_all():
+    from .video import run as video_run
+    if video_run.stop:
+        video_run.stop.set()
     from .focus import run as focus_run
     if coordinator.mount_job=="focus":
         focus_run.stop.set()
@@ -1983,16 +1986,28 @@ class PowerState(BaseModel):
     enabled: bool
 
 
+class PowerSettings(BaseModel):
+    changes: list[PowerState] = Field(min_length=1, max_length=32)
+
+
 @router.put("/servers/{server}/devices/switch/{number}/state")
-async def update_power_state(server: int, number: int, body: PowerState):
+async def update_power_state(server: int, number: int, body: PowerSettings | PowerState):
     from .guiding import guider
     async with coordinator.controls:
-        if coordinator.active or coordinator.mount_job or coordinator.previews or guider.alive:
+        if (coordinator.active or coordinator.mount_job or coordinator.previews or guider.alive
+                or not await coordinator.accessories_idle()):
             raise HTTPException(409, "Finish acquisition, focusing, and guiding before changing power outlets")
         url = server_url(server)
         base = f"/devices/switch/{number}/"
         try:
-            await local_indi.put(url, base + "powerstate", Bank=body.bank, Channel=body.channel, Enabled=body.enabled)
+            changes = body.changes if isinstance(body, PowerSettings) else [body]
+            keys = {(change.bank, change.channel) for change in changes}
+            if len(keys) != len(changes):
+                raise ValueError("Each power outlet can be changed only once per save")
+            changes = sorted(changes, key=lambda change: (change.bank == "restore", not change.enabled))
+            await local_indi.put(url, base + "powerstate", Changes=[
+                (change.bank, change.channel, change.enabled) for change in changes
+            ])
             return await local_indi.get(url, base + "powerstatus")
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc

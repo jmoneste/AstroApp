@@ -94,8 +94,8 @@ async def capture_profile(profile, existing=None):
                 raise HTTPException(422, "Choose a telescope or lens from Equipment Database")
         if profile.guide_scope_id is not None:
             scope = db.execute("SELECT category FROM equipment WHERE id=?", (profile.guide_scope_id,)).fetchone()
-            if not scope or scope[0] != "Guide scope":
-                raise HTTPException(422, "Choose a guide scope from Equipment Database")
+            if not scope or scope[0] not in {"Guide scope", "OAG"}:
+                raise HTTPException(422, "Choose a guide scope or OAG from Equipment Database")
     data = profile.model_dump(mode="json", exclude={"name"})
     if profile.guide_scope_id and profile.guiding_profile_id is None:
         with connection() as db:
@@ -166,8 +166,10 @@ async def save_profile(profile, ident=None):
                     raise HTTPException(404, "Profile not found")
             db.execute("INSERT OR REPLACE INTO app_metadata VALUES('observatory_location',?)", (profile.location.model_dump_json(),))
             if data["guiding_profile_id"] and profile.guide_scope_id:
-                scope = db.execute("SELECT properties FROM equipment WHERE id=?", (profile.guide_scope_id,)).fetchone()
-                focal_length = json.loads(scope[0]).get("focal_length_mm") if scope else None
+                scope = db.execute("SELECT category,properties FROM equipment WHERE id=?", (profile.guide_scope_id,)).fetchone()
+                optics = (db.execute("SELECT category,properties FROM equipment WHERE id=?", (profile.telescope_id,)).fetchone()
+                          if scope and scope["category"] == "OAG" else scope)
+                focal_length = json.loads(optics["properties"]).get("focal_length_mm") if optics else None
                 if isinstance(focal_length,(int,float)) and 0 < focal_length <= 20000:
                     db.execute("""UPDATE guide_profiles SET settings=json_set(settings,'$.focal_length',?),modified=?
                                   WHERE id=? AND json_extract(settings,'$.focal_length') IS NOT ?""",

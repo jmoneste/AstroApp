@@ -246,3 +246,12 @@ label.power-outlet input[type="checkbox"] { width: 24px; height: 24px; flex: 0 0
 .astro-manual summary { padding-block: .8rem; font-weight: 650; }
 .astro-manual .manual-topic { max-width: 68ch; padding-bottom: 1rem; }
 .astro-manual li + li { margin-top: .4rem; }
+
+.video-workspace{display:grid;grid-template-columns:minmax(16rem,1fr) minmax(0,1.55fr);gap:1rem}
+.video-workspace fieldset,.video-dialog{min-width:0}
+.video-preview{position:relative;max-width:100%;width:fit-content}
+.video-preview img{display:block;max-width:100%;height:auto;touch-action:none;user-select:none;cursor:crosshair}
+.video-roi{position:absolute;border:2px dashed #8de3ba;pointer-events:none}
+.video-dialog{max-width:min(33rem,92vw);background:#13232b;color:#eef8f4;border:1px solid #69877c;border-radius:.75rem;padding:1.35rem}
+.video-dialog::backdrop{background:#000a}
+@media(max-width:830px){.video-workspace{grid-template-columns:minmax(0,1fr)}}

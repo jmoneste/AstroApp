@@ -1,3 +1,4 @@
+import {NumberInput} from './number-input';
 import {Projects,object,range} from './projects';
 import type {FramingTarget} from './astronomy';
 import {useRigDevices} from './rig-state';
@@ -157,8 +158,8 @@ export function Framing({api,items,onPlan,onDraft,onClear,servers,canOperate,vis
     <AccessorySelect key={'accessory'+reset} label="Reducer or Barlow" items={items} onChange={setMultiplier}/>
     <div className="form-fields">
       <label className="check"><input type="checkbox" checked={mosaic} onChange={e=>setMosaic(e.target.checked)}/>Mosaic</label>
-      {fields.map(([key,label])=><label key={key}>{label}<input step={['rows','columns'].includes(key)?1:'any'}
-        type="number" value={values[key]} onChange={e=>patch({[key]:e.target.value})}/></label>)}
+      {fields.map(([key,label])=><label key={key}>{label}<NumberInput step={['rows','columns'].includes(key)?1:'any'}
+         value={values[key]} onChange={e=>patch({[key]:e.target.value})}/></label>)}
       {mosaic&&<label>Panel order<select value={serpentine?'snake':'row'} onChange={e=>setSerpentine(e.target.value==='snake')}>
         <option value="snake">Serpentine</option><option value="row">Row by row</option></select></label>}
       <SurveySourceSelect source={source} change={setSource}/>

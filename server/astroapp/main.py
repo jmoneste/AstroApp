@@ -30,6 +30,7 @@ async def lifespan(app: FastAPI):
             yield
         finally:
             worker.cancel()
+            await video.shutdown()
             await focus.shutdown()
             await guiding.stop_all()
             with suppress(asyncio.CancelledError):
@@ -45,7 +46,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="AstroApp", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
-from . import profiles, polar_refinement, guiding, focus, diagnostic_trace, capture_files, dslr, forecast, comets
+from . import profiles, polar_refinement, guiding, focus, diagnostic_trace, capture_files, dslr, forecast, comets, video
 app.include_router(profiles.router)
 app.include_router(diagnostic_trace.router)
 app.include_router(guiding.router)
@@ -55,6 +56,7 @@ app.include_router(acquisition.router)
 app.include_router(capture_files.router)
 app.include_router(forecast.router)
 app.include_router(comets.router)
+app.include_router(video.router)
 app.include_router(astronomy.router)
 app.include_router(catalog.router)
 

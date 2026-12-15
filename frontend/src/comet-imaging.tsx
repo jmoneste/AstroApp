@@ -1,3 +1,4 @@
+import {NumberInput} from './number-input';
 import {useEffect,useState} from 'react';
 import {mountRequest} from './mount-plan';
 import {profileSite} from './profiles';
@@ -62,8 +63,8 @@ export function CometImaging({api,server,canOperate,visible=true}:{api:Api;serve
       <option value="stars">Track on stars</option><option value="comet" disabled={manual}>Track on comet</option>
     </select></label>
     {mode==='comet'&&<p>Comet tracking requires a mount that supports custom equatorial rates. AstroApp restores sidereal tracking when the run ends.</p>}
-    <label>Exposure (seconds)<input type="number" min=".001" max="1800" step="any" value={seconds} onChange={e=>setSeconds(e.target.value)}/></label>
-    <label>Light frames<input type="number" min="1" max="1000" step="1" value={count} onChange={e=>setCount(e.target.value)}/></label>
+    <label>Exposure (seconds)<NumberInput min=".001" max="1800" step="any" value={seconds} onChange={e=>setSeconds(e.target.value)}/></label>
+    <label>Light frames<NumberInput min="1" max="1000" step="1" value={count} onChange={e=>setCount(e.target.value)}/></label>
     {!ready||!camera||!guide?<p>Connect a mount, main camera, and guide camera in Profile management. Save a guiding profile for the guide camera and mount.</p>:
       <p>{camera.DeviceName} · Guiding with {guide.DeviceName}</p>}
     <button type="button" disabled={!canStart} onClick={()=>{

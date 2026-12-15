@@ -1,3 +1,4 @@
+import {NumberInput} from './number-input';
 import {useEffect,useState} from 'react';
 
 export function AccessoryControls({api,path,reading,onChanged,position}:{
@@ -29,10 +30,10 @@ export function AccessoryControls({api,path,reading,onChanged,position}:{
       <button type="button" className="secondary" disabled={pending||current<50} onClick={()=>move(current-50)}>In · 50 steps</button>
       <button type="button" className="secondary" disabled={pending||current+50>limit} onClick={()=>move(current+50)}>Out · 50 steps</button>
     </div>}
-    {focuser?<label>Absolute focus position<input required type="number" min="0" step="1"
+    {focuser?<label>Absolute focus position<NumberInput required min="0" step="1"
       max={typeof reading.maxstep?.value==='number'?reading.maxstep.value:undefined}
       placeholder={String(reading.position?.value??'')} value={value} onChange={e=>setValue(e.target.value)}/></label>
-    :rotator?<label>Rotator angle (°)<input required type="number" min="0" max="359.99" step="any"
+    :rotator?<label>Rotator angle (°)<NumberInput required min="0" max="359.99" step="any"
       value={value} onChange={e=>setValue(e.target.value)}/></label>
     :<label>Filter slot<select required value={value} onChange={e=>setValue(e.target.value)}>
       <option value="">Choose a filter slot</option>
@@ -75,7 +76,7 @@ function FilterNameEditor({names,offsets,disabled,save}:{
           <input required maxLength={64} value={name} onChange={event=>{
             const next=[...slots];next[index]=event.target.value;setDraft(next);setNotice('');setError('');
           }}/>
-        </label><label>Focus offset (steps)<input type="number" step="1" value={focus[index]} onChange={e=>{
+        </label><label>Focus offset (steps)<NumberInput step="1" value={focus[index]} onChange={e=>{
           const next=[...focus];next[index]=Number(e.target.value);setDraftOffsets(next);
         }}/></label></div>)}
         <button disabled={slots.some(name=>!name.trim())}>Save filter settings</button>

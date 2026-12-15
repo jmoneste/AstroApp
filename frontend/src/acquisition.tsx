@@ -1,3 +1,4 @@
+import {NumberInput} from './number-input';
 import {Projects,object,range} from './projects';
 import {CaptureFiles} from './capture-files';
 import {imagingSlots,loadRig} from './rig';
@@ -68,7 +69,7 @@ function GroupTable({groups,update,calibration,lightOnly,iso,template,reference,
       </select></label>}
       {visibleFields.map(([key,label])=>iso&&key==='gain'?<label key={key}>ISO<select value={iso.includes(+group.gain)?group.gain:''} onChange={e=>setDraft({...group,gain:e.target.value})}>
         <option value="">Current ISO</option>{iso.map(value=><option key={value}>{value}</option>)}
-      </select></label>:<label key={key}>{label}<input type="number" min={minimum(key)} max={key==='temperature'?30:key==='binning'?16:undefined} step={['seconds','temperature','delay'].includes(key)?'any':1} value={group[key]} onChange={e=>setDraft({...group,[key]:e.target.value})}/></label>)}
+      </select></label>:<label key={key}>{label}<NumberInput min={minimum(key)} max={key==='temperature'?30:key==='binning'?16:undefined} step={['seconds','temperature','delay'].includes(key)?'any':1} value={group[key]} onChange={e=>setDraft({...group,[key]:e.target.value})}/></label>)}
       {calibration&&group.frame==='Flat'&&<label className="check"><input type="checkbox" checked={!!group.auto_flat} onChange={e=>setDraft({...group,auto_flat:e.target.checked})}/>Automatic flat exposure (IMX294: 24,000 ADU ±15%. Other sensors: 35–65% of maximum ADU.)</label>}
       <button type="button" className="secondary" disabled={!valid||(editing===null&&groups.length>=32)} onClick={()=>{
         update(editing===null?[...groups,group]:groups.map((item,index)=>index===editing?group:item));setDraft(null);setEditing(null);
@@ -525,7 +526,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
             <option value="">Select a connected camera</option>{cameras.map(c=><option key={c.DeviceNumber} value={c.DeviceNumber}>{cameraName(rig,c)}</option>)}
           </select></label>}
           {(!camera||((polar||planning)&&(!ready)))&&<p className="muted">Connect and assign the equipment in Profile management.</p>}
-          {polar&&<><label>RA rotation per step (°)<input required type="number" min="5" max="30" value={rotationStep} onChange={e=>setRotationStep(e.target.value)}/></label>
+          {polar&&<><label>RA rotation per step (°)<NumberInput required min="5" max="30" value={rotationStep} onChange={e=>setRotationStep(e.target.value)}/></label>
             <label>RA direction<select value={rotationDirection} onChange={e=>setRotationDirection(e.target.value)}><option value="1">Increase right ascension</option><option value="-1">Decrease right ascension</option></select></label></>}
           {polar&&<p className="muted">The camera takes three solve exposures. The mount slews twice in right ascension with declination fixed. Adjust the mount mechanically after the result appears.</p>}
           {!polar&&!planning&&!['Imaging','Offset','Exposure'].includes(view)&&<label>Target or library name<input required maxLength={100} value={target} onChange={e => setTarget(e.target.value)}/></label>}
@@ -553,7 +554,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
                 ['temperature','Cooling setpoint (°C)','-15','any'],
                 ...(view==='Imaging'?[]:[['delay','Delay between exposures (seconds)','0','any'] as const])] as const)
                 .filter(([key])=>!tethered||!['offset','binning','temperature','gain'].includes(key))
-                .map(([key, label, min, step]) => <label key={key}>{label}<input type="number" min={min} max={key==='temperature'?30:key==='binning'?16:undefined} step={step} required={key === 'seconds' || key === 'count'} value={group[key]} onChange={e => assign(key,e.target.value)}/></label>)}
+                .map(([key, label, min, step]) => <label key={key}>{label}<NumberInput min={min} max={key==='temperature'?30:key==='binning'?16:undefined} step={step} required={key === 'seconds' || key === 'count'} value={group[key]} onChange={e => assign(key,e.target.value)}/></label>)}
               {tethered&&iso.length>0&&<label>ISO<select value={iso.includes(+group.gain)?group.gain:''} onChange={e=>assign('gain',e.target.value)}>
                 <option value="">Current ISO</option>{iso.map(value=><option key={value}>{value}</option>)}
               </select></label>}
@@ -595,7 +596,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
               <div className="planner-flip-fields">
                 {([['minutes_after','Minutes after meridian',120],['max_minutes_after','Maximum minutes after meridian',120],
                   ['pause_before','Pause before meridian (minutes)',120],['settle_seconds','Settle time (seconds)',300]] as const)
-                  .map(([key,label,max])=><label key={key}>{label}<input type="number" required min={key==='max_minutes_after'?+flip.minutes_after:0}
+                  .map(([key,label,max])=><label key={key}>{label}<NumberInput required min={key==='max_minutes_after'?+flip.minutes_after:0}
                     max={max} step="any" value={flip[key]} onChange={e=>setFlip(current=>({...current,[key]:e.target.value}))}/></label>)}
               </div>
               {([['use_pier_side','Use telescope side of pier'],['recenter','Recenter after flip'],

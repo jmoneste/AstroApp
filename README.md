@@ -15,8 +15,14 @@ AstroApp is a local astrophotography controller for an Ubuntu mini PC. It grew o
 - **Capture scientific data.** Save full-resolution FITS locally, inspect JPEG previews and linear ADU histograms, build calibration frames, and copy or move files to USB with progress and safe eject.
 - **Analyze your setup.** Use equipment-linked sampling and guidescope calculators, automatic offset measurement, a measured exposure estimate and offline plate solving. Online comet lookup, DSS images and Clear Outside forecasts are optional.
 
+- Profiles
+  
 ![Profiles](docs/screenshots/profiles.jpg)
 
+
+- Three Point Polar aligment
+
+![3PPA](docs/screenshots/polar-alignment.jpg)
 
 ## Start here
 

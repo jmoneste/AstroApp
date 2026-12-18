@@ -188,3 +188,24 @@ def test_oag_focal_length_follows_main_telescope(tmp_path, monkeypatch):
         with connection() as db:
             assert db.execute("SELECT json_extract(settings,'$.focal_length') FROM guide_profiles WHERE id=?",
                               (guide,)).fetchone()[0] == 750
+
+
+def test_login_bypass_requires_opt_in_and_revokes_bypass_sessions(tmp_path, monkeypatch):
+    monkeypatch.setenv("ASTROAPP_DB", str(tmp_path / "state.sqlite"))
+    monkeypatch.setenv("ASTROAPP_DATA", str(tmp_path))
+    with TestClient(app) as admin:
+        guest = TestClient(app)
+        assert guest.post("/api/login/bypass").status_code == 401
+        initialize_admin("test-password-long-enough")
+        assert guest.post("/api/login/bypass").status_code == 401
+        path = "/api/settings/login-bypass"
+        assert guest.put(path, json={"enabled": True}).status_code == 401
+        assert admin.post("/api/login", json={"password": "test-password-long-enough"}).status_code == 200
+        assert admin.put(path, json={"enabled": True}).json()["enabled"] is True
+        assert guest.post("/api/login/bypass", headers={"origin": "https://other.example"}).status_code == 403
+        assert guest.post("/api/login/bypass").status_code == 200
+        assert guest.get("/api/me").json()["role"] == "administrator"
+        assert guest.put(path, json={"enabled": False}).json()["signed_out"] is True
+        assert admin.get("/api/me").status_code == 200
+        assert guest.get("/api/me").status_code == 401
+        assert guest.post("/api/login/bypass").status_code == 401

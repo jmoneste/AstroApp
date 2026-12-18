@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import astropy.units as u
 from astropy.coordinates import AltAz, EarthLocation, SkyCoord, TETE
 from astropy.time import Time
+from fastapi import HTTPException
 from pydantic import BaseModel, Field, model_validator
 
 from . import local_indi
@@ -29,6 +30,9 @@ class SolveFilter(BaseModel):
 
 class SolveDefaults(SolveFilter):
     exposure: float = Field(default=3, gt=0, le=120)
+    narrowband: bool = False
+    narrowband_exposure: float = Field(default=20, gt=0, le=120)
+    narrowband_gain: int | None = Field(default=None, ge=0, le=1000000)
 
 
 def solve_defaults():
@@ -44,6 +48,9 @@ class MountConfig(BaseModel):
     longitude: float = Field(ge=-180, le=180)
     elevation: float = Field(ge=-500, le=10000)
     minimum_altitude: float | None = Field(default=None, ge=0, le=90)
+    optical_multiplier: float = Field(default=1, gt=0, le=20)
+    telescope_id: int | None = Field(default=None, ge=1)
+    solve_focal_mm: float | None = Field(default=None, gt=0, le=50000)
     solve_exposure: float = Field(default=3, gt=0, le=120)
     solve_filterwheel: int | None = Field(default=None, ge=1)
     solve_filters: dict[int, SolveFilter] = Field(default_factory=dict)
@@ -216,7 +223,23 @@ class Mount:
         position = self.to_driver(target,Time.now())
         await self.slew_driver(position.ra.hour,position.dec.deg,stop,correction_deg=correction_deg,expected_pier=expected_pier)
 
-async def probe(camera, mount, seconds, stop, update, *, use_filter=False):
+async def narrowband_settings(camera, defaults, seconds, gain):
+    if not defaults.narrowband:
+        return seconds, gain
+    maximum_exposure = await camera.read("exposuremax")
+    seconds = min(maximum_exposure, 120, max(seconds, defaults.narrowband_exposure))
+    current = await camera.read("gain", optional=True)
+    limits = await camera.read("gainlimits", optional=True)
+    if current is not None and limits:
+        low, high = limits
+        preferred = defaults.narrowband_gain
+        if preferred is None:
+            preferred = round(low + .75 * (high - low))
+        gain = round(min(high, max(low, current, gain or low, preferred)))
+    return seconds, gain
+
+
+async def probe(camera, mount, seconds, stop, update, *, use_filter=False, solve_options=None, exposure_multiplier=1):
     import tempfile
     from pathlib import Path
 
@@ -224,6 +247,7 @@ async def probe(camera, mount, seconds, stop, update, *, use_filter=False):
     from .images import write_fits_atomic
 
     ensure_not_cancelled(stop)
+    original_seconds = seconds
     gain = None
     if use_filter:
         defaults = solve_defaults()
@@ -248,7 +272,12 @@ async def probe(camera, mount, seconds, stop, update, *, use_filter=False):
             if preset:
                 seconds = preset.exposure or seconds
                 gain = preset.gain if preset.gain is not None else gain
+    defaults = defaults if use_filter else solve_defaults()
+    if defaults.narrowband:
+        seconds, gain = await narrowband_settings(camera, defaults, seconds, gain)
     minimum, maximum = await camera.read("exposuremin"), await camera.read("exposuremax")
+    if exposure_multiplier != 1:
+        seconds = min(maximum, 120, seconds * exposure_multiplier)
     if not minimum <= seconds <= maximum:
         raise ValueError(f"Probe exposure must be between {minimum} and {maximum} seconds")
     width,height = await camera.read("numx"),await camera.read("numy")
@@ -298,7 +327,12 @@ async def probe(camera, mount, seconds, stop, update, *, use_filter=False):
             pixels = pixels.astype("float32").mean(axis=-1)
         await asyncio.to_thread(write_fits_atomic,frame,pixels,{})
         update("PLATE_SOLVING")
-        solving = asyncio.create_task(solve_path(frame,Solve(job="probe",sequence=1)))
+        options = dict(solve_options or {})
+        if defaults.narrowband:
+            options["narrowband"] = True
+            options["downsample"] = 2 if min(width, height) >= 800 else 1
+            options["timeout"] = max(90, options.get("timeout", 90))
+        solving = asyncio.create_task(solve_path(frame,Solve(job="probe",sequence=1,**options)))
         try:
             while not solving.done():
                 ensure_not_cancelled(stop)
@@ -308,13 +342,28 @@ async def probe(camera, mount, seconds, stop, update, *, use_filter=False):
             if not solving.done():
                 solving.cancel()
                 await asyncio.gather(solving,return_exceptions=True)
-    return calculated,captured_at
+    return calculated,captured_at + timedelta(seconds=(seconds-original_seconds)/2)
 
 
 async def center(camera, mount, target, stop, update, *, already_pointed=False):
+    from .acquisition import telescope_metadata
     from .astronomy import Coordinates
 
     pointing = target.sky()
+    focal_length = mount.config.solve_focal_mm or telescope_metadata(mount.config.telescope_id, mount.config.optical_multiplier).get("FOCALLEN")
+    scale = None
+    if focal_length:
+        pitch = await camera.read("pixelsizex", optional=True)
+        binning = await camera.read("binx", optional=True)
+        if pitch and binning:
+            scale = 206.265 * pitch * binning / focal_length
+    options = {"coordinates": Coordinates(ra=target.ra, dec=target.dec), "radius": 8, "timeout": 35}
+    width, height = await camera.read("numx"), await camera.read("numy")
+    if scale is not None and 0 < scale <= 120:
+        options["scale"] = scale
+    # Small images and tight fields benefit from preserving faint, compact sources.
+    if min(width, height) <= 1600 or (scale and min(width, height) * scale < 1800):
+        options["downsample"] = 1
     correction = pointing
     correction_deg = None
     for attempt in range(3):
@@ -324,7 +373,22 @@ async def center(camera, mount, target, stop, update, *, already_pointed=False):
                 await mount.slew(correction,stop)
             else:
                 await mount.slew(correction,stop,correction_deg=correction_deg)
-        solved,_ = await probe(camera,mount,mount.config.solve_exposure,stop,update,use_filter=True)
+        try:
+            solved, _ = await probe(camera, mount, mount.config.solve_exposure, stop, update,
+                                    use_filter=True, solve_options=options)
+        except HTTPException as exc:
+            if exc.status_code not in (422, 504):
+                raise
+            ensure_not_cancelled(stop)
+            update("PREPARING", "Retrying plate solving with a longer exposure and full-resolution star detection")
+            try:
+                solved, _ = await probe(camera, mount, mount.config.solve_exposure, stop, update, use_filter=True,
+                                        exposure_multiplier=2, solve_options={"downsample": 1, "timeout": 85})
+            except HTTPException as retry:
+                if retry.status_code not in (422, 504):
+                    raise
+                raise ValueError("Could not solve the centering exposures. Verify focus, filter, exposure, gain, "
+                                 "and installed indexes for this field of view.") from retry
         measured = Coordinates(ra=solved["ra_icrs_deg"],dec=solved["dec_icrs_deg"]).sky()
         if measured.separation(pointing).arcsec <= mount.config.pointing_tolerance_arcsec:
             return

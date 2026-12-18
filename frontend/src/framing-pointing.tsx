@@ -6,8 +6,8 @@ type Api=<T>(path:string,init?:RequestInit)=>Promise<T>;
 type Target={ra:number;dec:number;name:string};
 type Server={id:number;name:string};
 
-export function FramingPointing({api,servers,target,canOperate,visible,reset}:{
-  api:Api;servers:Server[];target:Target|null;canOperate:boolean;visible:boolean;reset:number;
+export function FramingPointing({api,servers,target,canOperate,visible,reset,focalLength}:{
+  api:Api;servers:Server[];target:Target|null;canOperate:boolean;visible:boolean;reset:number;focalLength?:number;
 }) {
   const [camera,setCamera]=useState('');
   const [centered,setCentered]=useState<Target|null>(null);
@@ -31,7 +31,7 @@ export function FramingPointing({api,servers,target,canOperate,visible,reset}:{
       const config=mountRequest(mount);
       setBusy(true);
       await api('/api/acquisition/mount/center-frame',{method:'PUT',body:JSON.stringify({
-        mount:config,target:{ra:target.ra,dec:target.dec},camera_server:server,camera:currentCamera.DeviceNumber,
+        mount:{...config,solve_focal_mm:focalLength},target:{ra:target.ra,dec:target.dec},camera_server:server,camera:currentCamera.DeviceNumber,
       })});
       setCentered(target);
       setStatus('Center verified within '+mount.tolerance+' arcseconds.');

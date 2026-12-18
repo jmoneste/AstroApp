@@ -1,0 +1,4 @@
+BEGIN;
+ALTER TABLE sessions ADD COLUMN login_bypass INTEGER NOT NULL DEFAULT 0;
+INSERT INTO schema_migrations(version) VALUES(14);
+COMMIT;

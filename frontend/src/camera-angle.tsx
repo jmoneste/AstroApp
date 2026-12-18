@@ -1,3 +1,4 @@
+import {readPreference,writePreference} from './profile-preferences';
 import {NumberInput} from './number-input';
 import {useCallback,useEffect,useRef,useState} from 'react';
 import {useRigDevices,cameraName,rotatorFor} from './rig-state';
@@ -33,8 +34,10 @@ export function useCameraAngle({api,target,servers,canOperate,visible}:{
   const [frame,setFrame]=useState<Frame|null>(null);
   const [error,setError]=useState('');
   const [phase,setPhase]=useState('');
-  const [exposure,setExposure]=useState(5);
-  const [direction,setDirection]=useState('1');
+  const [saved]=useState(()=>readPreference('astroapp.camera-angle.settings',{exposure:5,direction:'1'}));
+  const [exposure,setExposure]=useState(saved.exposure);
+  const [direction,setDirection]=useState(saved.direction);
+  useEffect(()=>writePreference('astroapp.camera-angle.settings',JSON.stringify({exposure,direction})),[exposure,direction]);
   const pending=useRef<AbortController|null>(null);
   const assignedRotator=rotatorFor(rig,camera);
   const rotator=allDevices.some(device=>device.DeviceType==='rotator'&&device.Connected&&String(device.DeviceNumber)===assignedRotator)?assignedRotator:'';
@@ -46,7 +49,7 @@ export function useCameraAngle({api,target,servers,canOperate,visible}:{
     const post=(body:unknown)=>({method:'POST',body:JSON.stringify(body),signal});
     setResult(null);setFrame(null);setPhase('Taking camera preview…');
     const {id}=await api<{id:string}>('/api/acquisition',post({
-      server_id:server,camera:+camera,target:target.name,preview:true,
+      server_id:server,camera:+camera,target:target.name,preview:true,solve_preview:true,
       rotator:rotator?+rotator:null,groups:[{seconds:exposure,count:1,frame:'Light'}],
     }));
     const deadline=Date.now()+180_000;

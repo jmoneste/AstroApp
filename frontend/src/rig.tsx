@@ -1,6 +1,7 @@
 import {NumberInput} from './number-input';
 import {MountSite} from './mount-site';
 import {MountPointing,mountDefaults,type FilterCentering} from './mount-plan';
+import {AccessorySelect} from "./equipment-optics";
 import type {Equipment} from './equipment-optics';
 import {Profiles,profileSite,saveDeviceProfile} from "./profiles";
 import {DeviceControls} from './device-card';
@@ -8,7 +9,7 @@ import {Guiding} from './guiding';
 import {deviceMenus,type DeviceMenu} from './navigation';
 import {useEffect,useState} from 'react';
 type Api=<T>(path:string,init?:RequestInit)=>Promise<T>;
-export type Rig={side:boolean; cameraCount?:number; slots:Record<string,string>;labels?:Record<string,string>;telescope?:number|null;guideScope?:number|null;guidingProfile?:number|null;
+export type Rig={side:boolean; cameraCount?:number; slots:Record<string,string>;labels?:Record<string,string>;telescope?:number|null;opticalMultiplier?:number;opticalAccessory?:number|null;guideScope?:number|null;guidingDisabled?:boolean;guidingProfile?:number|null;
   centering?:{probe:string;tolerance:string;filters?:FilterCentering};deviceSettings?:Record<string,Record<string,unknown>>;planner?:Record<string,unknown>;guideRate?:number};
 const opticalSlots=['main','second','third'];
 export function imagingSlots(rig:Rig){
@@ -70,7 +71,7 @@ export function RigDevices({api,server,canOperate,openMount,equipment,visible=tr
   const mainDslr=devices.some(device=>device.DSLR&&String(device.DeviceNumber)===rig.slots.main);
   const scope=equipment.find(item=>item.id===rig.guideScope&&['Guide scope','OAG'].includes(item.category));
   const guideOptics=scope?.category==='OAG'?equipment.find(item=>item.id===rig.telescope):scope;
-  const guideFocal=Number(guideOptics?.properties.focal_length_mm)||undefined;
+  const guideFocal=Number(guideOptics?.properties.focal_length_mm)*(scope?.category==="OAG"?rig.opticalMultiplier??1:1)||undefined;
   async function saveCurrent(guidingProfile?:number){
     if(guidingProfile)save({...loadRig(),guidingProfile});
     setSaving(true);setSaveMessage('');setSaveError('');
@@ -92,13 +93,20 @@ export function RigDevices({api,server,canOperate,openMount,equipment,visible=tr
       {equipment.filter(item=>['Telescope','Camera lens'].includes(item.category)).map(item=>
         <option key={item.id} value={item.id}>{item.manufacturer} {item.model}</option>)}
     </select></label>
-    <label>Guide scope<select value={rig.guideScope??''} disabled={!canOperate}
-      onChange={event=>save({...rig,guideScope:event.target.value?+event.target.value:null})}>
+    <AccessorySelect label="Reducer or Barlow" items={equipment} factor={rig.opticalMultiplier??1} accessoryId={rig.opticalAccessory} onChange={(factor,id)=>save({...rig,opticalMultiplier:factor,opticalAccessory:id??null})}/>
+    <label>Guide scope<select value={rig.guidingDisabled?'none':rig.guideScope??''} disabled={!canOperate}
+      onChange={event=>{
+        const selected=event.target.value;
+        save({...rig,guidingDisabled:selected==='none',guideScope:selected&&selected!=='none'?+selected:null});
+      }}>
       <option value="">Select from Equipment Database</option>
+      <option value="none">None</option>
       {equipment.filter(item=>['Guide scope','OAG'].includes(item.category)).map(item=>
         <option key={item.id} value={item.id}>{item.manufacturer} {item.model}{item.category==='OAG'?' (off-axis guider)':''}</option>)}
     </select></label>
     {scope?.category==='OAG'&&<small>{guideFocal?'Guiding uses the main optics at '+guideFocal+' mm.':'Select main optics with a focal length to use this OAG.'}</small>}
+    <div className="row"><button disabled={!canOperate||saving||!localStorage.getItem('astroapp.profile.id')} onClick={()=>void saveCurrent()}>Save to profile</button></div>
+    {saveMessage&&<p role="status">{saveMessage}</p>}{saveError&&<p className="error-box" role="alert">{saveError}</p>}
   </section>;
   const menuRoles=activeRoles.filter(([role])=>role===menu||
     menu==='main'&&['second','third'].includes(role)||menu==='caa'&&['caaSecond','caaThird'].includes(role));

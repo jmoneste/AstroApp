@@ -1,3 +1,4 @@
+import {readPreference,writePreference} from './profile-preferences';
 import {NumberInput} from './number-input';
 import {SurveySourceSelect,surveyURL,surveyError,useSurveySource} from './survey';
 import {VisibleTargetCard,type CatalogObject,type VisibilityList} from './visible-target-card';
@@ -31,7 +32,7 @@ export function Astronomy({view, api, equipment=[],onFraming}: {view: AstronomyV
   function toggleFavorite(target:FramingTarget){
     const key=favoriteKey(target);
     const next=favorites.some(item=>favoriteKey(item)===key)?favorites.filter(item=>favoriteKey(item)!==key):[...favorites,target];
-    localStorage.setItem(favoritesKey,JSON.stringify(next));setFavorites(next);
+    writePreference(favoritesKey,JSON.stringify(next));setFavorites(next);
   }
   const fields = schemas[view];
   const [values, setValues] = useState<Record<string,string>>(() => Object.fromEntries(fields.map(([key,,value]) => [key,key==='min_altitude'?String(profileSite()?.minimum_altitude??value):value])));
@@ -61,21 +62,23 @@ export function Astronomy({view, api, equipment=[],onFraming}: {view: AstronomyV
   const [visible,setVisible]=useState<VisibilityList|null>(null);
   const [avoidMoon,setAvoidMoon]=useState(()=>localStorage.getItem('astroapp.fullMoonAvoidance')==='true');
   const [moonSeparation,setMoonSeparation]=useState(()=>localStorage.getItem('astroapp.moonSeparation')||'60');
-  useEffect(()=>{localStorage.setItem('astroapp.fullMoonAvoidance',String(avoidMoon));localStorage.setItem('astroapp.moonSeparation',moonSeparation)},[avoidMoon,moonSeparation]);
-  const [targetFilter,setTargetFilter]=useState('');
+  useEffect(()=>{writePreference('astroapp.fullMoonAvoidance',String(avoidMoon));writePreference('astroapp.moonSeparation',moonSeparation)},[avoidMoon,moonSeparation]);
+  const [visibilitySettings]=useState(()=>readPreference('astroapp.visibility.settings',{targetFilter:'',objectType:'all',minSize:'',maxSize:'',order:'popularity',filterField:false}));
+  const [targetFilter,setTargetFilter]=useState(visibilitySettings.targetFilter);
   const [resultPage,setResultPage]=useState(0);
-  const [objectType,setObjectType]=useState('all');
-  const [minSize,setMinSize]=useState('');
-  const [maxSize,setMaxSize]=useState('');
-  const [order,setOrder]=useState('popularity');
-  const [filterField,setFilterField]=useState(false);
+  const [objectType,setObjectType]=useState(visibilitySettings.objectType);
+  const [minSize,setMinSize]=useState(visibilitySettings.minSize);
+  const [maxSize,setMaxSize]=useState(visibilitySettings.maxSize);
+  const [order,setOrder]=useState(visibilitySettings.order);
+  const [filterField,setFilterField]=useState(visibilitySettings.filterField);
+  useEffect(()=>{if(view==='Sky Atlas and GoTo')writePreference('astroapp.visibility.settings',JSON.stringify({targetFilter,objectType,minSize,maxSize,order,filterField}))},[view,targetFilter,objectType,minSize,maxSize,order,filterField]);
   const [opticsId,setOpticsId]=useState(()=>String(loadRig().telescope??''));
   const [fieldFill,setFieldFill]=useState(()=>localStorage.getItem('astroapp.target-field-fill')||'50');
-  useEffect(()=>{if(+fieldFill>=1&&+fieldFill<=100)localStorage.setItem('astroapp.target-field-fill',fieldFill)},[fieldFill]);
+  useEffect(()=>{if(+fieldFill>=1&&+fieldFill<=100)writePreference('astroapp.target-field-fill',fieldFill)},[fieldFill]);
   const initialCamera=profileCamera(equipment,loadRig().deviceSettings?.[loadRig().slots.main]?.device_name);
   const [cameraId,setCameraId]=useState(()=>String(initialCamera?.id??''));
   useEffect(()=>{if(initialCamera)setCameraId(String(initialCamera.id))},[initialCamera]);
-  const [multiplier,setMultiplier]=useState(1);
+  const [multiplier,setMultiplier]=useState(loadRig().opticalMultiplier??1);
   const [visibleRequest,setVisibleRequest]=useState<Record<string,unknown>|null>(null);
   const [now,setNow]=useState(Date.now);
   const pageSize=20;
@@ -251,7 +254,7 @@ export function Astronomy({view, api, equipment=[],onFraming}: {view: AstronomyV
             </select></label>
             <label>Minimum frame fill (%)<NumberInput required min="1" max="100" step="any" value={fieldFill}
               onChange={e=>setFieldFill(e.target.value)}/></label>
-            <AccessorySelect label="Reducer or Barlow" items={equipment} onChange={setMultiplier}/>
+            <AccessorySelect label="Reducer or Barlow" items={equipment} factor={multiplier} onChange={setMultiplier}/>
             {field&&<p className="muted">{field.width_deg.toFixed(2)}° × {field.height_deg.toFixed(2)}° field</p>}
           </div>}
           <label className="check"><input type="checkbox" checked={avoidMoon} onChange={e=>setAvoidMoon(e.target.checked)}/>Avoid targets near a full moon</label>

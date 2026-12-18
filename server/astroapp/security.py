@@ -39,13 +39,24 @@ def verify(password_hash, password):
         return False
 
 
-def create_session(account_id=None):
+def login_bypass_enabled(db):
+    return db.execute("""
+        SELECT 1 FROM app_metadata
+        WHERE key='login_bypass' AND value='1'
+          AND EXISTS (SELECT 1 FROM administrators WHERE id=1)
+    """).fetchone() is not None
+
+
+def create_session(account_id=None, *, bypass=False):
     token = secrets.token_urlsafe(32)
     digest = hashlib.sha256(token.encode()).hexdigest()
     with connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if bypass and not login_bypass_enabled(db):
+            raise HTTPException(401, "Login bypass is disabled")
         db.execute("DELETE FROM sessions WHERE expires < ?", (int(time.time()),))
-        db.execute("INSERT INTO sessions(token_hash, expires, account_id) VALUES (?,?,?)",
-                   (digest, int(time.time()) + 43200, account_id))
+        db.execute("INSERT INTO sessions(token_hash, expires, account_id, login_bypass) VALUES (?,?,?,?)",
+                   (digest, int(time.time()) + 43200, account_id, bypass))
     return token
 
 
@@ -72,7 +83,7 @@ def require_session(request: Request):
             "/api/comets/ephemeris", "/api/astronomy/visibility", "/api/astronomy/visible-targets", "/api/astronomy/mosaic", "/api/astronomy/polar", "/api/images/background-estimate"}
         if account["role"] == "viewer" and not (own_session or analysis):
             raise HTTPException(403, "Operator permission required")
-        operator_action = path.startswith(("/api/guiding/", "/api/focus/", "/api/video/")) or path.startswith("/api/profiles") or path == "/api/astronomy/location" or (request.method == "DELETE" and path.startswith("/api/images/")) or path.startswith("/api/acquisition") or (path.endswith("/connection") or (path.startswith("/api/servers/") and (path.endswith("/position") or path.endswith("/serial") or path.endswith("/state") or path.endswith("/cooling") or path.endswith("/camera-settings") or path.endswith("/filter-names")))) or path in {"/api/astronomy/solve", "/api/astronomy/solve-upload"}
+        operator_action = path.startswith(("/api/guiding/", "/api/focus/", "/api/video/")) or path.startswith("/api/profiles") or path == "/api/astronomy/location" or (request.method == "DELETE" and path.startswith("/api/images/")) or path.startswith("/api/acquisition") or (path.endswith("/connection") or (path.startswith("/api/servers/") and (path.endswith(("/position", "/focus-stop")) or path.endswith("/serial") or path.endswith("/state") or path.endswith("/cooling") or path.endswith("/camera-settings") or path.endswith("/filter-names")))) or path in {"/api/astronomy/solve", "/api/astronomy/solve-upload", "/api/astronomy/abort-solve"}
         if account["role"] == "operator" and not (own_session or analysis or operator_action):
             raise HTTPException(403, "Administrator permission required")
     return digest

@@ -27,13 +27,17 @@ def test_center_waits_for_first_successful_solve(monkeypatch):
         async def slew(self, target, stop, *, correction_deg=None):
             actions.append(("slew",target.ra.deg,correction_deg))
 
-    async def fake_probe(camera, mount, seconds, stop, update, *, use_filter):
+    class Camera:
+        async def read(self, member):
+            return 1920 if member == "numx" else 1080
+
+    async def fake_probe(camera, mount, seconds, stop, update, *, use_filter, solve_options):
         assert use_filter
         actions.append(("solve",seconds))
         return {"ra_icrs_deg":119 if len(actions)==2 else 120,"dec_icrs_deg":45}, datetime.now(timezone.utc)
 
     monkeypatch.setattr(motion,"probe",fake_probe)
-    asyncio.run(motion.center(object(),MountFixture(),motion.Pointing(ra=120,dec=45),asyncio.Event(),lambda *_:None))
+    asyncio.run(motion.center(Camera(),MountFixture(),motion.Pointing(ra=120,dec=45),asyncio.Event(),lambda *_:None))
     assert [action[0] for action in actions]==["slew","solve","slew","solve"]
     assert actions[0][1] == 120
     assert actions[2][1] == pytest.approx(121,abs=.01)
@@ -149,3 +153,44 @@ def test_centering_exposure_uses_current_filter_and_restores_gain(monkeypatch,fi
         ("gain", {"Gain": expected[1]}), ("startexposure", {"Duration": expected[0], "Light": True}),
         ("gain", {"Gain": 40}),
     ]
+
+
+def test_narrow_center_uses_pixel_scale_and_retries_with_longer_exposure(monkeypatch):
+    from fastapi import HTTPException
+
+    class Camera:
+        async def read(self, member, optional=False):
+            return {"numx": 1920, "numy": 1080, "pixelsizex": 2.9, "binx": 1}[member]
+
+    class MountFixture:
+        config = config(solve_focal_mm=2350)
+
+        async def slew(self, target, stop):
+            pass
+
+    options = []
+
+    async def probe(camera, mount, seconds, stop, update, **kwargs):
+        options.append(kwargs)
+        if len(options) == 1:
+            raise HTTPException(422, "Unsolved")
+        return {"ra_icrs_deg": 120, "dec_icrs_deg": 45}, datetime.now(timezone.utc)
+
+    monkeypatch.setattr(motion, "probe", probe)
+    asyncio.run(motion.center(Camera(), MountFixture(), motion.Pointing(ra=120, dec=45),
+                              asyncio.Event(), lambda *args: None))
+    assert options[0]["solve_options"]["scale"] == pytest.approx(.2545, rel=.001)
+    assert options[0]["solve_options"]["downsample"] == 1
+    assert options[1]["exposure_multiplier"] == 2
+    assert options[1]["solve_options"] == {"downsample": 1, "timeout": 85}
+
+
+def test_narrowband_settings_increase_exposure_and_gain_within_driver_limits():
+    class Camera:
+        async def read(self, member, optional=False):
+            return {"exposuremax": 30, "gain": 120, "gainlimits": [0, 600]}[member]
+
+    enabled = motion.SolveDefaults(narrowband=True, narrowband_exposure=45)
+    assert asyncio.run(motion.narrowband_settings(Camera(), enabled, 3, None)) == (30, 450)
+    disabled = motion.SolveDefaults()
+    assert asyncio.run(motion.narrowband_settings(Camera(), disabled, 3, None)) == (3, None)

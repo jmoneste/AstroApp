@@ -62,22 +62,11 @@ async def restart_guider(stop, profile=None):
     ident, settings = profile or (guider.ident, guider.profile)
     if settings is None:
         raise ValueError("Save a guiding profile before starting")
-    action = "Calibrating" if guider.matrix is None else "Guiding"
     try:
-        if action == "Guiding":
-            try:
-                await guider.configure(ident,settings,action)
-            except ValueError as exc:
-                if str(exc)!="Calibrate this guiding profile first":
-                    raise
-                action = "Calibrating"
-        if action=="Calibrating":
-            await guider.configure(ident,settings,action)
-            while guider.alive:
-                await wait(.25,stop)
-            if guider.error:
-                raise ValueError(guider.error)
-            await guider.configure(ident,settings,"Guiding")
+        # Configuration reads the persistent calibration for this profile.
+        # A missing calibration is an explicit user action, never a slew
+        # or calibration initiated by a sequence.
+        await guider.configure(ident, settings, "Guiding")
         await guider.settle(stop)
     except Exception:
         await guider.stop_capture()

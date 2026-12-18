@@ -1,16 +1,18 @@
+import {writePreference} from './profile-preferences';
+import {GuidingLogs} from './guiding-logs';
 import {NumberInput} from './number-input';
 import {useEffect,useId,useRef,useState} from 'react';
 import {useRigDevices} from './rig-state';
 
 type Api=<T>(path:string,init?:RequestInit)=>Promise<T>;
 type DitherSettings={dither_enabled?:boolean;dither_pixels?:number;dither_stability?:number;dither_settle?:number;
-  dither_timeout?:number;dither_every?:number;dither_ra_only?:boolean};
-type Profile=DitherSettings&{id?:number;name:string;camera:number;mount:number;focal_length:number;exposure:number;binning:number;roi_x?:number;roi_y?:number;roi_width?:number;roi_height?:number;gain?:number;offset?:number;
+  dither_timeout?:number;dither_timeout_action?:'continue'|'halt';dither_every?:number;dither_ra_only?:boolean};
+type Profile=DitherSettings&{id?:number;calibration_saved?:boolean;calibration_created?:number|null;name:string;camera:number;mount:number;focal_length:number;exposure:number;binning:number;roi_x?:number;roi_y?:number;roi_width?:number;roi_height?:number;gain?:number;offset?:number;
   max_ra_ms?:number;max_dec_ms?:number;settle_arcsec?:number;restore_calibration?:boolean;use_darks?:boolean;aggressiveness_ra?:number;aggressiveness_dec?:number;
   measure_backlash?:boolean;multi_star:boolean;auto_exposure:boolean;min_exposure:number;max_exposure:number;snr_target:number;
   ra_algorithm:string;dec_algorithm:string;dec_mode:string;calibration_ms:number;calibration_dec_ms?:number;calibration_steps:number;dec_backlash_ms:number;
   min_move:number;max_pulse:number;period:number;settle_pixels:number;settle_seconds:number;settle_timeout:number;frame_delay:number;timeout:number};
-type Status={backlash_ms:number|null;dark:string|null;session:number|null;state:string;profile:number;error:string;profiles:Profile[];calibrated:boolean;scale:number|null;frame_stamp:number;width:number;height:number;
+type Status={tracking_only?:boolean;no_stars_seconds?:number;backlash_ms:number|null;dark:string|null;session:number|null;state:string;profile:number;error:string;profiles:Profile[];calibrated:boolean;scale:number|null;frame_stamp:number;width:number;height:number;
   stars:{x:number;y:number;snr:number;hfd:number;fwhm:number}[];history:{utc:number;ra:number;dec:number;snr:number;ra_ms:number;dec_ms:number;ra_correction?:number;dec_correction?:number}[];
   calibration_result?:{ra_ms:number;dec_ms:number;steps:number;saved:boolean};
   rms:{ra:number|null;dec:number|null};calibration:{axis:number;step:number;x:number;y:number}[]};
@@ -33,9 +35,9 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
   const [creating,setCreating]=useState(false);
   useEffect(()=>{
     if(!visible)return;
-    const id=Number(localStorage.getItem('astroapp.guide.profile'))||0;
+    const id=rig.guidingProfile??(Number(localStorage.getItem('astroapp.guide.profile'))||0);
     if(id){setProfileId(id);setCreating(false)}
-  },[visible]);
+  },[visible,rig.guidingProfile]);
   function selectProfile(id:number){
     setProfileId(id);
     setCreating(!id);
@@ -114,6 +116,7 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
   return <>
     {!settingsOnly&&<section className="panel"><h2>Guiding</h2>
       <p role="status">{status?.state??'Connecting'} · {guide?.DeviceName??'Assign a guide camera in Profile management → Guide Camera'}</p>
+      {status?.tracking_only&&status.state!=='Error'&&<p role="alert" className="error-box">No visible guide stars. Continuing with mount tracking only. Mount goes home after 60 minutes without stars ({Math.floor((status.no_stars_seconds??0)/60)} minutes elapsed).</p>}
       {(error||status?.error)&&<p role="alert" className="error-box">{error||status?.error}</p>}
       {status && status.frame_stamp > 0 && <>
         <div className="guide-settings">
@@ -140,10 +143,11 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
         {status.stars.slice(0,8).map((star,index)=><i key={index} aria-hidden="true" style={{left:100*star.x/status.width+'%',top:100*star.y/status.height+'%'}}/>)}
         {selection&&<b aria-hidden="true" style={{left:100*selection.x/status.width+'%',top:100*selection.y/status.height+'%'}}>+</b>}
       </div></div><p><a href="/api/guiding/frame/fits">Download guide FITS</a></p></>}
-      {!useProfile.id&&<p role="status">Save a guiding profile under Guide Camera to enable Loop.</p>}
+      {rig.guidingDisabled?<p role="status">Guiding is off because the profile’s guide scope is set to None.</p>:
+        !useProfile.id&&<p role="status">Save a guiding profile under Guide Camera to enable Loop.</p>}
       <div className="row">
         {([['loop','Loop'],['start','Start guiding']] as const).map(([action,label])=>
-          <button key={action} className="secondary" disabled={disabled||!!active||!useProfile.id||!guide?.Connected||(action!=='loop'&&!ready)}
+          <button key={action} className="secondary" disabled={disabled||rig.guidingDisabled||!!active||!useProfile.id||!guide?.Connected||(action!=='loop'&&!ready)}
             onClick={()=>void run(action,{profile:useProfile.id})}>{label}</button>)}
         {['Guiding','Paused'].includes(status?.state??'')&&<button className="secondary" disabled={disabled}
           onClick={()=>void run(status?.state==='Paused'?'resume':'pause')}>{status?.state==='Paused'?'Resume':'Pause'}</button>}
@@ -154,20 +158,26 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
         <p>AstroApp uses the saved observing location to point near the meridian on the celestial equator. It measures West and North motion and saves the calibration to this profile.</p>
         <label className="check"><input type="checkbox" checked={useCurrentPier} disabled={!!active} onChange={event=>{
           setUseCurrentPier(event.target.checked);
-          localStorage.setItem('astroapp.guiding.current-pier',String(event.target.checked));
+          writePreference('astroapp.guiding.current-pier',String(event.target.checked));
         }}/>Use current side of pier</label>
-        <button className="secondary" disabled={disabled||!!active||!useProfile.id||!guide?.Connected||!ready} onClick={()=>{
+        <button className="secondary" disabled={disabled||rig.guidingDisabled||!!active||!useProfile.id||!guide?.Connected||!ready} onClick={()=>{
           if(confirm('The mount will slew near the celestial equator and meridian, then move West and North during calibration. Confirm the mount has clearance.')){
             void run('calibration/assist',{profile:useProfile.id,confirm_slew:true,use_current_pier:useCurrentPier,rig_profile:Number(localStorage.getItem('astroapp.profile.id'))||null});
           }
         }}>Slew and calibrate</button>
+        <button className="secondary" disabled={disabled||rig.guidingDisabled||!!active||!useProfile.id||!guide?.Connected||!ready} onClick={()=>void run('calibrate',{profile:useProfile.id})}>Calibrate in current position</button>
         <label>Calibration step
           <input readOnly value={calculatedStep
             ?calculatedStep.ra_ms===calculatedStep.dec_ms?`${calculatedStep.ra_ms} ms`
               :`RA ${calculatedStep.ra_ms} ms · Dec ${calculatedStep.dec_ms} ms`
             :'Awaiting guide camera and mount rate'}/>
         </label>
-        {status?.profile===stepProfileId&&status?.calibration_result?.saved&&<p role="status">Calibration saved to profile</p>}
+        {selectedProfile?.calibration_saved?<div className="row"><p role="status">Calibration saved to profile</p>
+          <button type="button" className="danger" disabled={disabled||!!active} onClick={async()=>{
+            if(!confirm('Delete the saved calibration for this guiding profile?'))return;
+            try {await api('/api/guiding/calibration/'+selectedProfile.id,{method:'DELETE'});await refresh()}
+            catch(e){setError(String(e))}
+          }}>Delete calibration</button></div>:<p>No saved calibration for this profile.</p>}
       </section>
       {status?.scale&&<p>{status.scale.toFixed(2)}″/px · {status.stars.length} stars{status.stars[0]&&` · SNR ${status.stars[0].snr.toFixed(1)} · HFD ${status.stars[0].hfd.toFixed(2)} px · FWHM ${status.stars[0].fwhm.toFixed(2)} px`}</p>}
       {status&&(history.length>0||status.state==='Guiding'||graphStart>0)&&<section className="guide-graph">
@@ -215,13 +225,14 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
         <form onSubmit={e=>{e.preventDefault();void run('collect-dark',{profile:useProfile.id,capped,dark_count:darkCount})}}>
           <label>Dark exposures<NumberInput required min="3" max="15" step="1" value={darkCount} onChange={e=>setDarkCount(+e.target.value)}/></label>
           <label className="check"><input type="checkbox" checked={capped} onChange={e=>setCapped(e.target.checked)}/>Guide camera is covered</label>
-          <button disabled={disabled||!!active||!guide?.Connected||!capped||!useProfile.id}>Collect guide darks</button>
+          <button disabled={disabled||rig.guidingDisabled||!!active||!guide?.Connected||!capped||!useProfile.id}>Collect guide darks</button>
         </form>
         {status?.dark&&<a href={'/api/guiding/dark/'+status.dark}>Download master dark FITS</a>}
       </details>
       {status?.state==='Guiding'&&<button className="secondary" disabled={disabled}
         onClick={()=>void run('dither')}>Dither now</button>}
     </section>}
+    {!settingsOnly&&<GuidingLogs api={api} visible={visible}/>}
     {settingsOnly&&<section className="rig-device"><h2>Guiding profile</h2>
       {error&&<p role="alert" className="error-box">{error}</p>}
       <form key={profileId+':'+creating} id={formId} onSubmit={e=>{
@@ -246,7 +257,7 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
             <label>Guide camera binning<select value={useProfile.binning} onChange={e=>handle({binning:+e.target.value})}>
               <option value="1">1×1</option><option value="2">2×2</option></select></label>
           </div>
-          <label className="check"><input type="checkbox" checked={useProfile.restore_calibration??true} onChange={e=>handle({restore_calibration:e.target.checked})}/>Reuse compatible calibration automatically</label>
+
           <label className="check"><input type="checkbox" checked={useProfile.use_darks??true} onChange={e=>handle({use_darks:e.target.checked})}/>Use guide dark library</label>
           <fieldset className="guide-dither">
             <legend>Dither</legend>
@@ -264,6 +275,10 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
                 value={useProfile.dither_every??1} onChange={e=>handle({dither_every:+e.target.value})}/></label>
               <label>Timeout (seconds)<NumberInput required min="30" max="600" step="1"
                 value={useProfile.dither_timeout??60} onChange={e=>handle({dither_timeout:+e.target.value})}/></label>
+              <label>On dither settle timeout<select value={useProfile.dither_timeout_action??'continue'}
+                onChange={e=>handle({dither_timeout_action:e.target.value==='halt'?'halt':'continue'})}>
+                <option value="continue">Continue</option><option value="halt">Halt</option>
+              </select></label>
               <label className="check"><input type="checkbox" checked={!!useProfile.dither_ra_only}
                 onChange={e=>handle({dither_ra_only:e.target.checked})}/>RA only</label>
             </div>

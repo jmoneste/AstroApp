@@ -26,7 +26,10 @@ export function CaptureFiles({api,children}:{api:Api;children?:ReactNode}) {
     if(!open)return;
     let active=true;
     let wasMoving=false;
+    let polling=false;
     async function poll(){
+      if(polling)return;
+      polling=true;
       try {
         const [archive,storage,transfer]=await Promise.all([
           api<{roots:Root[]}>(url),api<{mounts:Drive[]}>('/api/storage'),
@@ -39,11 +42,12 @@ export function CaptureFiles({api,children}:{api:Api;children?:ReactNode}) {
           setFolder('');
         }
         setDrives(storage.mounts.filter(item=>item.usb));
-        const moving=transfer.state==='moving';
+        const moving=transfer.state==='moving'||transfer.state==='cancelling';
         setTransferring(moving);
         if(wasMoving&&!moving)await loadEntries();
         wasMoving=moving;
       }catch(error){if(active)setErrors([String(error)])}
+      finally{polling=false}
     }
     void poll();
     const timer=setInterval(poll,2000);

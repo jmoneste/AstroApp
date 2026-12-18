@@ -1,5 +1,6 @@
 """Persistent camera job scheduling and scientific image storage."""
 import asyncio
+import itertools
 import fcntl
 import json
 import logging
@@ -9,6 +10,7 @@ import shutil
 import stat
 import time
 import tempfile
+from threading import Event
 import uuid
 from contextlib import contextmanager, suppress
 from functools import lru_cache
@@ -96,6 +98,8 @@ class Plan(BaseModel):
     pointings: list[motion.Pointing] = Field(default_factory=list, max_length=225)
     polar: motion.PolarConfig | None = None
     preview: bool = False
+    preview_loop: bool = False
+    solve_preview: bool = False
     sky_angle: float | None = Field(default=None,ge=0,lt=360)
     rotator: int | None = Field(default=None,ge=1)
     cohort: str | None = None
@@ -105,6 +109,7 @@ class Plan(BaseModel):
     pre_tasks: PreTasks = Field(default_factory=PreTasks)
     comet: comets.CometTracking | None = None
     workspace: Literal["planner", "autorun", "comet"] | None = None
+    optical_multiplier: float = Field(default=1, gt=0, le=20)
     telescope_id: int | None = Field(default=None, ge=1)
     filterwheel: int | None = Field(default=None, ge=1)
     refocus: RefocusPolicy | None = None
@@ -114,8 +119,10 @@ class Plan(BaseModel):
     @model_validator(mode="after")
     def validate_motion(self):
         if self.comet and (not self.mount or len(self.pointings)!=1 or self.polar or self.meridian_flip or
-                           not self.pre_tasks.guide_camera or any(group.frame!="Light" or group.seconds>1800 for group in self.groups)):
-            raise ValueError("Comet imaging requires one pointing, a mount, a guide camera, and Light exposures of 30 minutes or less")
+                           any(group.frame!="Light" or group.seconds>1800 for group in self.groups)):
+            raise ValueError("Comet imaging requires one pointing, a mount, and Light exposures of 30 minutes or less")
+        if self.preview_loop and not self.preview:
+            raise ValueError("Loop is only available for preview")
         if self.preview and (self.mount or self.start or len(self.groups)!=1 or self.groups[0].count!=1):
             raise ValueError("Preview takes one immediate exposure per camera")
         if bool(self.mount) != bool(self.pointings or self.polar):
@@ -194,7 +201,7 @@ def mounted_storage():
             block = Path("/sys/dev/block", parts[2]).resolve()
             usb = any(re.fullmatch(r"usb[0-9]+", part) for part in block.parts)
             mounts.append({"id": f"{parts[0]}:{target}", "usb": usb, "filesystem": parts[parts.index("-")+1],
-                           "path": str(target), "writable": os.access(target, os.W_OK | os.X_OK)})
+                           "path": str(target), "writable": "rw" in parts[5].split(",")})
     return mounts
 
 
@@ -208,7 +215,16 @@ class UsbMove(BaseModel):
     calibration_only: bool = False
 
 
-def move_images_to_usb(data, progress):
+class UsbTransferCancelled(Exception):
+    pass
+
+
+def check_usb_cancel(cancel):
+    if cancel is not None and cancel.is_set():
+        raise UsbTransferCancelled
+
+
+def move_images_to_usb(data, progress, cancel=None):
     mount = next((item for item in mounted_storage() if item["usb"] and item["id"] == data.mount_id), None)
     if not mount:
         raise HTTPException(409, "The selected USB drive is unavailable")
@@ -225,6 +241,7 @@ def move_images_to_usb(data, progress):
             (data.calibration_only,)).fetchall()
     files = []
     for row in rows:
+        check_usb_cancel(cancel)
         source = archive_path(row["root"] or default_roots()[0], row["fits_path"])
         usb_relative = portable_path(row["fits_path"], mount.get("filesystem"))
         destination = archive_path(target, usb_relative)
@@ -251,6 +268,7 @@ def move_images_to_usb(data, progress):
         raise HTTPException(409, f"Not enough space on the USB drive. Need {needed / 1e9:.2f} GB; "
                                  f"{volume.f_bavail * block / 1e9:.2f} GB available.")
     for row, source, destination, size in files:
+        check_usb_cancel(cancel)
         try:
             # A staging file under the verified mount makes publication atomic.
             if not any(item["id"] == data.mount_id for item in mounted_storage()):
@@ -261,6 +279,7 @@ def move_images_to_usb(data, progress):
                 try:
                     with source.open("rb") as capture:
                         while chunk := capture.read(4 * 1024**2):
+                            check_usb_cancel(cancel)
                             staged.write(chunk)
                             progress["bytes_copied"] += len(chunk)
                     staged.flush()
@@ -269,6 +288,7 @@ def move_images_to_usb(data, progress):
                         raise OSError("USB copy has an unexpected file size")
                     if not any(item["id"] == data.mount_id for item in mounted_storage()):
                         raise OSError("USB drive was removed")
+                    check_usb_cancel(cancel)
                     with destination.open("xb"):
                         pass
                     try:
@@ -299,6 +319,7 @@ def move_images_to_usb(data, progress):
 
 usb_transfer = {}
 usb_task = None
+usb_cancel = None
 
 
 @router.get("/acquisition/usb-export")
@@ -318,7 +339,7 @@ async def usb_export(data: UsbMove):
 
 
 async def start_usb_export(data, worker):
-    global usb_task
+    global usb_task, usb_cancel
     if coordinator.controls.locked() or coordinator.active or coordinator.previews:
         raise HTTPException(409, "Finish the active acquisition or storage operation first")
     if usb_task and not usb_task.done():
@@ -326,15 +347,28 @@ async def start_usb_export(data, worker):
     usb_transfer.clear()
     usb_transfer.update(state="moving", action=getattr(data, "action", "move"), mount_id=data.mount_id, started=time.monotonic(),
                         total_files=0, total_bytes=0, bytes_copied=0, moved=0, errors=[])
-    usb_task = asyncio.create_task(run_usb_export(data, worker))
+    usb_cancel = Event()
+    usb_task = asyncio.create_task(run_usb_export(data, worker, usb_cancel))
     return await usb_export_progress()
 
 
-async def run_usb_export(data, worker):
+@router.post("/acquisition/usb-export/cancel")
+async def cancel_usb_export():
+    if usb_task is None or usb_task.done() or usb_cancel is None:
+        return await usb_export_progress()
+    usb_transfer["state"] = "cancelling"
+    usb_cancel.set()
+    return await usb_export_progress()
+
+
+async def run_usb_export(data, worker, cancel):
     async with coordinator.controls:
         try:
-            errors = await asyncio.to_thread(worker, data, usb_transfer)
-            usb_transfer.update(state="finished", errors=errors)
+            check_usb_cancel(cancel)
+            errors = await asyncio.to_thread(worker, data, usb_transfer, cancel)
+            usb_transfer.update(state="cancelled" if cancel.is_set() else "finished", errors=errors)
+        except UsbTransferCancelled:
+            usb_transfer.update(state="cancelled")
         except Exception as exc:
             message = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
             usb_transfer.update(state="failed", errors=[message])
@@ -342,7 +376,7 @@ async def run_usb_export(data, worker):
 
 @router.post("/acquisition/usb-eject")
 async def usb_eject(data: UsbMove):
-    if usb_transfer.get("state") == "moving" or coordinator.controls.locked() or coordinator.active or coordinator.previews:
+    if usb_transfer.get("state") in {"moving", "cancelling"} or coordinator.controls.locked() or coordinator.active or coordinator.previews:
         raise HTTPException(409, "Finish the active transfer or acquisition before ejecting")
     async with coordinator.controls:
         mount = next((item for item in mounted_storage() if item["usb"] and item["id"] == data.mount_id), None)
@@ -414,17 +448,25 @@ def snapshot():
         """)]
 
 
+polar_counts = {}
+preview_counts = {}
+
 def status():
     jobs = []
     for row in snapshot():
         plan = json.loads(row.pop("plan"))
         total = 3 if plan.get("polar") else sum(group["count"] for group in plan["groups"])*max(1,len(plan.get("pointings",[])))
+        if plan.get("polar"):
+            row["completed"] = polar_counts.get(row["id"], 0)
         if plan.get("polar") and row["state"]=="COMPLETED":
             row["completed"]=3
         row["parallel"] = bool(plan.get("cohort"))
         if plan.get("preview") and row["state"]=="COMPLETED":
             row["completed"]=1
         row["mode"] = "preview" if plan.get("preview") else "polar" if plan.get("polar") else "pointing" if plan.get("mount") else "camera"
+        if plan.get("preview_loop"):
+            row["completed"] = preview_counts.get(row["id"], 0)
+            total = max(1,row["completed"]+1)
         jobs.append({**row,"total":total,"workspace":plan.get("workspace")})
     return jobs
 
@@ -456,7 +498,7 @@ async def camera_identity(url, number):
     raise ValueError("Camera is no longer listed by this INDI server")
 
 
-def telescope_metadata(telescope_id):
+def telescope_metadata(telescope_id, multiplier=1):
     if telescope_id is None:
         return {}
     with connection() as db:
@@ -469,7 +511,7 @@ def telescope_metadata(telescope_id):
     for field, key in (("FOCALLEN", "focal_length_mm"), ("APTDIA", "aperture_mm")):
         value = optics.get(key)
         if isinstance(value, (int, float)) and value > 0:
-            metadata[field] = value
+            metadata[field] = value * multiplier if field == "FOCALLEN" else value
     return metadata
 
 
@@ -767,7 +809,7 @@ async def finish_plan(tasks, mount, camera, stop, update):
         raise Cancelled("Acquisition cancelled")
     if tasks.cooler_off:
         update("FINISHING", "Turning off the camera cooler")
-        if await camera.read("cansetccdtemperature", optional=True):
+        if await camera.read("canswitchcooler", optional=True):
             await camera.write("cooleron", CoolerOn=False)
             completed.append("Camera cooler off")
         else:
@@ -817,6 +859,7 @@ class Coordinator:
         self.controls = asyncio.Lock()
         self.pausing = set()
         self.mount_job = None
+        self.video_cameras = set()
         self.manual_slew = None
         self.manual_hold = None
         self.capture_barriers = {}
@@ -825,7 +868,54 @@ class Coordinator:
         self.preview_focus = {}
         self.cohorts = {}
         self.pending_accessories = set()
+        self.manual_focus_moves = {}
         self.powering_off = False
+        self.cloud_home_pending = False
+        self.cloud_warning = ""
+
+    def request_cloud_home(self, number, session, warning):
+        if self.cloud_home_pending:
+            return
+        self.cloud_home_pending = True
+        self.cloud_warning = warning
+        for _, _, stop, _ in self.active.values():
+            stop.set()
+        # Prevent another queued plan from moving the mount after it goes home.
+        with connection() as db:
+            db.execute("""UPDATE acquisition_jobs SET state='PAUSED',detail=?
+                          WHERE state='SCHEDULED' AND
+                          (json_extract(plan,'$.mount.number')=? OR
+                           json_extract(plan,'$.pre_tasks.guide_mount')=?)""",
+                       (warning, number, number))
+        asyncio.create_task(self.cloud_home(number, session, warning))
+
+    async def cloud_home(self, number, session, warning):
+        from .guiding import guider
+        message = warning
+        try:
+            while self.active or self.mount_job or guider.alive:
+                await asyncio.sleep(.25)
+            async with self.controls:
+                self.mount_job = "cloud-home"
+                base = f"/devices/telescope/{number}/"
+                await local_indi.put(local_indi.URL, base+"gohome", Stop=asyncio.Event())
+                if await local_indi.get(local_indi.URL, base+"tracking"):
+                    await local_indi.put(local_indi.URL, base+"tracking", Tracking=False)
+                message = warning + " Mount reached home and tracking is off."
+        except Exception as exc:
+            message = warning + f" GoTo Home failed: {exc}"
+        finally:
+            self.cloud_warning = message
+            guider.error = message
+            logging.getLogger(__name__).warning("%s", message)
+            if session is not None:
+                with connection() as db:
+                    db.execute("UPDATE guide_sessions SET detail=? WHERE id=?", (message, session))
+                    db.execute("INSERT INTO guide_events(session_id,utc,event,detail) VALUES(?,?,?,?)",
+                               (session,time.time(),"cloud_home",message))
+            if self.mount_job == "cloud-home":
+                self.mount_job = None
+            self.cloud_home_pending = False
 
     async def run(self):
         while True:
@@ -836,16 +926,21 @@ class Coordinator:
                 """, (time.time(),)).fetchall()
             async with self.controls:
                 for job in queued:
-                    if self.pending_accessories and not await self.accessories_idle():
+                    if (self.pending_accessories or self.manual_focus_moves) and not await self.accessories_idle():
                         break
-                    if self.powering_off or self.mount_job or len(self.active) >= 4:
+                    if self.powering_off or self.cloud_home_pending or len(self.active) >= 4:
                         break
                     from .guiding import guider
-                    if guider.camera == job["camera"]:
+                    if guider.camera == job["camera"] or (job["url"],job["camera"]) in self.video_cameras:
                         continue
                     plan = json.loads(job["plan"])
-                    has_dither = bool(plan.get("pre_tasks", {}).get("guide_camera") or plan.get("refocus") or plan.get("filterwheel"))
-                    if self.active and (has_dither and not plan.get("cohort") or self.mount_job):
+                    guide_camera = plan.get("pre_tasks", {}).get("guide_camera")
+                    camera_only_preview = plan.get("preview") and not (plan.get("mount") or guide_camera or plan.get("polar"))
+                    if self.mount_job and not (camera_only_preview and
+                                               self.mount_job in {"manual-hold","manual-goto","manual-home"}):
+                        continue
+                    exclusive_accessories = bool(guide_camera or plan.get("refocus") or plan.get("filterwheel"))
+                    if self.active and exclusive_accessories and not plan.get("cohort"):
                         continue
                     cohort = plan.get("cohort")
                     if self.active and (cohort or self.cohorts) and not (cohort and set(self.cohorts.values()) == {cohort}):
@@ -867,7 +962,7 @@ class Coordinator:
                             continue
                     if cohort:
                         self.cohorts[job["id"]] = cohort
-                    if plan.get("mount") or (has_dither and not cohort):
+                    if plan.get("mount") or (exclusive_accessories and not cohort and not camera_only_preview):
                         self.mount_job = job["id"]
                     stop = asyncio.Event()
                     task = asyncio.create_task(self.capture(job, stop))
@@ -883,7 +978,7 @@ class Coordinator:
                     self.pending_accessories.discard((url,base,kind))
             except (httpx.HTTPError, ValueError):
                 continue
-        return not self.pending_accessories
+        return not self.pending_accessories and not self.manual_focus_moves
 
     async def shutdown(self):
         if self.manual_hold:
@@ -904,6 +999,7 @@ class Coordinator:
         comet_custom = False
         comet_guiding = False
         comet_table = None
+        restore_solve_gain = None
         try:
             if await camera_identity(job["url"], job["camera"]) != job["identity"]:
                 raise ValueError("The configured camera identity changed")
@@ -916,7 +1012,13 @@ class Coordinator:
                 bayer_x = await camera.read("bayeroffsetx", optional=True)
                 bayer_y = await camera.read("bayeroffsety", optional=True)
             plan = Plan.model_validate_json(job["plan"])
-            optical_metadata = telescope_metadata(plan.telescope_id)
+            if plan.preview and plan.solve_preview:
+                defaults = motion.solve_defaults()
+                if defaults.narrowband:
+                    group = plan.groups[0]
+                    restore_solve_gain = await camera.read("gain", optional=True)
+                    group.seconds, group.gain = await motion.narrowband_settings(camera, defaults, group.seconds, group.gain)
+            optical_metadata = telescope_metadata(plan.telescope_id, plan.optical_multiplier)
             names = filename_options()
             filter_metadata_wheel = plan.filterwheel
             wheel_detected = bool(filter_metadata_wheel)
@@ -931,23 +1033,29 @@ class Coordinator:
                     filter_metadata_wheel = wheels[0]
             tethered = dslr.device_is_dslr(plan.camera)
             mount = motion.Mount(server_url(plan.mount.server_id),plan.mount) if plan.mount else None
+            if mount and not mount.config.solve_focal_mm and optical_metadata.get("FOCALLEN"):
+                mount.config.solve_focal_mm = optical_metadata["FOCALLEN"]
             def update(name, detail=None, ends=None):
                 state(ident,name,detail,ends)
             if mount:
                 await mount.preflight()
             if plan.polar:
-                result = await motion.polar(camera,mount,plan.polar,stop,update)
+                def polar_update(name, detail=None, ends=None):
+                    if name == "PLATE_SOLVING":
+                        polar_counts[ident] = polar_counts.get(ident, 0) + 1
+                    update(name, detail, ends)
+                result = await motion.polar(camera,mount,plan.polar,stop,polar_update)
                 state(ident,"COMPLETED",json.dumps(result))
                 return
-            if plan.pre_tasks.cooler_on:
+            needs_setpoint = plan.pre_tasks.cooler_on or any(group.temperature is not None for group in plan.groups)
+            can_set_temperature = needs_setpoint and await camera.read("cansetccdtemperature", optional=True) is True
+            if plan.pre_tasks.cooler_on and await camera.read("canswitchcooler", optional=True):
                 update("PREPARING", "Turning on the camera cooler")
-                if not await camera.read("canswitchcooler", optional=True):
-                    raise ValueError("The imaging camera does not expose a cooler switch")
                 target_temperature = next((group.temperature for group in plan.groups if group.temperature is not None), None)
                 if target_temperature is None:
                     target_temperature = camera.saved_setpoint()
                 await camera.write("cooleron", CoolerOn=True)
-                if target_temperature is not None:
+                if can_set_temperature and target_temperature is not None:
                     await camera.write("setccdtemperature", SetCCDTemperature=target_temperature)
             guide_profile = None
             if plan.pre_tasks.guide_camera:
@@ -1013,9 +1121,10 @@ class Coordinator:
                         await motion.center(camera,mount,pointing,stop,update)
                         if not await mount.read("tracking"):
                             await local_indi.put(mount.url,mount.path+"tracking",Tracking=True)
-                        update("PREPARING","Starting guiding and waiting for settlement")
-                        await restart_guider(stop,guide_profile)
-                        comet_guiding=True
+                        if guide_profile:
+                            update("PREPARING","Starting guiding and waiting for settlement")
+                            await restart_guider(stop,guide_profile)
+                            comet_guiding=True
                     elif plan.pre_tasks.center:
                         await motion.center(camera,mount,pointing,stop,update)
                     if not plan.comet and (resume_guiding or plan.pre_tasks.guide_camera):
@@ -1026,7 +1135,7 @@ class Coordinator:
                 for group in plan.groups:
                     flat_tuned = False
                     temperature_ready = False
-                    for _ in range(group.count):
+                    for _ in (itertools.count() if plan.preview_loop else range(group.count)):
                         index += 1
                         should_dither = (group.frame=="Light" and lights>0 and dither_interval>0
                                          and lights%dither_interval==0)
@@ -1067,9 +1176,7 @@ class Coordinator:
                                 elif await camera.read(member, optional=True) is None:
                                     raise ValueError(f"Camera does not support {member}")
                                 await camera.write(member, **{member.capitalize(): value})
-                        if group.temperature is not None:
-                            if await camera.read("cansetccdtemperature", optional=True) is not True:
-                                raise ValueError("Camera cannot set a cooling temperature")
+                        if can_set_temperature and group.temperature is not None:
                             await camera.write("setccdtemperature", SetCCDTemperature=group.temperature)
                             if group.frame != "Light" and not temperature_ready:
                                 actual = await camera.read("ccdtemperature", optional=True)
@@ -1189,7 +1296,7 @@ class Coordinator:
                             sx, sy = await camera.read("startx"), await camera.read("starty")
                             metadata["BAYERPAT"] = bayer_at_origin(bayer_x, bayer_y, sx, sy, sensor_pattern)
                             metadata["XBAYROFF"], metadata["YBAYROFF"] = 0, 0
-                        if group.temperature is not None:
+                        if can_set_temperature and group.temperature is not None:
                             metadata["SET-TEMP"] = group.temperature
                         if stop.is_set():
                             raise Cancelled("Acquisition cancelled")
@@ -1224,8 +1331,9 @@ class Coordinator:
                             ra_rate,dec_rate=comets.rates(position)
                             comet_custom=True
                             await local_indi.put(mount.url,mount.path+"cometrate",RA=ra_rate,Dec=dec_rate)
-                            from .guiding import guider
-                            guider.set_comet_drift(position[2],position[3])
+                            if comet_guiding:
+                                from .guiding import guider
+                                guider.set_comet_drift(position[2],position[3])
                         issued = True
                         exposure_started = time.monotonic()
                         state(ident, "EXPOSING", ends=time.time() + group.seconds)
@@ -1257,6 +1365,8 @@ class Coordinator:
                             self.quick_frames.pop(key,None)
                             self.quick_frames[key]=({"job_id":ident,"sequence":1,"created_at":time.time(),"metadata":metadata,
                                                      "camera":job["camera"],"server_id":job["server_id"],"preview_ready":True},jpeg,sample,histogram)
+                            if plan.preview_loop:
+                                preview_counts[ident] = preview_counts.get(ident, 0) + 1
                             if len(self.quick_frames)>3:
                                 self.quick_frames.pop(next(iter(self.quick_frames)))
                             continue
@@ -1314,8 +1424,13 @@ class Coordinator:
                         detail += f"; camera abort failed: {abort_error}"
                 else:
                     detail += "; driver does not support abort, verify camera state"
+            if self.cloud_home_pending:
+                detail = self.cloud_warning
             state(ident, "ABORTED" if isinstance(exc, Cancelled) else "FAILED", detail)
         finally:
+            if restore_solve_gain is not None:
+                with suppress(ValueError):
+                    await camera.write("gain", Gain=restore_solve_gain)
             if comet_guiding:
                 from .guiding import guider
                 await guider.stop_capture()
@@ -1358,7 +1473,7 @@ class Coordinator:
             leader = True
         if leader:
             motion.ensure_not_cancelled(stop)
-            if distance is not None:
+            if distance is not None and not guider.tracking_only:
                 update("PREPARING","Dithering and waiting for guide settlement")
                 dither(distance,ra_only)
                 await guider.settle(stop)
@@ -1480,7 +1595,7 @@ async def submit_parallel(body: ParallelPlan):
 
 
 async def prepare_plan(plan):
-    if dslr.device_is_dslr(plan.camera) and any(group.temperature is not None or group.offset is not None or
+    if dslr.device_is_dslr(plan.camera) and any(group.offset is not None or
             group.binning not in (None, 1) for group in plan.groups):
         raise HTTPException(422, "DSLR capture uses full resolution without camera cooling or offset")
     if plan.start and not plan.mount and not plan.acknowledge_unmonitored_schedule:
@@ -1628,8 +1743,15 @@ async def cancel_all():
     return {"state": "CANCELLING"}
 
 
+class MountLocation(BaseModel):
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    elevation: float | None = Field(default=None, ge=-500, le=10000)
+
+
 class Connect(BaseModel):
     connected: bool
+    location: MountLocation | None = None
 
 
 @router.put("/servers/{server}/devices/{kind}/{number}/connection")
@@ -1639,6 +1761,8 @@ async def connect(server: int, kind: str, number: int, body: Connect):
         raise HTTPException(404, "Unknown device category")
     url = server_url(server)
     async with coordinator.controls:
+        if kind=="camera" and (url,number) in coordinator.video_cameras:
+            raise HTTPException(409,"Stop video capture before reconnecting its camera")
         from .focus import run as focus_run
         if coordinator.mount_job=="focus" and kind in ("camera","focuser") and focus_run.state.get(kind)==number:
             raise HTTPException(409,"Stop the focus session before reconnecting its equipment")
@@ -1659,7 +1783,8 @@ async def connect(server: int, kind: str, number: int, body: Connect):
                 if any(key == identity or endpoint == (url, number)
                        for key, endpoint, _, _ in coordinator.active.values()):
                     raise HTTPException(409, "Camera is reserved by acquisition")
-            await local_indi.put(url, f"/devices/{kind}/{number}/connected", Connected=body.connected)
+            kwargs = {"Location": body.location.model_dump()} if kind == "telescope" and body.location else {}
+            warnings = await local_indi.put(url, f"/devices/{kind}/{number}/connected", Connected=body.connected, **kwargs)
             if kind == "camera" and body.connected:
                 await restore_camera_setpoint(url, number)
                 await local_indi.apply_camera_default(url, number)
@@ -1674,7 +1799,7 @@ async def connect(server: int, kind: str, number: int, body: Connect):
                 raise ValueError("Driver connection state did not match the request")
         except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
             raise HTTPException(502, str(exc)) from exc
-    return {"connected": value}
+    return {"connected": value, **({"warnings": warnings} if warnings else {})}
 
 
 def camera_key(value):
@@ -1916,6 +2041,8 @@ async def accessory_position(server: int, kind: Literal["focuser","filterwheel",
         raise HTTPException(404,"Unknown device")
     url = server_url(server)
     base = f"/devices/{kind}/{number}/"
+    if kind == "focuser":
+        return await manual_focuser_position(url, base, body.position)
     async with coordinator.controls:
         if coordinator.active or coordinator.mount_job or not await coordinator.accessories_idle():
             raise HTTPException(409,"Wait for active acquisitions or accessory motion to finish")
@@ -1929,19 +2056,6 @@ async def accessory_position(server: int, kind: Literal["focuser","filterwheel",
                     raise ValueError("Rotator is moving or target angle is outside 0–360 degrees")
                 coordinator.pending_accessories.add((url,base,kind))
                 await local_indi.put(url,base+"move",Position=body.position)
-            elif kind == "focuser":
-                if await local_indi.get(url,base+"absolute") is not True:
-                    raise ValueError("The focuser does not support absolute positioning")
-                if await local_indi.get(url,base+"ismoving") is not False:
-                    raise HTTPException(409,"The focuser is already moving")
-                current = await local_indi.get(url,base+"position")
-                maximum = await local_indi.get(url,base+"maxstep")
-                increment = await local_indi.get(url,base+"maxincrement")
-                if body.position > maximum or abs(body.position-current) > increment:
-                    raise ValueError("Position exceeds the focuser travel or maximum increment")
-                if current != body.position:
-                    coordinator.pending_accessories.add((url,base,kind))
-                    await local_indi.put(url,base+"move",Position=body.position)
             else:
                 names = await local_indi.get(url,base+"names")
                 current = await local_indi.get(url,base+"position")
@@ -1962,6 +2076,65 @@ async def accessory_position(server: int, kind: Literal["focuser","filterwheel",
             raise HTTPException(504,"Driver did not confirm the position. Inspect the accessory before retrying.")
         except (httpx.HTTPError, ValueError, TypeError) as exc:
             raise HTTPException(502,str(exc)) from exc
+
+
+async def manual_focuser_position(url, base, target):
+    key = (url, base)
+    stop = asyncio.Event()
+    try:
+        async with coordinator.controls:
+            if key in coordinator.manual_focus_moves:
+                raise HTTPException(409, "The focuser is already moving")
+            if coordinator.mount_job == "focus":
+                raise HTTPException(409, "The Focus workspace currently controls the focuser")
+            if coordinator.active:
+                with connection() as db:
+                    jobs = db.execute(
+                        "SELECT plan FROM acquisition_jobs WHERE id IN (" +
+                        ",".join("?" for _ in coordinator.active) + ")", tuple(coordinator.active))
+                    if any(not json.loads(row["plan"]).get("preview") for row in jobs):
+                        raise HTTPException(409, "Stop the running acquisition before adjusting focus")
+            if not await local_indi.get(url, base + "connected") or not await local_indi.get(url, base + "absolute"):
+                raise HTTPException(409, "Connect a focuser with absolute positioning")
+            if await local_indi.get(url, base + "ismoving"):
+                raise HTTPException(409, "The focuser is already moving")
+            current = await local_indi.get(url, base + "position")
+            maximum = await local_indi.get(url, base + "maxstep")
+            increment = await local_indi.get(url, base + "maxincrement")
+            if not target.is_integer() or target > maximum or abs(target - current) > increment:
+                raise HTTPException(422, "Enter a whole position within the focuser travel and maximum increment")
+            if current == target:
+                return {"position": current, "stopped": False}
+            coordinator.manual_focus_moves[key] = stop
+            await local_indi.put(url, base + "move", Position=target)
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            moving = await local_indi.get(url, base + "ismoving")
+            current = await local_indi.get(url, base + "position")
+            if not moving and (stop.is_set() or current == target):
+                return {"position": current, "stopped": stop.is_set()}
+            await asyncio.sleep(.15)
+        raise HTTPException(504, "The focuser did not confirm the final position")
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(502, str(exc)) from exc
+    finally:
+        if coordinator.manual_focus_moves.get(key) is stop:
+            coordinator.manual_focus_moves.pop(key)
+
+
+@router.put("/servers/{server}/devices/focuser/{number}/focus-stop")
+async def stop_manual_focuser(server: int, number: int):
+    url, base = server_url(server), f"/devices/focuser/{number}/"
+    async with coordinator.controls:
+        stop = coordinator.manual_focus_moves.get((url, base))
+        if stop is None:
+            return {"requested": False}
+        try:
+            await local_indi.put(url, base + "halt")
+        except ValueError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        stop.set()
+    return {"requested": True}
 
 
 class SerialPort(BaseModel):
@@ -1994,7 +2167,7 @@ class PowerSettings(BaseModel):
 async def update_power_state(server: int, number: int, body: PowerSettings | PowerState):
     from .guiding import guider
     async with coordinator.controls:
-        if (coordinator.active or coordinator.mount_job or coordinator.previews or guider.alive
+        if (coordinator.active or coordinator.video_cameras or coordinator.mount_job or coordinator.previews or guider.alive
                 or not await coordinator.accessories_idle()):
             raise HTTPException(409, "Finish acquisition, focusing, and guiding before changing power outlets")
         url = server_url(server)
@@ -2076,6 +2249,12 @@ async def sync_mount_site(server: int, number: int, data: MountSiteSync):
                                  elevation=data.elevation,utc=utc,offset=offset)
         except ValueError as exc:
             raise HTTPException(422,str(exc)) from exc
+        with connection() as db:
+            db.execute("INSERT OR REPLACE INTO app_metadata VALUES('mount_synced_location',?)",
+                       (json.dumps({"latitude": data.latitude, "longitude": data.longitude,
+                                    "elevation": data.elevation}),))
+            db.execute("INSERT OR REPLACE INTO app_metadata VALUES('mount_clock_zone',?)",
+                       (json.dumps({"timezone": data.timezone, "apply_dst": data.apply_dst}),))
     return {"utc":utc+"Z","offset":offset,"timezone":data.timezone}
 
 
@@ -2086,8 +2265,8 @@ class MountState(BaseModel):
 @router.put("/servers/{server}/devices/telescope/{number}/state")
 async def change_mount_state(server:int,number:int,body:MountState):
     async with coordinator.controls:
-        if coordinator.active or coordinator.mount_job:
-            raise HTTPException(409,"Wait for acquisition or mount motion to finish")
+        if coordinator.mount_job:
+            raise HTTPException(409,"Another operation is using the mount")
         url=server_url(server)
         path=f"/devices/telescope/{number}/"
         try:
@@ -2160,8 +2339,8 @@ class MountHold:
 async def start_mount_hold(server: int, number: int, body: MountHoldCommand):
     url, base = server_url(server), f"/devices/telescope/{number}/"
     async with coordinator.controls:
-        if coordinator.active or coordinator.mount_job or not await coordinator.accessories_idle():
-            raise HTTPException(409, "Wait for the current hardware operation to finish")
+        if coordinator.mount_job:
+            raise HTTPException(409, "Another operation is using the mount")
         try:
             if await local_indi.get(url, base + "connected") is not True:
                 raise ValueError("Connect the mount first")
@@ -2217,8 +2396,8 @@ async def goto_home(server: int, number: int):
     url, base = server_url(server), f"/devices/telescope/{number}/"
     stop = asyncio.Event()
     async with coordinator.controls:
-        if coordinator.active or coordinator.mount_job or not await coordinator.accessories_idle():
-            raise HTTPException(409, "Wait for the current hardware operation to finish")
+        if coordinator.mount_job:
+            raise HTTPException(409, "Another operation is using the mount")
         try:
             if await local_indi.get(url, base + "connected") is not True or await local_indi.get(url, base + "slewing"):
                 raise ValueError("Connect the mount and wait for slewing to finish")
@@ -2256,8 +2435,8 @@ class GuidingRate(BaseModel):
 async def set_mount_setting(server, number, member, **params):
     url, base = server_url(server), f"/devices/telescope/{number}/"
     async with coordinator.controls:
-        if coordinator.active or coordinator.mount_job:
-            raise HTTPException(409, "Wait for the current hardware operation to finish")
+        if coordinator.mount_job:
+            raise HTTPException(409, "Another operation is using the mount")
         try:
             await motion.require_idle_guider()
             if await local_indi.get(url, base + "connected") is not True or await local_indi.get(url, base + "slewing"):
@@ -2334,8 +2513,8 @@ async def run_manual_motion(config,target,*,center=None,check_altitude=False):
     url = server_url(config.server_id)
     stop = asyncio.Event()
     async with coordinator.controls:
-        if coordinator.active or coordinator.mount_job or not await coordinator.accessories_idle():
-            raise HTTPException(409, "Wait until the current hardware operation finishes")
+        if coordinator.mount_job:
+            raise HTTPException(409, "Another operation is using the mount")
         coordinator.mount_job = "manual-goto"
         coordinator.manual_slew = (config.server_id, config.number, stop)
     try:
@@ -2408,7 +2587,7 @@ async def solve_quick_preview(job: str, target: motion.Pointing):
         path=Path(temporary)/"preview.fits"
         image=pixels if pixels.ndim==2 else pixels.mean(axis=-1)
         await asyncio.to_thread(write_fits_atomic,path,image,{})
-        return await solve_path(path,Solve(job=job,sequence=1,coordinates=target.model_dump(),radius=12))
+        return await solve_path(path,Solve(job=job,sequence=1,coordinates=target.model_dump(),radius=12,narrowband=motion.solve_defaults().narrowband))
 
 
 class CoolingRequest(BaseModel):
@@ -2453,7 +2632,8 @@ async def camera_cooling(server: int, number: int, body: CoolingRequest):
             with connection() as db:
                 db.execute("INSERT OR REPLACE INTO app_metadata VALUES(?,?)",
                            (f"cooler_enabled:{number}", "1" if body.enabled else "0"))
-            if body.enabled and (setpoint := camera.saved_setpoint()) is not None:
+            if (body.enabled and await camera.read("cansetccdtemperature", optional=True)
+                    and (setpoint := camera.saved_setpoint()) is not None):
                 await camera.write("setccdtemperature", SetCCDTemperature=setpoint)
         except (ValueError,httpx.HTTPError) as exc:
             raise HTTPException(502,str(exc)) from exc
@@ -2473,6 +2653,8 @@ async def set_camera_settings(server: int, number: int, data: CameraSettings):
     if not changes:
         raise HTTPException(422, "Enter a new gain or offset")
     async with coordinator.controls:
+        if (url,number) in coordinator.video_cameras:
+            raise HTTPException(409,"Stop video capture before changing its camera settings")
         from .focus import run as focus_run
         if coordinator.mount_job=="focus" and focus_run.state.get("camera")==number:
             raise HTTPException(409,"Stop the focus session before changing camera settings")

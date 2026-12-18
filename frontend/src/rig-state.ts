@@ -3,7 +3,7 @@ import {imagingSlots,loadRig,type Rig} from './rig';
 import {mountDefaults} from './mount-plan';
 
 type Api=<T>(path:string,init?:RequestInit)=>Promise<T>;
-export type RigDevice={DeviceName:string;DeviceType:string;DeviceNumber:number;Connected:boolean;DSLR?:boolean};
+export type RigDevice={DeviceName:string;DeviceType:string;DeviceNumber:number;Connected:boolean;DSLR?:boolean;CanSetTemperature?:boolean;CanSwitchCooler?:boolean};
 export function cameraName(rig:Rig, device:RigDevice) {
   const role=imagingSlots(rig).find(slot=>rig.slots[slot]===String(device.DeviceNumber));
   const label=role&&rig.side?rig.labels?.[role]:undefined;

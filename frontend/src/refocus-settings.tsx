@@ -1,3 +1,4 @@
+import {writePreference} from './profile-preferences';
 import {NumberInput} from './number-input';
 import {useEffect,useState} from 'react';
 
@@ -36,7 +37,7 @@ export function acquisitionRefocus(preview:boolean,camera:number,focuser:string|
 
 export function RefocusSettings({canOperate}:{canOperate:boolean}){
   const [settings,setSettings]=useState(readSettings);
-  useEffect(()=>localStorage.setItem(storageKey,JSON.stringify(settings)),[settings]);
+  useEffect(()=>writePreference(storageKey,JSON.stringify(settings)),[settings]);
   return <fieldset disabled={!canOperate}><legend>Automatic refocus</legend>
     <p className="muted">Refocus runs between exposures using the autofocus settings above. A failed run stops the acquisition.</p>
     {(['sequence','preview'] as const).map(mode=>{

@@ -1,9 +1,10 @@
+import {writePreference} from './profile-preferences';
 import {useState} from 'react';
 
 export type SurveySource='offline'|'dss';
 export function useSurveySource() {
   const [source,setSource]=useState<SurveySource>(()=>localStorage.getItem('astroapp.survey-source')==='dss'?'dss':'offline');
-  return [source,(value:SurveySource)=>{setSource(value);localStorage.setItem('astroapp.survey-source',value)}] as const;
+  return [source,(value:SurveySource)=>{setSource(value);writePreference('astroapp.survey-source',value)}] as const;
 }
 export function SurveySourceSelect({source,change}:{source:SurveySource;change:(value:SurveySource)=>void}) {
   return <label>Image source<select value={source} onChange={e=>change(e.target.value as SurveySource)}>

@@ -4,7 +4,7 @@ type Api = <T>(path:string, init?:RequestInit)=>Promise<T>;
 type Account = {id:number; username:string; role:string};
 const post = (body:unknown):RequestInit => ({method:'POST',body:JSON.stringify(body)});
 
-export function Accounts({api, administrator}: {api:Api; administrator:boolean}) {
+export function Accounts({api, administrator, onSignedOut}: {api:Api; administrator:boolean; onSignedOut:()=>void}) {
   const [accounts,setAccounts] = useState<Account[]>([]);
   const [username,setUsername] = useState('');
   const [password,setPassword] = useState('');
@@ -13,9 +13,12 @@ export function Accounts({api, administrator}: {api:Api; administrator:boolean})
   const [replacement,setReplacement] = useState('');
   const [message,setMessage] = useState('');
   const [error,setError] = useState('');
+  const [bypass,setBypass] = useState<boolean>();
   const [busy,setBusy] = useState(false);
   useEffect(()=>{
-    if(administrator) void api<Account[]>('/api/accounts').then(setAccounts).catch(e=>setError(e.message));
+    if(!administrator)return;
+    void api<Account[]>('/api/accounts').then(setAccounts).catch(e=>setError(e.message));
+    void api<{login_bypass:boolean}>('/api/status').then(status=>setBypass(status.login_bypass)).catch(e=>setError(e.message));
   },[api,administrator]);
   async function perform(operation:()=>Promise<void>) {
     setBusy(true); setError(''); setMessage('');
@@ -34,6 +37,19 @@ export function Accounts({api, administrator}: {api:Api; administrator:boolean})
       <button disabled={busy}>Change password</button>
     </form>
     {administrator&&<>
+      <label className="check"><input type="checkbox" checked={bypass??false} disabled={busy||bypass===undefined}
+        onChange={e=>{
+          const enabled=e.target.checked;
+          if(enabled&&!confirm('Allow anyone who can reach AstroApp to enter as administrator without a password?'))return;
+          void perform(async()=>{
+            const result=await api<{enabled:boolean;signed_out:boolean}>('/api/settings/login-bypass',
+              {method:'PUT',body:JSON.stringify({enabled})});
+            setBypass(result.enabled);
+            if(result.signed_out)onSignedOut();
+            else setMessage(result.enabled?'Login bypass enabled.':'Login bypass disabled.');
+          });
+        }}/>Skip login on this server</label>
+      <p className="muted">Anyone who can reach this server can enter as administrator when login bypass is enabled.</p>
       <h2>Viewer and operator accounts</h2>
       <form onSubmit={e=>{e.preventDefault();void perform(async()=>{
         await api('/api/accounts',post({username,password,role}));

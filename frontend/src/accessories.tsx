@@ -8,9 +8,11 @@ export function AccessoryControls({api,path,reading,onChanged,position}:{
   reading:Record<string,{value:unknown;error:string|null}>;
 }) {
   const [value,setValue]=useState(()=>position===undefined||position<0?'':String(position));
-  useEffect(()=>setValue(position===undefined||position<0?'':String(position)),[position]);
+  useEffect(()=>{if(!path.includes('/focuser/'))setValue(position===undefined||position<0?'':String(position))},[path,position]);
   const [pending,setPending]=useState(false);
   const [status,setStatus]=useState('');
+  const [step,setStep]=useState('50');
+  const [stopping,setStopping]=useState(false);
   const focuser=path.includes('/focuser/');
   const wheel=path.includes('/filterwheel/');
   const rotator=path.includes('/rotator/');
@@ -18,18 +20,29 @@ export function AccessoryControls({api,path,reading,onChanged,position}:{
     !(focuser&&reading.absolute?.value===true||wheel&&Array.isArray(reading.names?.value)||rotator&&typeof reading.position?.value==='number'))return null;
   function move(position:number) {
     setPending(true);setStatus('');
-    void api<{position:number}>(path+'/position',{method:'PUT',body:JSON.stringify({position})})
-      .then(result=>setStatus(`Position verified: ${result.position}`))
+    void api<{position:number;stopped?:boolean}>(path+'/position',{method:'PUT',body:JSON.stringify({position})})
+      .then(result=>setStatus(result.stopped?`Stopped at ${result.position} steps`:`Position verified: ${result.position}`))
       .catch(error=>setStatus(error.message))
-      .finally(()=>setPending(false));
+      .finally(()=>{setPending(false);void onChanged?.()});
   }
   const current=typeof reading.position?.value==='number'?reading.position.value:null;
   const limit=typeof reading.maxstep?.value==='number'?reading.maxstep.value:0;
+  const moving=pending||reading.ismoving?.value===true;
+  const steps=Number(step);
+  const maxIncrement=typeof reading.maxincrement?.value==='number'?reading.maxincrement.value:limit;
+  const validStep=Number.isInteger(steps)&&steps>0&&steps<=maxIncrement;
   return <><form onSubmit={e=>{e.preventDefault();move(Number(value))}}>
-    {focuser&&current!==null&&limit>0&&<div className="row">
-      <button type="button" className="secondary" disabled={pending||current<50} onClick={()=>move(current-50)}>In · 50 steps</button>
-      <button type="button" className="secondary" disabled={pending||current+50>limit} onClick={()=>move(current+50)}>Out · 50 steps</button>
-    </div>}
+    {focuser&&current!==null&&limit>0&&<>
+      <p>Current position {current} steps</p>
+      <label>Step size<NumberInput min="1" max={maxIncrement} step="1" value={step}
+        onChange={event=>setStep(event.target.value)}/></label>
+      <div className="row">
+        <button type="button" className="secondary" disabled={moving||!validStep||current<steps}
+          onClick={()=>move(current-steps)}>In</button>
+        <button type="button" className="secondary" disabled={moving||!validStep||current+steps>limit}
+          onClick={()=>move(current+steps)}>Out</button>
+      </div>
+    </>}
     {focuser?<label>Absolute focus position<NumberInput required min="0" step="1"
       max={typeof reading.maxstep?.value==='number'?reading.maxstep.value:undefined}
       placeholder={String(reading.position?.value??'')} value={value} onChange={e=>setValue(e.target.value)}/></label>
@@ -39,7 +52,16 @@ export function AccessoryControls({api,path,reading,onChanged,position}:{
       <option value="">Choose a filter slot</option>
       {(reading.names.value as string[]).map((name,index)=><option key={index} value={index}>{index+1}. {name}</option>)}
     </select></label>}
-    <button disabled={pending||value===''}>{pending?'Waiting for device…':focuser?'Move focuser':rotator?'Rotate camera':'Select filter'}</button>
+    <button disabled={moving||value===''}>{pending?'Waiting for device…':focuser?'Move focuser':rotator?'Rotate camera':'Select filter'}</button>
+    {focuser&&reading.canstop?.value===true&&<button type="button" className="danger" disabled={!moving||stopping}
+      onClick={async ()=>{
+        setStopping(true);
+        try {
+          const result=await api<{requested:boolean}>(path+'/focus-stop',{method:'PUT'});
+          if(!result.requested)setStatus('No manual focuser move is active.');
+        } catch(error) {setStatus(error instanceof Error?error.message:String(error))}
+        finally {setStopping(false)}
+      }}>Stop focuser</button>}
     {status&&<p role="status">{status}</p>}
   </form>
     {wheel&&Array.isArray(reading.names?.value)&&<FilterNameEditor key={path} names={reading.names.value as string[]}

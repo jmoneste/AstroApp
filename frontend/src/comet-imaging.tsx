@@ -1,3 +1,4 @@
+import {readPreference,writePreference} from './profile-preferences';
 import {NumberInput} from './number-input';
 import {useEffect,useState} from 'react';
 import {mountRequest} from './mount-plan';
@@ -11,14 +12,16 @@ type Job={id:string;target:string;workspace:string;state:string;completed:number
 
 export function CometImaging({api,server,canOperate,visible=true}:{api:Api;server?:number;canOperate:boolean;visible?:boolean}) {
   const {rig,mount,ready,cameras,devices}=useRigDevices(api,server,visible);
-  const [name,setName]=useState('');
-  const [manual,setManual]=useState(false);
-  const [ra,setRa]=useState('');
-  const [dec,setDec]=useState('');
-  const [mode,setMode]=useState<'stars'|'comet'>('stars');
+  const [saved]=useState(()=>readPreference('astroapp.comet.settings',{name:'',manual:false,ra:'',dec:'',mode:'stars' as 'stars'|'comet',seconds:'30',count:'10'}));
+  const [name,setName]=useState(saved.name);
+  const [manual,setManual]=useState(saved.manual);
+  const [ra,setRa]=useState(saved.ra);
+  const [dec,setDec]=useState(saved.dec);
+  const [mode,setMode]=useState<'stars'|'comet'>(saved.mode);
   const [position,setPosition]=useState<Position|null>(null);
-  const [seconds,setSeconds]=useState('30');
-  const [count,setCount]=useState('10');
+  const [seconds,setSeconds]=useState(saved.seconds);
+  const [count,setCount]=useState(saved.count);
+  useEffect(()=>writePreference('astroapp.comet.settings',JSON.stringify({name,manual,ra,dec,mode,seconds,count})),[name,manual,ra,dec,mode,seconds,count]);
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
   const [jobs,setJobs]=useState<Job[]>([]);
@@ -42,7 +45,7 @@ export function CometImaging({api,server,canOperate,visible=true}:{api:Api;serve
     const result=await api<Position>('/api/comets/ephemeris',json({designation:name.trim(),latitude,longitude,elevation}));
     setPosition(result);return result;
   }
-  const canStart=canOperate&&ready&&!!camera&&!!guide&&(manual?!!ra.trim()&&!!dec.trim():!!name.trim())&&!busy&&+seconds>0&&+seconds<=1800&&Number.isInteger(+count)&&+count>=1&&+count<=1000;
+  const canStart=canOperate&&ready&&!!camera&&(rig.guidingDisabled||!!guide)&&(manual?!!ra.trim()&&!!dec.trim():!!name.trim())&&!busy&&+seconds>0&&+seconds<=1800&&Number.isInteger(+count)&&+count>=1&&+count<=1000;
   return <div className="two"><section className="panel">
     <h2>Comet Imaging</h2>
     <p>Internet access is required to look up current positions and newly cataloged comets in JPL Horizons.</p>
@@ -65,16 +68,16 @@ export function CometImaging({api,server,canOperate,visible=true}:{api:Api;serve
     {mode==='comet'&&<p>Comet tracking requires a mount that supports custom equatorial rates. AstroApp restores sidereal tracking when the run ends.</p>}
     <label>Exposure (seconds)<NumberInput min=".001" max="1800" step="any" value={seconds} onChange={e=>setSeconds(e.target.value)}/></label>
     <label>Light frames<NumberInput min="1" max="1000" step="1" value={count} onChange={e=>setCount(e.target.value)}/></label>
-    {!ready||!camera||!guide?<p>Connect a mount, main camera, and guide camera in Profile management. Save a guiding profile for the guide camera and mount.</p>:
-      <p>{camera.DeviceName} · Guiding with {guide.DeviceName}</p>}
+    {!ready||!camera||(!rig.guidingDisabled&&!guide)?<p>Connect a mount, main camera, and guide camera in Profile management. Save a guiding profile for the guide camera and mount.</p>:
+      <p>{camera.DeviceName} · {rig.guidingDisabled?'Unguided':'Guiding with '+guide?.DeviceName}</p>}
     <button type="button" disabled={!canStart} onClick={()=>{
-      if(!confirm('Slew, plate solve, center, and start guided imaging?'))return;
+      if(!confirm(rig.guidingDisabled?'Slew, plate solve, center, and start imaging?':'Slew, plate solve, center, and start guided imaging?'))return;
       void run(async()=>{
         const sky=manual?{ra:equatorialAngle(ra,true),dec:equatorialAngle(dec,false),name:name.trim()||'Manual comet',designation:''}:
           await updatePosition();
         await api('/api/acquisition',json({server_id:server,camera:camera!.DeviceNumber,target:sky.name.slice(0,100),
           mount:mountRequest({...mount,server:String(server)}),pointings:[{ra:sky.ra,dec:sky.dec}],
-          pre_tasks:{guide_camera:guide!.DeviceNumber,center:true},
+          pre_tasks:{guide_camera:rig.guidingDisabled?null:guide!.DeviceNumber,guide_profile:rig.guidingDisabled?null:rig.guidingProfile??null,center:true},
           workspace:'comet',comet:{designation:sky.designation,mode,manual},groups:[{seconds:+seconds,count:+count,frame:'Light'}]}));
       });
     }}>Start comet imaging</button>

@@ -27,10 +27,12 @@ def storage_roots():
     results = []
     for name in dict.fromkeys((current, default, *usb, *archives)):
         path = Path(name)
-        if not path.is_dir() or not os.access(path, os.R_OK | os.X_OK):
+        external = any(path.is_relative_to(base) for base in ("/mnt", "/media", "/run/media"))
+        if external:
+            if any(path.is_relative_to(item["path"]) for item in mounts):
+                results.append({"path": name, "current": name == current})
             continue
-        if any(path.is_relative_to(base) for base in ("/mnt", "/media", "/run/media")) and not any(
-                path.is_relative_to(item["path"]) for item in mounts):
+        if not path.is_dir() or not os.access(path, os.R_OK | os.X_OK):
             continue
         try:
             with directory(path):
@@ -101,10 +103,11 @@ class Selection(BaseModel):
     mount_id: str = ""
 
 
-def selected_files(root, selection):
+def selected_files(root, selection, cancel=None):
     files, folders = {}, set()
     pending = [relative_path(name) for name in selection]
     while pending:
+        acquisition.check_usb_cancel(cancel)
         path = pending.pop()
         if not path.parts:
             raise HTTPException(422, "Select a file or folder inside the capture root")
@@ -154,7 +157,7 @@ def remove_selection(data):
     return {"removed": removed, "errors": errors}
 
 
-def transfer_selection(data, progress):
+def transfer_selection(data, progress, cancel=None):
     root = capture_root(data.root)
     mount = next((item for item in acquisition.mounted_storage() if item["usb"] and item["id"] == data.mount_id), None)
     if mount is None:
@@ -165,7 +168,7 @@ def transfer_selection(data, progress):
         raise HTTPException(409, "The AstroApp service cannot write to the USB drive")
     if destination.is_relative_to(root) or root.is_relative_to(destination):
         raise HTTPException(409, "Choose a different destination drive")
-    files, folders = selected_files(root, data.paths)
+    files, folders = selected_files(root, data.paths, cancel)
     paths = {path: acquisition.portable_path(path, mount.get("filesystem")) for path in (*files, *folders)}
     if len(set(paths.values())) != len(paths):
         raise HTTPException(409, "Selected names would collide on the USB filesystem")
@@ -177,10 +180,12 @@ def transfer_selection(data, progress):
     if needed > info.f_bavail * block:
         raise HTTPException(409, "Not enough space on the USB drive for the selected files")
     for folder in reversed(folders):
+        acquisition.check_usb_cancel(cancel)
         with directory(destination, paths[folder], create=True):
             pass
     errors = []
     for path, size in files.items():
+        acquisition.check_usb_cancel(cancel)
         new_path = paths[path]
         try:
             if data.action == "move" and new_path != path:
@@ -196,12 +201,14 @@ def transfer_selection(data, progress):
                             if not stat.S_ISREG(info.st_mode) or info.st_size != size:
                                 raise OSError("The source file changed during transfer")
                             while chunk := original.read(4 * 1024**2):
+                                acquisition.check_usb_cancel(cancel)
                                 staged.write(chunk)
                                 progress["bytes_copied"] += len(chunk)
                         staged.flush()
                         os.fsync(staged.fileno())
                         if staged.tell() != size or not any(m["id"] == data.mount_id for m in acquisition.mounted_storage()):
                             raise OSError("The source size changed or USB drive was removed")
+                        acquisition.check_usb_cancel(cancel)
                         os.close(os.open(new_path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o664, dir_fd=target))
                         try:
                             os.fchmod(staged.fileno(), 0o664)
@@ -220,6 +227,7 @@ def transfer_selection(data, progress):
             errors.append(f"{path}: {exc.strerror or exc}")
     if data.action == "move" and not errors:
         for folder in folders:
+            acquisition.check_usb_cancel(cancel)
             try:
                 with directory(root, folder.parent) as fd:
                     os.rmdir(folder.name, dir_fd=fd)

@@ -1,5 +1,7 @@
 """Manual focus previews and bounded single-star autofocus."""
 import asyncio
+import json
+import math
 import time
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -21,8 +23,8 @@ router = APIRouter(prefix="/api/focus", dependencies=[Depends(require_session)])
 class FocusCommand(BaseModel):
     server: int = Field(ge=1)
     camera: int = Field(ge=1)
-    focuser: int = Field(ge=1)
-    action: Literal["preview","loop","move","goto","autofocus"]
+    focuser: int | None = Field(default=None,ge=1)
+    action: Literal["preview","loop","move","goto","autofocus","backlash"]
     exposure: float = Field(default=2,ge=.05,le=30)
     step: int = Field(default=50,ge=1,le=10000)
     initial_steps: int = Field(default=4,ge=1,le=8)
@@ -71,6 +73,43 @@ def focus_minimum(samples):
     return round(center["position"]+offset)
 
 
+def backlash_minimum(samples):
+    """Fit a hyperbolic HFD curve and reject unbracketed/noisy minima."""
+    from scipy.optimize import least_squares
+
+    ordered = sorted(samples, key=lambda row: row["position"])
+    if focus_minimum(ordered) is None:
+        raise ValueError("Backlash sweep did not bracket focus. Adjust the autofocus step size and try again.")
+    x = np.array([row["position"] for row in ordered], dtype=float)
+    y = np.array([row["hfd"] for row in ordered], dtype=float)
+    step = float(np.median(np.diff(x)))
+    center = x[np.argmin(y)]
+    xx = (x-center)/step
+    def residual(params):
+        minimum, slope, offset = params
+        return np.sqrt(minimum**2 + (slope*(xx-offset))**2)-y
+    fit = least_squares(residual, [min(y), max(.1, (max(y)-min(y))/4), 0.],
+                        bounds=([.1, .001, xx[1]], [max(y), 100., xx[-2]]),
+                        loss="soft_l1", f_scale=.15)
+    error = float(np.sqrt(np.mean(fit.fun**2)))
+    if not fit.success or error > max(.25, .2*(max(y)-min(y))):
+        raise ValueError("Backlash sweep is too noisy to measure reliably")
+    return float(center+fit.x[2]*step), error
+
+
+def measure_backlash(outward, inward, step):
+    first, first_error = backlash_minimum(outward)
+    second, second_error = backlash_minimum(inward)
+    measured = abs(first-second)
+    # Overshoot with a small measurement margin to engage the same gear face.
+    recommended = math.ceil(measured + max(1., step*.15))
+    if recommended > 10000:
+        raise ValueError("Measured backlash exceeds the supported compensation range")
+    return {"steps": round(measured, 2), "recommended": recommended,
+            "outward_minimum": round(first, 2), "inward_minimum": round(second, 2),
+            "fit_error": round(max(first_error,second_error), 3)}
+
+
 class FocusDevice:
     def __init__(self, url, number, user_limit):
         self.url,self.base,self.user_limit=url,f"/devices/focuser/{number}/",user_limit
@@ -106,6 +145,13 @@ class FocusDevice:
             await local_indi.put(self.url,self.base+"move",Position=next_position)
             deadline=time.monotonic()+45
             while await self.read("ismoving") or int(await self.read("position"))!=next_position:
+                if stop.is_set() and await self.read("canstop", optional=True):
+                    await local_indi.put(self.url, self.base+"halt")
+                    while await self.read("ismoving") and time.monotonic()<deadline:
+                        await asyncio.sleep(.1)
+                    if await self.read("ismoving"):
+                        raise ValueError("The focuser did not confirm it stopped")
+                    acquisition.motion.ensure_not_cancelled(stop)
                 if time.monotonic()>deadline:
                     raise ValueError("The focuser did not reach the requested position")
                 await asyncio.sleep(.1)
@@ -211,6 +257,36 @@ async def execute(command,camera,focuser,origin,geometry,session=None):
             if verified["hfd"]>min(baseline["hfd"]*1.15,measured_best*1.25):
                 raise ValueError("The verification image did not confirm best focus")
             update(best=best)
+        elif command.action=="backlash":
+            span = command.step*max(4,command.initial_steps)
+            lower, upper = origin-span, origin+span
+            margin = command.step*2
+            if lower-margin<0 or upper+margin>focuser.maximum:
+                raise ValueError("Insufficient focuser travel for the backlash sweep around the starting position")
+            await capture(origin, strict=True)
+            sweeps = []
+            for direction in (1,-1):
+                start, end = (lower,upper) if direction == 1 else (upper,lower)
+                await move(start-direction*margin)
+                sweep = []
+                for position in range(start,end+direction,direction*command.step):
+                    await move(position)
+                    star = await capture(position,strict=True)
+                    point = {"position":position,"direction":direction,**star}
+                    sweep.append(point)
+                    samples.append(point)
+                    update(samples=samples.copy())
+                sweeps.append(sweep)
+            result = await asyncio.to_thread(measure_backlash,*sweeps,command.step)
+            # Restore rough focus with the measured clearance in the final
+            # autofocus approach direction.
+            approach = origin+command.direction*result["recommended"]
+            if not 0<=approach<=focuser.maximum:
+                raise ValueError("Insufficient travel to restore focus with measured backlash")
+            await move(approach)
+            await move(origin)
+            await capture(origin,strict=True)
+            update(backlash_result=result)
         elif command.action=="loop":
             position=origin
             while not focus_run.stop.is_set():
@@ -231,7 +307,7 @@ async def execute(command,camera,focuser,origin,geometry,session=None):
     except Exception as exc:
         diagnostic_trace.record("focus", "failure", error=type(exc).__name__)
         error="" if focus_run.stop.is_set() else str(exc)
-        if moved and command.action=="autofocus":
+        if moved and command.action in ("autofocus","backlash"):
             update(state="Restoring starting focus")
             try:
                 await focuser.move(origin,asyncio.Event())
@@ -303,6 +379,8 @@ async def start(command:FocusCommand):
                 raise HTTPException(409,"Wait for the previous focuser move")
             if (command.camera,command.focuser)!=(run.state["camera"],run.state["focuser"]):
                 raise HTTPException(409,"Stop looping before changing focus devices")
+            if command.focuser is None:
+                raise HTTPException(409,"Connect an EAF for motorized focus")
             target = command.position if command.action=="goto" else run.state["position"]+command.direction*command.step
             if target is None or not 0<=target<=run.state["maximum"]:
                 raise HTTPException(422,"Focus target exceeds the selected travel limit")
@@ -313,12 +391,16 @@ async def start(command:FocusCommand):
         if guiding.guider.camera==command.camera:
             raise HTTPException(409,"The camera is reserved by guiding")
         url=acquisition.server_url(command.server)
+        if (url,command.camera) in coordinator.video_cameras:
+            raise HTTPException(409,"Stop video capture before focusing with this camera")
         camera=acquisition.Camera(url,command.camera)
-        focus=FocusDevice(url,command.focuser,command.limit)
+        focus=FocusDevice(url,command.focuser,command.limit) if command.focuser is not None else None
         try:
             if command.action=="goto" and command.position is None:
                 raise ValueError("Enter a focuser position")
-            origin=await focus.initialize()
+            if focus is None and command.action not in ("preview","loop"):
+                raise ValueError("Connect an EAF for motorized focus")
+            origin=await focus.initialize() if focus else None
             if not await camera.read("connected") or await camera.read("camerastate")!=0:
                 raise ValueError("Connect an idle imaging camera")
             if not await camera.read("exposuremin")<=command.exposure<=await camera.read("exposuremax"):
@@ -340,9 +422,34 @@ async def start(command:FocusCommand):
         run.star_image=None
         run.queued_position=None
         run.state={"state":"Preparing","position":origin,"samples":[],"camera":command.camera,"focuser":command.focuser,
-                   "maximum":focus.maximum,"action":command.action}
+                   "maximum":focus.maximum if focus else None,"action":command.action}
         run.task=asyncio.create_task(execute(command,camera,focus,origin,(width,height,maximum,pattern)))
     return run.state
+
+
+@router.post("/apply-backlash/{profile_id}")
+def apply_backlash(profile_id: int):
+    from .database import connection
+
+    result = run.state.get("backlash_result")
+    if run.state.get("state") != "Completed" or run.state.get("action") != "backlash" or not result:
+        raise HTTPException(409, "Complete a backlash measurement first")
+    with connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT configuration FROM rig_profiles WHERE id=?", (profile_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Profile not found")
+        config = json.loads(row[0])
+        slots = config.get("slots", {})
+        if slots.get("eaf") != run.state.get("focuser") or run.state.get("camera") not in (
+                slots.get("main"),slots.get("second"),slots.get("third")):
+            raise HTTPException(409, "The measured focuser and camera do not match this profile")
+        preferences = config.setdefault("preferences", {})
+        settings = json.loads(preferences.get("astroapp.focus.settings", "{}"))
+        settings["backlash"] = result["recommended"]
+        preferences["astroapp.focus.settings"] = json.dumps(settings)
+        db.execute("UPDATE rig_profiles SET configuration=? WHERE id=?", (json.dumps(config), profile_id))
+    return {"settings":settings,"backlash":result["recommended"]}
 
 
 @router.post("/stop")

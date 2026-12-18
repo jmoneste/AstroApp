@@ -30,6 +30,8 @@ from .database import connection
 iers.conf.auto_download = False
 router = APIRouter(prefix="/api", dependencies=[Depends(security.require_session)])
 solver_lock = asyncio.Lock()
+active_solver = None
+solver_aborted = False
 
 
 class Coordinates(BaseModel):
@@ -107,6 +109,7 @@ class Solve(BaseModel):
     coordinates: Coordinates | None = None
     radius: float = Field(default=8, gt=0, le=90)
     scale: float | None = Field(default=None, gt=0, le=120)
+    narrowband: bool = False
 
 
 def solution(path, seconds):
@@ -142,6 +145,9 @@ async def solve(data: Solve):
     from .acquisition import saved_fits
 
     source = saved_fits(data.job, data.sequence)
+    from .mount_workflows import solve_defaults
+    if solve_defaults().narrowband:
+        data = data.model_copy(update={"narrowband": True})
     result = await solve_path(source, data)
     with connection() as db:
         db.execute("INSERT OR REPLACE INTO plate_solutions VALUES(?,?,?)",
@@ -152,7 +158,22 @@ async def solve(data: Solve):
                                   for _, _, row in matches]}
 
 
+@router.post("/astronomy/abort-solve")
+async def abort_solve():
+    global solver_aborted
+    if active_solver is None or active_solver.returncode is not None:
+        return {"aborted": False}
+    import signal
+    solver_aborted = True
+    try:
+        os.killpg(active_solver.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    return {"aborted": True}
+
+
 async def solve_path(source, data):
+    global active_solver, solver_aborted
     command = shutil.which("solve-field")
     if not command:
         raise HTTPException(503, "Astrometry.net solve-field is not installed")
@@ -170,15 +191,20 @@ async def solve_path(source, data):
                 args += ["--config", config]
             if data.coordinates:
                 args += ["--ra", str(data.coordinates.ra), "--dec", str(data.coordinates.dec), "--radius", str(data.radius)]
+            if data.narrowband:
+                args += ["--resort", "--objs", "80"]
             if data.scale:
-                args += ["--scale-units", "arcsecperpix", "--scale-low", str(data.scale*.85),
-                         "--scale-high", str(data.scale*1.15)]
+                low, high = (.6, 1.8) if data.narrowband else (.85, 1.15)
+                args += ["--scale-units", "arcsecperpix", "--scale-low", str(data.scale*low),
+                         "--scale-high", str(data.scale*high)]
             env = dict(os.environ)
             diagnostic_trace.record("solver", "started", timeout=data.timeout, downsample=data.downsample)
             started = time.monotonic()
             with (Path(directory) / "solver.log").open("wb") as log:
                 process = await asyncio.create_subprocess_exec(*args, str(source), stdout=log, stderr=log,
                                                                env=env, start_new_session=True)
+                active_solver = process
+                solver_aborted = False
                 try:
                     await asyncio.wait_for(process.wait(), timeout=data.timeout+5)
                 except BaseException as exc:
@@ -191,6 +217,10 @@ async def solve_path(source, data):
                     if isinstance(exc, TimeoutError):
                         raise HTTPException(504, "Plate solver timed out. Verify the active filter, plate-solving gain, and exposure time.") from exc
                     raise
+                finally:
+                    active_solver = None
+            if solver_aborted:
+                raise HTTPException(409, "Plate solve aborted")
             if process.returncode or not solved.is_file() or not output.is_file():
                 raise HTTPException(422, "Plate solving failed. Check installed indexes, exposure quality and search constraints.")
             result = await asyncio.to_thread(solution, output, time.monotonic()-started)
@@ -336,7 +366,8 @@ async def solve_upload(request: Request, timeout: int = Query(120, ge=10, le=600
                         raise HTTPException(413, "The image upload limit is 128 MiB")
                     output.write(chunk)
             source = await asyncio.to_thread(prepare_upload, upload)
-            result = await solve_path(source, Solve(job="upload", sequence=1, timeout=timeout,
+            from .mount_workflows import solve_defaults
+            result = await solve_path(source, Solve(job="upload", sequence=1, timeout=timeout, narrowband=solve_defaults().narrowband,
                                                     downsample=downsample, scale=scale))
             color_source = upload if upload.exists() else None
             image, objects = await asyncio.to_thread(render_annotation, source, result, color_source)

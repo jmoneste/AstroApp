@@ -18,10 +18,19 @@ export function mountDefaults():MountValues {
   const location=site.latitude?site:{latitude:saved.latitude??'',longitude:saved.longitude??'',elevation:saved.elevation??'0'};
   return {server:'',number,...location,probe:rig.centering?.probe??saved.probe??'3',tolerance:rig.centering?.tolerance??saved.tolerance??'30',degrees:'10',direction:'1'};
 }
+export function connectionLocation(values=mountDefaults()) {
+  if(!values.latitude.trim()||!values.longitude.trim())return undefined;
+  try {
+    return {latitude:siteAngle(values.latitude,true),longitude:siteAngle(values.longitude,false),
+      elevation:values.elevation.trim()?Number(values.elevation):null};
+  } catch {return undefined}
+}
+
 export function mountRequest(values:MountValues) {
   if(!values.server||!values.number)throw new Error('Connect a mount in Profile management.');
   return {server_id:+values.server,number:+values.number,
     latitude:siteAngle(values.latitude,true),longitude:siteAngle(values.longitude,false),elevation:+values.elevation,
+    telescope_id:loadRig().telescope??null,optical_multiplier:loadRig().opticalMultiplier??1,
     minimum_altitude:profileSite()?.minimum_altitude??null,
     solve_filterwheel:Number(loadRig().slots.efw)||null,
     solve_filters:Object.fromEntries(Object.entries(loadRig().centering?.filters??{}).map(([slot,item])=>[slot,{

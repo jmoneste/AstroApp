@@ -13,8 +13,11 @@ def luminance(frame):
     return frame if frame.ndim == 2 else frame.mean(axis=2)
 
 
-def centroid(image):
-    clean = ndimage.gaussian_filter(image.astype(np.float32), 1)
+def centroid(image, radius=None):
+    # Resolved planets cover many sensor pixels. Smooth on a fraction of
+    # the predicted disk radius to suppress hot pixels and point sources.
+    sigma = max(1, min(5, radius / 6)) if radius else 1
+    clean = ndimage.gaussian_filter(image.astype(np.float32), sigma)
     background = float(np.median(clean))
     noise = 1.4826 * float(np.median(np.abs(clean - background)))
     peak = float(clean.max())
@@ -25,7 +28,8 @@ def centroid(image):
     sizes = np.bincount(labels.ravel())
     sizes[0] = 0
     label = int(sizes.argmax())
-    if sizes[label] < 5:
+    minimum_area = max(5, math.pi * radius**2 * .20) if radius else 5
+    if sizes[label] < minimum_area:
         raise TargetLost("No resolved planetary disk found")
     y, x = ndimage.center_of_mass(np.maximum(clean - background, 0), labels, label)
     return float(x), float(y)
@@ -113,7 +117,7 @@ class PlanetaryTracker:
 
     def measure(self, image, method, radius=None):
         if method == "planet":
-            return centroid(image)
+            return centroid(image, radius)
         if method == "feature":
             return self.feature(image)
         x, y = limb_center(image, radius or 0)

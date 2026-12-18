@@ -1,3 +1,4 @@
+import logging
 import asyncio
 import stat
 import os
@@ -26,9 +27,21 @@ async def lifespan(app: FastAPI):
         backfill_verified_optics()
         worker = asyncio.create_task(acquisition.coordinator.run())
         hardware = asyncio.create_task(local_indi.run())
+        async def discover_serial():
+            async with acquisition.coordinator.controls:
+                try:
+                    await local_indi.scan_serial_at_startup()
+                except (OSError, ValueError):
+                    logging.getLogger(__name__).exception("Startup serial discovery failed")
+
+        discovery = asyncio.create_task(discover_serial()) if local_indi.serial_inventory() else None
         try:
             yield
         finally:
+            if discovery:
+                discovery.cancel()
+                with suppress(asyncio.CancelledError):
+                    await discovery
             worker.cancel()
             await video.shutdown()
             await focus.shutdown()
@@ -100,7 +113,8 @@ class Login(BaseModel):
 def status():
     with connection() as db:
         configured = db.execute("SELECT 1 FROM administrators").fetchone() is not None
-    return {"configured": configured, "version": __version__}
+        bypass = security.login_bypass_enabled(db)
+    return {"configured": configured, "version": __version__, "login_bypass": bypass}
 
 
 @app.post("/api/login")
@@ -108,8 +122,38 @@ def login(data: Login, response: Response, request: Request):
     credentials = security.credentials(data.username)
     if not credentials or not security.verify(credentials[2], data.password):
         raise HTTPException(401, "Invalid credentials or administrator not configured")
-    response.set_cookie("astro_session", security.create_session(credentials[0]), httponly=True, secure=request.url.scheme == "https" or os.environ.get("ASTROAPP_SECURE_COOKIE") == "1", samesite="strict", max_age=43200, path="/")
+    set_session_cookie(response, request, security.create_session(credentials[0]))
     return {"ok": True}
+
+
+def set_session_cookie(response, request, token):
+    response.set_cookie("astro_session", token, httponly=True, secure=request.url.scheme == "https" or os.environ.get("ASTROAPP_SECURE_COOKIE") == "1", samesite="strict", max_age=43200, path="/")
+
+
+@app.post("/api/login/bypass")
+def bypass_login(response: Response, request: Request):
+    set_session_cookie(response, request, security.create_session(bypass=True))
+    return {"ok": True}
+
+
+class LoginBypass(BaseModel):
+    enabled: bool
+
+
+@app.put("/api/settings/login-bypass")
+def update_login_bypass(data: LoginBypass, digest=Depends(security.require_session)):
+    caller = security.session(digest)
+    if not caller or caller["role"] != "administrator":
+        raise HTTPException(403, "Administrator permission required")
+    with connection() as db:
+        db.execute("INSERT OR REPLACE INTO app_metadata VALUES('login_bypass',?)",
+                   ("1" if data.enabled else "0",))
+        signed_out = False
+        if not data.enabled:
+            signed_out = db.execute(
+                "SELECT 1 FROM sessions WHERE token_hash=? AND login_bypass=1", (digest,)).fetchone() is not None
+            db.execute("DELETE FROM sessions WHERE login_bypass=1")
+    return {"enabled": data.enabled, "signed_out": signed_out}
 
 
 @app.post("/api/logout")
@@ -425,7 +469,7 @@ READABLE = {
     "camera": ("connected", "camerastate", "ccdtemperature", "cooleron", "coolerpower", "coolingsetpoint", "imageready",
                "cansetccdtemperature", "canswitchcooler", "isochoices", "canabortexposure", "gain", "offset", "binx", "biny", "camerasizex", "camerasizey", "pixelsizex", "pixelsizey"),
     "telescope": ("connected", "rightascension", "declination", "altitude", "azimuth", "tracking", "motioncontrols", "slewing", "atpark", "canpark"),
-    "focuser": ("connected", "position", "ismoving", "temperature", "absolute", "maxstep", "maxincrement"),
+    "focuser": ("connected", "position", "ismoving", "canstop", "temperature", "absolute", "maxstep", "maxincrement"),
     "filterwheel": ("connected", "position", "names", "focusoffsets"),
     "rotator": ("connected", "position", "ismoving"),
     "dome": ("connected", "azimuth", "shutterstatus", "slewing"),
@@ -446,6 +490,12 @@ async def device_readings(server_id: int, device_type: str, number: int, _=Depen
         raise HTTPException(404, "Server not found")
     async def read(member):
         if member == "coolingsetpoint":
+            try:
+                supported = await local_indi.get(row[0], f"/devices/camera/{number}/cansetccdtemperature")
+            except ValueError:
+                supported = False
+            if not supported:
+                return {"value": None, "error": None}
             with connection() as db:
                 saved = db.execute("SELECT setpoint FROM camera_cooling_settings WHERE camera_id=?", (number,)).fetchone()
             return {"value": saved[0] if saved else None, "error": None}

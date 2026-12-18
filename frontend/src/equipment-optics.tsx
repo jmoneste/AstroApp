@@ -44,11 +44,11 @@ export function EquipmentSelect({label, items, categories, select, profileId}:{
   </select></label>;
 }
 
-export function AccessorySelect({label,items,onChange}:{label:string;items:Equipment[];onChange:(factor:number)=>void}) {
+export function AccessorySelect({label,items,onChange,factor,accessoryId}:{label:string;items:Equipment[];factor?:number;accessoryId?:number|null;onChange:(factor:number,id?:number)=>void}) {
   const choices=items.filter(item=>['Barlow','Reducer','Extender','Accessory'].includes(item.category)&&Number(item.properties.multiplier)>0);
-  return <label>{label}<select defaultValue="" onChange={e=>{
+  return <label>{label}<select value={factor===undefined?undefined:String(accessoryId??(factor===1?"":choices.find(item=>Number(item.properties.multiplier)===factor)?.id??""))} defaultValue={factor===undefined?"":undefined} onChange={e=>{
     const item=choices.find(entry=>String(entry.id)===e.target.value);
-    onChange(item?Number(item.properties.multiplier):1);
+    onChange(item?Number(item.properties.multiplier):1,item?.id);
   }}><option value="">None · 1×</option>{choices.map(item=><option key={item.id} value={item.id}>
     {item.manufacturer} {item.model} · {String(item.properties.multiplier)}×</option>)}</select></label>;
 }
@@ -108,6 +108,7 @@ export function OpticsCalculator({mode,items,api}:{mode:Mode;items:Equipment[];a
   const imagingCamera=profileCamera(items,rig.deviceSettings?.[rig.slots.main]?.device_name);
   const guideCamera=profileCamera(items,rig.deviceSettings?.[rig.slots.guide]?.device_name);
   const [values,setValues]=useState<Values>(()=>Object.fromEntries(fields.map(([key,,value])=>[key,value])));
+  useEffect(()=>setValues(v=>({...v,multiplier:String(rig.opticalMultiplier??1)})),[rig.opticalMultiplier]);
   const [result,setResult]=useState<Results|null>(null);
   const [error,setError]=useState('');
   const [missing,setMissing]=useState('');
@@ -155,7 +156,7 @@ export function OpticsCalculator({mode,items,api}:{mode:Mode;items:Equipment[];a
       <EquipmentSelect label="Guide optics" items={items} categories={opticsCategories} select={item=>fill(item,{guide_focal_mm:'focal_length_mm'})}/>
       <EquipmentSelect profileId={guideCamera?.id} label="Guide camera" items={items} categories={cameraCategories} select={item=>fill(item,{guide_pixel_um:'pixel_um'})}/>
     </>}
-    <AccessorySelect label="Imaging reducer or Barlow" items={items} onChange={factor=>setValues(v=>({...v,multiplier:String(factor)}))}/>
+    <AccessorySelect label="Imaging reducer or Barlow" items={items} factor={Number(values.multiplier)} onChange={factor=>setValues(v=>({...v,multiplier:String(factor)}))}/>
     {mode==='Guidescope'&&<AccessorySelect label="Guide reducer or Barlow" items={items} onChange={factor=>setValues(v=>({...v,guide_multiplier:String(factor)}))}/>}
     {missing&&<p role="status">{missing}</p>}
     {Object.entries(notes).filter(([,note])=>note).map(([key,note])=><p key={key} className="muted">{note}</p>)}

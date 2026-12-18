@@ -1,3 +1,5 @@
+import {readPreference,writePreference} from './profile-preferences';
+import {ExposureRuler} from './exposure-ruler';
 import {useEffect,useRef,useState,type PointerEvent} from 'react';
 import {NumberInput} from './number-input';
 import {cameraName,useRigDevices} from './rig-state';
@@ -11,7 +13,7 @@ type Mode=typeof videoModes[number];
 const planets=['Mercury','Venus','Mars','Jupiter','Saturn','Uranus','Neptune'];
 export const solarTargets=[...planets,'Moon','Sun'];
 type Camera={name:string;width:number;height:number;pitch:number;streaming:boolean;gain:number|null;alignment:number[];full_depth:boolean};
-type Status={state:string;error:string;tracking:string;frames:number;dropped:number;fps:number|null;version:number;last_file:string|null;
+type Status={state:string;exposure_ms?:number|null;preview_note?:string;error:string;tracking:string;frames:number;dropped:number;fps:number|null;version:number;last_file:string|null;
   mode:string|null;crop:[number,number,number,number]|null;position:[number,number]|null};
 type Point={x:number;y:number};
 const resolutions=[['1080p',1920,1080],['960p',1280,960],['720p',1280,720],['640p',640,480]] as const;
@@ -20,27 +22,31 @@ const post=(body:unknown):RequestInit=>({method:'POST',body:JSON.stringify(body)
 export function VideoCapture({api,server,canOperate,visible,equipment,requested}:{api:Api;server?:number;canOperate:boolean;visible:boolean;
   equipment:Equipment[];requested?:{target:string;sequence:number}}){
   const {rig,mount,ready,cameras}=useRigDevices(api,server,visible);
-  const [mode,setMode]=useState<Mode>('Planetary');
-  const [target,setTarget]=useState('Jupiter');
-  const [method,setMethod]=useState('planet');
+  const [saved]=useState(()=>readPreference('astroapp.video.settings',{
+    mode:'Planetary' as Mode,target:'Jupiter',method:'planet',camera:0,preset:'Native',roi:{width:'',height:''},
+    cropOrigin:undefined as Point|undefined,track:false,exposure:'10',gain:'',duration:'60',tolerance:'10'
+  }));
+  const [mode,setMode]=useState<Mode>(saved.mode==='Solar'?'Planetary':saved.mode);
+  const [target,setTarget]=useState(saved.mode==='Solar'?'Jupiter':saved.target);
+  const [method,setMethod]=useState(saved.mode==='Solar'?'planet':saved.method);
   const [permit,setPermit]=useState('');
+  const [pointing,setPointing]=useState('');
   const [error,setError]=useState('');
   const [rate,setRate]=useState<string|null>(null);
   const [rateWarning,setRateWarning]=useState('');
   const [busy,setBusy]=useState(false);
   const [camera,setCamera]=useState<Camera>();
-  const [selected,setSelected]=useState<number>();
+  const [selected,setSelected]=useState<number|undefined>(saved.camera||undefined);
   const [preset,setPreset]=useState('Native');
-  const [roi,setROI]=useState({x:'0',y:'0',width:'',height:''});
+  const [roi,setROI]=useState({width:'',height:''})
+  const [cropOrigin,setCropOrigin]=useState<Point>();;
   const [track,setTrack]=useState(false);
-  const [exposure,setExposure]=useState('10');
+  const [exposure,setExposure]=useState(saved.exposure);
   const [gain,setGain]=useState('');
-  const [depth,setDepth]=useState(8);
-  const [duration,setDuration]=useState('60');
+  const initializedCamera=useRef('');
+  const [duration,setDuration]=useState(saved.duration);
   const [override,setOverride]=useState<string>();
-  const [angle,setAngle]=useState('0');
-  const [mirrored,setMirrored]=useState(false);
-  const [tolerance,setTolerance]=useState('10');
+  const [tolerance,setTolerance]=useState(saved.tolerance);
   const [status,setStatus]=useState<Status>();
   const [feature,setFeature]=useState<Point>();
   const [selectionTool,setSelectionTool]=useState('crop');
@@ -48,23 +54,32 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
   const anchor=useRef<Point|undefined>(undefined);
   const handledRequest=useRef<number|undefined>(undefined);
   const reenterSolar=useRef(false);
+  const previousMode=useRef({mode:'Planetary' as Mode,target:'Jupiter',method:'planet'});
   const dialog=useRef<HTMLDialogElement>(null);
-  const active=['Starting','Preview','Recording'].includes(status?.state??'');
+  const active=['Starting','Preview','Snapshot Preview','Recording'].includes(status?.state??'');
+  const previewing=status?.state==='Preview'||status?.state==='Snapshot Preview';
+  const exposureUpdate=useRef(false);
   const cameraOptions=cameras.filter(item=>!item.DSLR);
   const number=cameraOptions.some(item=>item.DeviceNumber===selected)?selected:cameraOptions[0]?.DeviceNumber;
   const optics=equipment.find(item=>item.id===rig.telescope);
-  const focal=override??String(optics?.properties.focal_length_mm??'');
+  const focal=override??String(optics?.properties.focal_length_mm?Number(optics.properties.focal_length_mm)*(rig.opticalMultiplier??1):'');
   const allow=canOperate&&!busy&&(!active)&&(mode!=='Solar'||!!permit);
   const rateMode=mode.toLowerCase();
   const normalTargets=mode==='Planetary'?planets:mode==='Lunar'?['Moon']:['Sun'];
-  const closeSolar=()=>dialog.current?.close();
+  const closeSolar=()=>{
+    dialog.current?.close();
+    if(mode==='Solar'&&!permit){
+      const previous=previousMode.current;
+      setMode(previous.mode);setTarget(previous.target);setMethod(previous.method);
+    }
+  };
 
   useEffect(()=>{
     if(!visible){dialog.current?.close();reenterSolar.current=mode==='Solar';return}
     if(reenterSolar.current){
       reenterSolar.current=false;
       if(mode==='Solar'&&!active){
-        setMode('Planetary');setTarget('Jupiter');setMethod('planet');setPermit('');
+        setPermit('');
         dialog.current?.showModal();
       }
     }
@@ -89,11 +104,31 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
     let live=true;
     setCamera(undefined);
     void api<Camera>(`/api/video/camera/${server}/${number}`).then(value=>{
-      if(live){setCamera(value);setGain(value.gain===null?'':String(value.gain));setPreset('Native');setTrack(false);setDepth(8);
-        setROI({x:'0',y:'0',width:String(value.width),height:String(value.height)});setFeature(undefined)}
+      if(live){
+        setCamera(value);
+        const key=`${server}:${number}`;
+        if(initializedCamera.current!==key){
+          initializedCamera.current=key;
+          const same = saved.camera===number;
+          const [ax,ay,aw,ah]=value.alignment;
+          const width=Number(saved.roi.width),height=Number(saved.roi.height);
+          const x=saved.cropOrigin?.x??0,y=saved.cropOrigin?.y??0;
+          const valid=same&&saved.preset!=='Native'&&width>=aw&&height>=ah&&width%aw===0&&height%ah===0&&
+            x>=0&&y>=0&&x%ax===0&&y%ay===0&&x+width<=value.width&&y+height<=value.height;
+          setGain(same?saved.gain:value.gain===null?'':String(value.gain));
+          setPreset(valid?saved.preset:'Native');setTrack(valid&&saved.track);
+          setROI(valid?saved.roi:{width:String(value.width),height:String(value.height)});
+          setCropOrigin(valid?saved.cropOrigin:undefined);setFeature(undefined);
+        }
+      }
     }).catch(e=>{if(live)setError(e.message)});
     return()=>{live=false};
   },[visible,number,server,api]);
+  useEffect(()=>{
+    if(!visible||!camera||!number||initializedCamera.current!==`${server}:${number}`||!roi.width||!roi.height)return;
+    writePreference('astroapp.video.settings',JSON.stringify({mode,target,method,camera:number,preset,roi,cropOrigin,
+      track,exposure,gain,duration,tolerance}));
+  },[visible,camera,number,server,mode,target,method,preset,roi,cropOrigin,track,exposure,gain,duration,tolerance]);
   const lastRate=useRef('');
   useEffect(()=>{
     if(!visible){lastRate.current='';return}
@@ -117,8 +152,23 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
     return()=>{live=false;clearInterval(timer)};
   },[visible,ready,server,mount.number,rateMode,mode,permit,canOperate,active,api]);
 
+  useEffect(()=>{
+    if(!visible||!previewing||!canOperate||!exposureUpdate.current)return;
+    const timer=setTimeout(()=>{
+      exposureUpdate.current=false;
+      void api<{exposure_ms:number}>('/api/video/exposure',post({
+        exposure_ms:Number(exposure),solar_permit:permit||null
+      })).then(result=>setStatus(current=>current?{...current,exposure_ms:result.exposure_ms}:current))
+        .catch(e=>setError(e.message));
+    },180);
+    return ()=>clearTimeout(timer);
+  },[api,canOperate,exposure,permit,previewing,visible]);
+
   function selectMode(next:Mode){
-    if(next==='Solar'){dialog.current?.showModal();return}
+    if(next==='Solar'){
+      if(mode!=='Solar')previousMode.current={mode,target,method};
+      dialog.current?.showModal();return;
+    }
     setPermit('');setTarget(next==='Lunar'?'Moon':'Jupiter');setMode(next);setMethod(next==='Lunar'?'disk':'planet');setFeature(undefined);
   }
   async function action(fn:()=>Promise<void>){
@@ -128,10 +178,11 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
   }
   function dimensions(name:string,width:number,height:number){
     if(!camera)return;
-    const [ax,ay,aw,ah]=camera.alignment;
+    const [,,aw,ah]=camera.alignment;
     const w=name==='Native'?camera.width:Math.floor(width/aw)*aw;
     const h=name==='Native'?camera.height:Math.floor(height/ah)*ah;
-    setROI({x:String(Math.floor((camera.width-w)/2/ax)*ax),y:String(Math.floor((camera.height-h)/2/ay)*ay),width:String(w),height:String(h)});
+    setROI({width:String(w),height:String(h)});
+    setCropOrigin(undefined);setBox(undefined);setFeature(undefined);
     setPreset(name);setTrack(false);
   }
   const choices=camera?[...resolutions,['480p',camera.width/camera.height>=1.6?854:640,480] as const]:resolutions;
@@ -142,23 +193,35 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
   function config(){
     let site=null;
     try{site=mountRequest(mount)}catch{}
+    let window=null;
+    if(preset!=='Native'&&camera){
+      const width=numeric(roi.width,'width'),height=numeric(roi.height,'height');
+      const [ax,ay]=camera.alignment;
+      const center={x:Math.max(0,Math.floor((camera.width-width)/2/ax)*ax),
+        y:Math.max(0,Math.floor((camera.height-height)/2/ay)*ay)};
+      window={...(cropOrigin??center),width,height};
+    }
     return {server,camera:number,mode:rateMode,target:target.toLowerCase(),method,solar_permit:permit||null,
-      exposure_ms:numeric(exposure,'video exposure'),gain:gain===''?null:numeric(gain,'gain'),bit_depth:depth,
+      exposure_ms:numeric(exposure,'video exposure'),gain:gain===''?null:numeric(gain,'gain'),bit_depth:16,
       mount:site,focal_length:focal===''?null:numeric(focal,'effective focal length'),
-      roi:preset==='Native'?null:Object.fromEntries(Object.entries(roi).map(([key,value])=>[key,numeric(value,key)])),
+      roi:window,
       track_roi:track&&preset==='Custom', feature_x:feature?.x??null, feature_y:feature?.y??null};
   }
   const start=(kind:'preview'|'record')=>void action(async()=>{
     const data=config();
     setStatus(await api<Status>('/api/video/start/'+kind,post({...data,seconds:kind==='record'&&duration!==''?numeric(duration,'duration'):null})));
   });
-  function point(center:boolean, useFeature=false){
+  function point(center:boolean, useFeature=false,slewFirst=true){
     void action(async()=>{
       const data=config();
       if(!data.mount)throw new Error('Set the observing location in Profile management.');
-      if(!confirm(`Move the mount toward ${target}${center?' and make visual centering corrections':''}?`))return;
-      await api('/api/video/point',post({...data,center,tolerance:numeric(tolerance,'centering tolerance'),
-        angle:numeric(angle,'camera position angle'),mirrored,feature_x:useFeature?feature?.x:null,feature_y:useFeature?feature?.y:null}));
+      if(!confirm(slewFirst?`Move the mount toward ${target}${center?' and make visual centering corrections':''}?`:'Make short mount moves to center the current camera field?'))return;
+      setPointing('');
+      const result=await api<{ra_hours:number;dec_degrees:number;centering_error_pixels?:number}>('/api/video/point',post({...data,
+        center,slew_first:slewFirst,tolerance:numeric(tolerance,'centering tolerance'),feature_x:useFeature?feature?.x:null,feature_y:useFeature?feature?.y:null}));
+      setPointing(result.centering_error_pixels===undefined?
+        `GoTo confirmed · RA ${result.ra_hours.toFixed(4)} h · Dec ${result.dec_degrees.toFixed(4)}°`:
+        `Visual centering confirmed · ${result.centering_error_pixels.toFixed(1)} px from center`);
     });
   }
   function pointer(e:PointerEvent<HTMLImageElement>){
@@ -180,7 +243,7 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
       const sy=Math.floor((y+Math.min(startPoint.y,finish.y)*h)/ay)*ay;
       const width=Math.floor(Math.abs(finish.x-startPoint.x)*w/aw)*aw;
       const height=Math.floor(Math.abs(finish.y-startPoint.y)*h/ah)*ah;
-      if(width>=aw&&height>=ah){setPreset('Custom');setROI({x:String(sx),y:String(sy),width:String(width),height:String(height)})}
+      if(width>=aw&&height>=ah){setPreset('Custom');setCropOrigin({x:sx,y:sy});setROI({width:String(width),height:String(height)})}
     }
     setBox(undefined);
   }
@@ -191,7 +254,9 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
       <div className="row"><button type="button" className="secondary" onClick={closeSolar}>Cancel</button>
         <button type="button" disabled={!canOperate||busy||active} onClick={()=>void action(async()=>{
           const data=await api<{permit:string}>('/api/video/solar/acknowledge',post({}));
-          setPermit(data.permit);setMode('Solar');setTarget('Sun');setMethod('disk');setFeature(undefined);closeSolar();
+          setPermit(data.permit);
+          if(mode!=='Solar'){setMode('Solar');setTarget('Sun');setMethod('disk');setFeature(undefined)}
+          dialog.current?.close();
         })}>I Acknowledge - Solar Filter is Installed</button></div>
       {error&&<p role="alert">{error}</p>}
     </dialog>
@@ -220,29 +285,38 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
           const name=event.target.value;const choice=choices.find(item=>item[0]===name);
           if(name==='Native'&&camera)dimensions(name,camera.width,camera.height);
           else if(choice)dimensions(choice[0],choice[1],choice[2]);
-          else setPreset('Custom');
+          else if(camera)dimensions('Custom',camera.width,camera.height);
         }}>
           <option value="Native">Native (Full Sensor){camera?` · ${camera.width} × ${camera.height}`:''}</option>
           {choices.map(([name,w,h])=><option key={name} disabled={!camera||w>camera.width||h>camera.height}>{name}</option>)}
           <option>Custom</option></select></label>
-        {preset==='Custom'&&<><div className="guide-settings">{(['x','y','width','height'] as const).map((key,index)=>
-          <label key={key}>{key.toUpperCase()} (px)<NumberInput min={index<2?0:camera?.alignment[index]??2} step={camera?.alignment[index]??2}
-            value={roi[key]} onChange={event=>setROI({...roi,[key]:event.target.value})}/></label>)}</div>
+        {preset==='Custom'&&<><div className="guide-settings">{(['width','height'] as const).map((key,index)=>
+          <label key={key}>{key.toUpperCase()} (px)<NumberInput min={camera?.alignment[index+2]??2} step={camera?.alignment[index+2]??2}
+            value={roi[key]} onChange={event=>{setCropOrigin(undefined);setROI({...roi,[key]:event.target.value})}}/></label>)}</div>
           <label className="check"><input type="checkbox" checked={track} onChange={event=>setTrack(event.target.checked)}/>Center &amp; Track within ROI</label></>}
         <div className="guide-settings">
-          <label>Exposure (ms)<NumberInput min=".001" max="1000" step="any" value={exposure} onChange={e=>setExposure(e.target.value)}/></label>
           <label>Gain<NumberInput min="0" step="1" placeholder="Current driver gain" value={gain} onChange={e=>setGain(e.target.value)}/></label>
-          <label>Stream depth<select value={depth} onChange={e=>setDepth(+e.target.value)}><option value="8">8-bit</option>
-            <option value="16" disabled={!camera?.full_depth}>16-bit</option></select></label>
+          <p className="muted">16-bit raw video</p>
           <label>Recording duration (s)<NumberInput min="1" max="3600" step="1" value={duration} placeholder="Until stopped" onChange={e=>setDuration(e.target.value)}/></label>
         </div>
       </fieldset>
+      <ExposureRuler value={Number(exposure)}
+        disabled={!(allow||canOperate&&previewing&&(mode!=='Solar'||!!permit))}
+        onChange={milliseconds=>{
+          exposureUpdate.current=previewing;
+          setError('');
+          setExposure(String(milliseconds));
+        }}/>
+      {previewing&&status?.exposure_ms!=null&&<p className="muted">Preview exposure · {status.exposure_ms} ms</p>}
       <div className="row"><button type="button" disabled={!allow||!camera?.streaming} onClick={()=>start('preview')}>Start video preview</button>
         <button type="button" disabled={!allow||!camera?.streaming} onClick={()=>start('record')}>Record SER</button>
         <button type="button" className="danger" disabled={!canOperate||!active} onClick={()=>void action(async()=>{await api('/api/video/stop',post({}))})}>Stop video</button></div>
     </section>
     <section className="panel"><h2>Live video</h2>
       <p role="status">{status?.state??'Idle'} · {status?.fps?.toFixed(1)??'—'} FPS · {status?.frames??0} frames · {status?.dropped??0} skipped</p>
+      {status?.state==='Snapshot Preview'&&<p>Native video was unavailable. Showing full-resolution preview exposures.</p>}
+      {status?.preview_note&&<p>{status.preview_note}</p>}
+      {status?.crop&&<p>Camera preview · {status.crop[2]} × {status.crop[3]}</p>}
       {status?.tracking&&<p>{status.tracking}</p>}
       {status?.crop&&<><label>Preview selection<select value={selectionTool} onChange={e=>setSelectionTool(e.target.value)}>
         <option value="crop">Draw custom ROI for next start</option><option value="feature">Select tracking feature</option></select></label>
@@ -256,15 +330,14 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
       {status?.last_file&&<p><a href="/api/video/recording">Download latest SER</a> · {status.last_file}</p>}
     </section></div>
     <section className="panel"><h2>GoTo and visual centering</h2>
-      <fieldset disabled={!allow||!ready}><div className="guide-settings">
+      <p role="status">{pointing||'Visual centering measures camera orientation from short mount movements.'}</p>
+      <fieldset disabled={!canOperate||busy||!ready||mode==='Solar'&&!permit}><div className="guide-settings">
         <label>Effective focal length (mm)<NumberInput min="1" step="any" value={focal} onChange={e=>setOverride(e.target.value)}/></label>
-        <label>Camera top edge direction (° east of north)<NumberInput min="-360" max="360" step="any" value={angle} onChange={e=>setAngle(e.target.value)}/></label>
         <label>Centering tolerance (pixels)<NumberInput min="2" max="100" step="any" value={tolerance} onChange={e=>setTolerance(e.target.value)}/></label>
-        <label className="check"><input type="checkbox" checked={mirrored} onChange={e=>setMirrored(e.target.checked)}/>Image east is left at 0°</label>
       </div><div className="row">
-        <button type="button" onClick={()=>point(false)}>GoTo {target}</button>
         <button type="button" disabled={!camera?.streaming||!focal||method==='feature'} onClick={()=>point(true)}>GoTo and center</button>
-        <button type="button" disabled={!camera?.streaming||!focal||!feature} onClick={()=>point(true,true)}>Center selected feature</button>
+        <button type="button" disabled={!camera?.streaming||!focal||!feature} onClick={()=>point(true,true,false)}>Center selected feature</button>
+        <button type="button" disabled={!camera?.streaming||!focal||method==='feature'} onClick={()=>point(true,false,false)}>Center current field</button>
       </div></fieldset>
       <button type="button" className="danger" disabled={!canOperate||!busy} onClick={()=>{void api('/api/acquisition/mount/abort',post({})).catch(e=>setError(e.message))}}>Abort slew</button>
     </section>

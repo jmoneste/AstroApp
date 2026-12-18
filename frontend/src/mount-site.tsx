@@ -1,3 +1,4 @@
+import {writePreference} from './profile-preferences';
 import {useEffect,useState} from 'react';
 import {siteAngle} from './coordinates';
 import {mountDefaults} from './mount-plan';
@@ -31,8 +32,8 @@ export function MountSite({api,server,number,connected}:{api:Api;server?:number;
         method:'PUT',body:JSON.stringify({latitude:siteAngle(site.latitude,true),longitude:siteAngle(site.longitude,false),
           elevation:Number(site.elevation||0),timezone:zone,local_time:useManual?manual:null,apply_dst:dst}),
       });
-      localStorage.setItem('astroapp.mount.zone',result.timezone);
-      localStorage.setItem('astroapp.mount.dst',String(dst));
+      writePreference('astroapp.mount.zone',result.timezone);
+      writePreference('astroapp.mount.dst',String(dst));
       setMessage(`Mount location and time synced · ${result.utc} · ${result.timezone}`);
     }catch(e){setError(e instanceof Error?e.message:String(e))}
     finally{setBusy(false)}

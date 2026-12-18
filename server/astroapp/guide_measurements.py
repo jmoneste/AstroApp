@@ -38,7 +38,10 @@ def guide_stars(pixels, maximum, *, snr_min=8, hfd_min=1.4, hfd_max=10, limit=40
         snr = total/np.sqrt(total+np.count_nonzero(flux)*noise**2)
         if hi <= 0 or lo/hi < .35 or not hfd_min <= hfd <= hfd_max or snr < snr_min:
             continue
-        stars.append({"x":float(x+cx),"y":float(y+cy),"snr":float(snr),"hfd":float(hfd),
+        center_x, center_y = float(x+cx), float(y+cy)
+        if any(np.hypot(center_x-star["x"], center_y-star["y"]) < aperture for star in stars):
+            continue
+        stars.append({"x":center_x,"y":center_y,"snr":float(snr),"hfd":float(hfd),
                       "fwhm":float(2.355*np.sqrt((lo+hi)/2)), "roundness":float(np.sqrt(lo/hi))})
     return sorted(stars, key=lambda star:star["snr"], reverse=True)[:limit]
 
@@ -47,16 +50,16 @@ def guide_displacement(reference, stars, prediction, radius):
     if not stars:
         return None
     actual = np.array([(star["x"], star["y"]) for star in stars])
-    shifts, used = [], set()
-    for star in reference:
-        origin = np.array([star["x"], star["y"]])
-        distance = np.linalg.norm(actual-origin-prediction, axis=1)
-        for i in used:
-            distance[i] = np.inf
-        i = int(np.argmin(distance))
-        if distance[i] <= radius:
-            shifts.append(actual[i]-origin)
-            used.add(i)
+    origins = np.array([(star["x"], star["y"]) for star in reference]).reshape(-1, 2)
+    distances = np.linalg.norm(actual[None, :, :] - origins[:, None, :] - prediction, axis=2)
+    candidates = sorted((distances[i, j], i, j) for i, j in np.argwhere(distances <= radius))
+    shifts, used_origins, used_detections = [], set(), set()
+    for _, i, j in candidates:
+        if i in used_origins or j in used_detections:
+            continue
+        shifts.append(actual[j] - origins[i])
+        used_origins.add(i)
+        used_detections.add(j)
     if len(shifts) < (2 if len(reference)>2 else 1):
         return None
     offsets = np.array(shifts)
@@ -64,6 +67,15 @@ def guide_displacement(reference, stars, prediction, radius):
     residual = np.linalg.norm(offsets-median, axis=1)
     accepted = offsets[residual <= max(.65, 3*np.median(residual))]
     return np.median(accepted, axis=0) if accepted.size else None
+
+
+def calibration_reference(stars, width, height):
+    # Both axes can move the star during calibration. Prefer equal clearance
+    # in every direction to maximize the chance of retaining the same star.
+    center_x, center_y = (width - 1) / 2, (height - 1) / 2
+    return min(stars, key=lambda star: (
+        np.hypot(star["x"] - center_x, star["y"] - center_y), -star["snr"]
+    ))
 
 
 def calibration_axis(samples, axis):
@@ -108,9 +120,36 @@ def calibration_axis(samples, axis):
     return rate
 
 
+def engaged_dec_samples(samples, ra_axis, minimum_travel=18):
+    """Find a repeatable DEC response after backlash, removing RA drift."""
+    perpendicular = np.array([-ra_axis[1], ra_axis[0]], dtype=float)
+    perpendicular /= np.linalg.norm(perpendicular)
+    times = np.array([sample[0] for sample in samples])
+    positions = np.array([sample[1] for sample in samples])
+    offsets = positions @ perpendicular
+    # Use the longest consistent trailing interval. Early motion during
+    # backlash is not evidence of a calibrated DEC response.
+    for start in range(max(0, len(samples) - 20), len(samples) - 3):
+        measured = offsets[start:]
+        distance = measured[-1] - measured[0]
+        if abs(distance) < minimum_travel:
+            continue
+        signed = np.sign(distance) * np.diff(measured)
+        if signed[0] <= .5 or np.any(signed < -3) or np.count_nonzero(signed > .5) < 3:
+            continue
+        projected = [(t, offset * perpendicular) for t, offset in zip(times[start:], measured)]
+        try:
+            calibration_axis(projected, "Dec")
+        except ValueError:
+            continue
+        return projected
+    return None
+
+
 def calibration_matrix(ra_samples, dec_samples):
     matrix = np.column_stack((calibration_axis(ra_samples, "RA"), calibration_axis(dec_samples, "Dec")))
-    if np.linalg.cond(matrix) > 5:
+    lengths = np.linalg.norm(matrix, axis=0)
+    if np.any(lengths <= 0) or np.linalg.cond(matrix / lengths) > 5:
         raise ValueError("Calibration axes are too close to parallel")
     return matrix
 

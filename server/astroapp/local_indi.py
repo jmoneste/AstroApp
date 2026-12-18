@@ -1,6 +1,7 @@
 """Single loopback INDI client for the USB and serial drivers."""
 import asyncio
 import io
+import json
 import logging
 import math
 import os
@@ -11,6 +12,7 @@ from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from xml.etree import ElementTree as ET
+from zoneinfo import ZoneInfo
 
 from astropy.io import fits
 from indipyclient import IPyClient, getfloat
@@ -20,7 +22,7 @@ from .indi_stream import Frames
 
 URL = "indi://127.0.0.1:7624"
 INTERFACES = {1:"telescope", 2:"camera", 8:"focuser",16:"filterwheel",128:"safetymonitor",4096:"rotator", 1 << 18:"switch"}
-from . import diagnostic_trace, dslr
+from . import diagnostic_trace, dslr, serial_discovery
 
 PRIMARY = {"camera":"CCD_EXPOSURE","focuser":"ABS_FOCUS_POSITION","filterwheel":"FILTER_SLOT","rotator":"ABS_ROTATOR_ANGLE","telescope":"EQUATORIAL_EOD_COORD","safetymonitor":"WEATHER_STATUS","switch":"POWER_CHANNELS"}
 
@@ -34,7 +36,6 @@ class Client(IPyClient):
         super().__init__(indihost="127.0.0.1",indiport=7624)
         self.images = {}
         self.pending = set()
-        self.video_receivers = {}
         self.cooler_updates = {}
         self.guide_updates = {}
         self.slew_updates = {}
@@ -110,11 +111,6 @@ class Client(IPyClient):
             self.motion_updates[key] = self.motion_updates.get(key, 0) + 1
         if event.eventtype == "Set" and event.vectorname == "TELESCOPE_HOME":
             self.home_updates[event.devicename] = self.home_updates.get(event.devicename, 0) + 1
-        if event.eventtype == "SetBLOB" and event.vectorname == "CCD1":
-            receiver = self.video_receivers.get(event.devicename)
-            if receiver:
-                for name, payload in event.items():
-                    receiver(payload, event.sizeformat[name][1].lower(), time.time_ns())
         if event.eventtype == "SetBLOB" and event.devicename in self.pending and event.vectorname == "CCD1":
             for name, value in event.items():
                 if event.sizeformat[name][1].lower() == ".fits" and len(value) <= 256*1024**2:
@@ -202,7 +198,11 @@ async def devices(url):
             for kind in kinds(device):
                 db.execute("INSERT OR IGNORE INTO indi_devices(name,kind) VALUES(?,?)",(name,kind))
                 ident=db.execute("SELECT id FROM indi_devices WHERE name=? AND kind=?",(name,kind)).fetchone()[0]
-                found.append({"DeviceName":display_name(name), "DSLR": kind == "camera" and dslr.is_dslr(name),"DeviceType":kind,"DeviceNumber":ident,"Connected":device_connected(device),
+                cooling = {}
+                if kind == "camera":
+                    cooling = {"CanSetTemperature": can_set_temperature(device),
+                               "CanSwitchCooler": can_switch_cooler(device)}
+                found.append({**cooling, "DeviceName":display_name(name), "DSLR": kind == "camera" and dslr.is_dslr(name),"DeviceType":kind,"DeviceNumber":ident,"Connected":device_connected(device),
                               "SerialConfigurable":"DEVICE_PORT" in device and device["DEVICE_PORT"].enable,
                               "UniqueID":str(uuid.uuid5(uuid.NAMESPACE_URL,f"local-indi/{kind}/{name}"))})
     return found
@@ -315,6 +315,52 @@ def remember_serial(backend, device, ports=None):
                        ("indi_serial_owner:" + serial_identity(links), device.devicename))
 
 
+async def identify_serial_ports(backend, ports):
+    active = {serial_port(device) for device in backend.values()
+              if device.enable and "DEVICE_PORT" in device and device_connected(device)}
+    old = {}
+    with connection() as db:
+        old.update(db.execute("SELECT key,value FROM app_metadata WHERE key LIKE 'indi_serial_owner:%'"))
+
+    async def identify_port(real, links):
+        identity = "indi_serial_owner:" + serial_identity(links)
+        if real in active or (identity in old and old[identity] not in serial_discovery.SUPPORTED):
+            return None
+        session = usb_session(real)
+        try:
+            result = await asyncio.to_thread(serial_discovery.identify, real)
+        except OSError as exc:
+            logging.getLogger(__name__).debug("Serial identification for %s: %s", real, exc)
+            return None
+        if real not in serial_inventory() or session != usb_session(real):
+            return None
+        return real, identity, result
+
+    identified = await asyncio.gather(*(identify_port(real, links) for real, links in ports.items()))
+    baud_rates = {}
+    with connection() as db:
+        for item in filter(None, identified):
+            real, identity, result = item
+            if result is None:
+                if old.get(identity) in serial_discovery.SUPPORTED:
+                    db.execute("DELETE FROM app_metadata WHERE key=?", (identity,))
+                continue
+            name, baud = result
+            if name in backend:
+                db.execute("INSERT OR REPLACE INTO app_metadata VALUES(?,?)", (identity, name))
+                baud_rates[(real, name)] = baud
+    return baud_rates
+
+
+async def scan_serial_at_startup():
+    for _ in range(30):
+        if client is not None and client.connected:
+            await refresh_devices(URL)
+            return
+        await asyncio.sleep(.3)
+
+
+
 async def present_devices(url, *, rescan=False, only=None):
     backend = service(url)
     if rescan:
@@ -329,32 +375,51 @@ async def present_devices(url, *, rescan=False, only=None):
             await asyncio.sleep(.5)
     entries = await devices(url)
     ports = serial_inventory()
-    matches = serial_device_ports(backend, ports)
     with connection() as db:
         names = dict(db.execute("SELECT id,name FROM indi_devices"))
+    stale = set()
+    if rescan:
+        for entry in entries:
+            name = names[entry["DeviceNumber"]]
+            device = backend[name]
+            if name in stale or not entry["Connected"] or "DEVICE_PORT" not in device:
+                continue
+            with suppress(Unsupported):
+                if enabled(device, "CONNECTION_MODE", "CONNECTION_TCP"):
+                    continue
+            real = serial_port(device)
+            if real in ports and matching_serial_session(backend, device, real):
+                continue
+            stale.add(name)
+            with suppress(ValueError):
+                await put(url, f"/devices/{entry['DeviceType']}/{entry['DeviceNumber']}/connected", Connected=False)
+    if stale:
+        entries = await devices(url)
+    baud_rates = await identify_serial_ports(backend, ports) if rescan else {}
+    matches = serial_device_ports(backend, ports)
     output = []
     checked = set()
-    stale = set()
     for entry in entries:
         number = entry["DeviceNumber"]
         if only is not None and number not in only:
             continue
         name = names[number]
-        if name in stale:
+        if name in stale and entry["Connected"]:
             continue
         device = backend[name]
         if "DEVICE_PORT" not in device:
             # The SDK drivers enumerate their USB hardware as INDI devices.
             output.append(entry)
             continue
+        if entry["Connected"]:
+            with suppress(Unsupported):
+                if enabled(device, "CONNECTION_MODE", "CONNECTION_TCP"):
+                    output.append(entry)
+                    continue
         assigned = matches.get(name, [])
         real = serial_port(device)
         if entry["Connected"] and (real not in ports or not matching_serial_session(backend, device, real)):
             stale.add(name)
-            if rescan and name not in checked:
-                checked.add(name)
-                with suppress(ValueError):
-                    await put(url, f"/devices/{entry['DeviceType']}/{number}/connected", Connected=False)
             continue
         if len(assigned) != 1 and not any(port == real for port, _ in assigned):
             continue
@@ -363,9 +428,9 @@ async def present_devices(url, *, rescan=False, only=None):
             checked.add(name)
             if device_connected(device):
                 remember_serial(backend, device, ports)
-            elif real != assigned_real or value(device, "DEVICE_PORT", "PORT") != link:
+            elif real != assigned_real or value(device, "DEVICE_PORT", "PORT") != link or (assigned_real, name) in baud_rates:
                 try:
-                    await assign_serial(backend, device, link)
+                    await assign_serial(backend, device, link, baud_rates.get((assigned_real, name)))
                 except ValueError as exc:
                     logging.getLogger(__name__).warning("Could not assign %s to %s: %s", name, link, exc)
                     continue
@@ -471,6 +536,14 @@ def cooler_power(device):
     raise Unsupported("Driver does not publish cooler power")
 
 
+def can_set_temperature(device):
+    return not dslr.is_dslr(device.devicename) and bool(writable_vector(device, "CCD_TEMPERATURE"))
+
+
+def can_switch_cooler(device):
+    return not dslr.is_dslr(device.devicename) and {"COOLER_ON", "COOLER_OFF"} <= writable_vector(device, "CCD_COOLER").keys()
+
+
 async def get(url,path,**params):
     backend,device,kind,member=selected(url,path)
     tag=PRIMARY[kind]
@@ -503,7 +576,7 @@ async def get(url,path,**params):
                 raise Unsupported("Waiting for a sensor temperature reading from the connected camera")
             return backend.sensor_temperatures[device.devicename]
         if member=="canswitchcooler":
-            return any(key in writable_vector(device, "CCD_COOLER") for key in ("COOLER_ON", "COOLER_OFF"))
+            return can_switch_cooler(device)
         if member=="coolerpower":
             return cooler_power(device)
         if member in CAMERA_VALUES:
@@ -512,9 +585,13 @@ async def get(url,path,**params):
                 result /= number(device,"CCD_BINNING","HOR_BIN" if member=="numx" else "VER_BIN")
             return int(result) if member.startswith(("num","start","bin","camera","bayer")) else result
         if member=="maxadu":return 2**int(number(device,"CCD_INFO","CCD_BITSPERPIXEL"))-1
+        if member == "gainlimits":
+            field, key = camera_control(device, "gain")
+            descriptor = vector(device, field).member(key)
+            return [getfloat(descriptor.min), getfloat(descriptor.max)]
         if member in ("gain","offset"):return number(device,*camera_control(device,member))
         if member=="canabortexposure":return "CCD_ABORT_EXPOSURE" in device and device["CCD_ABORT_EXPOSURE"].enable
-        if member=="cansetccdtemperature":return "CCD_TEMPERATURE" in device and device["CCD_TEMPERATURE"].enable and device["CCD_TEMPERATURE"].perm!="ro"
+        if member=="cansetccdtemperature":return can_set_temperature(device)
         if member=="cooleron":
             try:
                 switch = vector(device,"CCD_COOLER")
@@ -581,15 +658,23 @@ async def get(url,path,**params):
             offsets = json.loads(row[0]) if row else []
             return (offsets + [0]*count)[:count]
         if kind=="focuser":
+            if member=="canstop":return "ABORT" in writable_vector(device, "FOCUS_ABORT_MOTION")
             if member=="absolute":return tag in device and device[tag].enable
             if member in ("maxstep","maxincrement"):
                 if member=="maxstep":return getfloat(vector(device,tag).member(next(iter(vector(device,tag)))).max)
-                return number(device,"FOCUS_MAX")
+                relative = device.get("REL_FOCUS_POSITION")
+                if relative is not None and relative.enable and "FOCUS_RELATIVE_POSITION" in relative:
+                    maximum = getfloat(relative.member("FOCUS_RELATIVE_POSITION").max)
+                    if maximum > 0:
+                        return maximum
+                absolute = vector(device,tag)
+                limits = absolute.member(next(iter(absolute)))
+                return getfloat(limits.max) - getfloat(limits.min)
             if member=="temperature":return number(device,"FOCUS_TEMPERATURE")
     raise Unsupported(f"Local {kind} driver does not expose {member}")
 
 
-async def send(backend,device,field,values,wait=True):
+async def send(backend,device,field,values,wait=True,*,validate_limits=True):
     property_vector=vector(device,field)
     if property_vector.perm=="ro" or not values.keys()<=property_vector.keys():
         raise Unsupported(f"Driver does not allow updating {field}")
@@ -597,7 +682,7 @@ async def send(backend,device,field,values,wait=True):
         for name,target in values.items():
             descriptor=property_vector.member(name)
             low,high=getfloat(descriptor.min),getfloat(descriptor.max)
-            if not math.isfinite(float(target)) or (high>low and not low<=float(target)<=high):
+            if not math.isfinite(float(target)) or (validate_limits and high>low and not low<=float(target)<=high):
                 raise ValueError(f"{field}/{name} value is outside driver limits")
     diagnostic_trace.record("indi", "command", device=device.devicename, property=field)
     await backend.send_newVector(device.devicename,field,members=values)
@@ -659,6 +744,30 @@ MOTION_DIRECTIONS = {
     "right": ("TELESCOPE_MOTION_WE", "MOTION_WEST"),
 }
 TRACKING_MODES = {"sidereal": "TRACK_SIDEREAL", "lunar": "TRACK_LUNAR", "solar": "TRACK_SOLAR"}
+
+
+async def guide_pulse(url, path, pulse, seconds):
+    backend, device, _, _ = selected(url, path)
+    field, positive, negative = pulse
+    tag = vector(device,field)
+    if tag.state=="Busy":
+        raise ValueError("The mount is still executing a guide pulse")
+    member = positive if seconds>0 else negative
+    limit = getfloat(tag.member(member).max)
+    milliseconds = min(round(abs(seconds)*1000), int(limit)) if limit>0 else round(abs(seconds)*1000)
+    if milliseconds < 1:
+        return 0
+    key = (device.devicename,field)
+    updates = backend.guide_updates.get(key,0)
+    await send(backend,device,field,{positive:milliseconds if seconds>0 else 0,
+                                              negative:milliseconds if seconds<0 else 0},wait=False)
+    await asyncio.sleep(milliseconds/1000+.12)
+    deadline = time.monotonic()+2
+    while (tag.state=="Busy" or backend.guide_updates.get(key,0)==updates) and time.monotonic()<deadline:
+        await asyncio.sleep(.05)
+    if tag.state in ("Alert","Busy") or backend.guide_updates.get(key,0)==updates:
+        raise ValueError("The mount rejected a guide pulse or did not confirm completion")
+    return milliseconds if seconds>0 else -milliseconds
 
 
 def writable_vector(device, field):
@@ -1017,6 +1126,74 @@ async def assign_serial(backend, device, path, baud_rate=None):
         await send(backend,device,"CONFIG_PROCESS",{"CONFIG_SAVE":"On"},wait=False)
 
 
+async def set_mount_location(backend, device, coordinates, latitude, longitude, elevation):
+    if getfloat(coordinates.member("LONG").min) >= 0:
+        longitude %= 360
+    site = {"LAT":latitude,"LONG":longitude}
+    if "ELEV" in coordinates and elevation is not None:
+        site["ELEV"] = elevation
+    await send(backend,device,"GEOGRAPHIC_COORD",site,wait=False)
+    deadline = asyncio.get_running_loop().time()+5
+    while True:
+        if coordinates.state == "Alert":
+            raise ValueError("The mount rejected the observing location")
+        delta_long = (getfloat(coordinates["LONG"]) - longitude + 180) % 360 - 180
+        if (coordinates.state != "Busy" and abs(delta_long) < .002
+                and abs(getfloat(coordinates["LAT"]) - latitude) < .002
+                and ("ELEV" not in site or abs(getfloat(coordinates["ELEV"]) - elevation) < 2)):
+            return
+        if asyncio.get_running_loop().time() >= deadline:
+            raise ValueError("The mount did not confirm the updated observing location")
+        await asyncio.sleep(.1)
+
+
+async def sync_connected_mount(backend, device, location=None):
+    with connection() as db:
+        settings = dict(db.execute("SELECT key,value FROM app_metadata WHERE key IN (?,?,?)",
+                                   ("observatory_location", "mount_clock_zone", "mount_synced_location")))
+    if location is None:
+        location = json.loads(settings.get("observatory_location", settings.get("mount_synced_location", "null")))
+    zone_settings = json.loads(settings.get("mount_clock_zone", "null"))
+    warnings = []
+    required = {"TIME_UTC", "GEOGRAPHIC_COORD"} if location else {"TIME_UTC"}
+
+    def available():
+        return all(writable_vector(device, field) for field in required)
+
+    deadline = asyncio.get_running_loop().time() + 8
+    while not available() and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(.1)
+
+    now = datetime.now(timezone.utc)
+    local = now.astimezone(ZoneInfo(zone_settings["timezone"])) if zone_settings else now.astimezone()
+    offset = local.utcoffset()
+    if zone_settings and not zone_settings["apply_dst"] and local.dst():
+        offset -= local.dst()
+    clock = writable_vector(device, "TIME_UTC")
+    if {"UTC", "OFFSET"} <= clock.keys():
+        try:
+            await set_mount_clock(backend, device, now.strftime("%Y-%m-%dT%H:%M:%S"), offset.total_seconds() / 3600)
+        except ValueError as exc:
+            warnings.append(str(exc))
+    else:
+        warnings.append("The mount driver did not expose a writable clock")
+
+    coordinates = writable_vector(device, "GEOGRAPHIC_COORD")
+    if location and {"LAT", "LONG"} <= coordinates.keys():
+        try:
+            await set_mount_location(backend, device, coordinates, location["latitude"],
+                                     location["longitude"], location.get("elevation"))
+        except ValueError as exc:
+            warnings.append(str(exc))
+    elif location:
+        warnings.append("The mount driver did not expose a writable observing location")
+    else:
+        warnings.append("Save an observing location in Profile management to sync it to the mount")
+    for warning in warnings:
+        logging.getLogger(__name__).warning("%s: %s", device.devicename, warning)
+    return warnings
+
+
 async def put(url,path,**params):
     backend,device,kind,member=selected(url,path)
     if kind == "switch" and member == "powerstate":
@@ -1025,6 +1202,8 @@ async def put(url,path,**params):
     if member=="connected":
         async with backend.connection_lock:
             await change_connection(backend,device,kind,params["Connected"])
+            if kind == "telescope" and params["Connected"]:
+                return await sync_connected_mount(backend, device, params.get("Location"))
         return
     if kind=="camera":
         if member in ("startexposure","prepareexposure"):
@@ -1070,6 +1249,9 @@ async def put(url,path,**params):
             await send(backend,device,field,{key:params[member.capitalize()]})
             return
         if member in ("cooleron","setccdtemperature"):
+            supported = can_switch_cooler(device) if member == "cooleron" else can_set_temperature(device)
+            if not supported:
+                raise Unsupported("The camera does not support the requested cooling control")
             field = "CCD_COOLER" if member == "cooleron" else "CCD_TEMPERATURE"
             before = backend.cooler_updates.get((device.devicename,field),0)
             if member == "cooleron":
@@ -1099,18 +1281,7 @@ async def put(url,path,**params):
             clock = writable_vector(device,"TIME_UTC")
             if not {"LAT","LONG"}<=coordinates.keys() or not {"UTC","OFFSET"}<=clock.keys():
                 raise Unsupported("The mount driver does not expose writable site and clock controls")
-            longitude = params["longitude"]
-            if getfloat(coordinates.member("LONG").min)>=0:
-                longitude %= 360
-            site = {"LAT":params["latitude"],"LONG":longitude}
-            if "ELEV" in coordinates:
-                site["ELEV"] = params["elevation"]
-            await send(backend,device,"GEOGRAPHIC_COORD",site,wait=False)
-            deadline = asyncio.get_running_loop().time()+5
-            while not all(abs(getfloat(coordinates[key])-value)<(.002 if key!="ELEV" else 2) for key,value in site.items()):
-                if coordinates.state=="Alert" or asyncio.get_running_loop().time()>=deadline:
-                    raise ValueError("The mount did not confirm the updated observing location")
-                await asyncio.sleep(.1)
+            await set_mount_location(backend, device, coordinates, params["latitude"], params["longitude"], params["elevation"])
             await set_mount_clock(backend,device,params["utc"],params["offset"])
             return
         if member=="tracking":
@@ -1283,6 +1454,9 @@ async def put(url,path,**params):
                 return
             await asyncio.sleep(.05)
         raise ValueError("The INDI driver did not confirm the filter names")
+    if kind == "focuser" and member == "halt":
+        await send(backend, device, "FOCUS_ABORT_MOTION", {"ABORT": "On"}, wait=False)
+        return
     if (kind,member) in (("focuser","move"),("filterwheel","position"),("rotator","move")):
         field=PRIMARY[kind]
         await send(backend,device,field,{next(iter(vector(device,field))):params["Position"]+(kind=="filterwheel")},wait=False)

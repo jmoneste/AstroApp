@@ -4,7 +4,7 @@ export type DeviceMenu=keyof typeof deviceMenus;
 for(const [key,name] of Object.entries(deviceMenus))names['device-'+key]=name;
 const deviceTabs=Object.keys(deviceMenus).map(key=>'device-'+key);
 const imaging=['Imaging','Focus','Target Visibility','Framing and Mosaic','Session Planner','GoTo','Comet Imaging','AutoRun','Guiding','Calibration Frames'];
-const tools=['Polar Alignment','Offset','Plate Solving','Sampling','Guidescope','Exposure','Clear Outside'];
+const tools=['Polar Alignment','EAF Backlash Calculator','Offset','Plate Solving','Sampling','Guidescope','Exposure','Clear Outside'];
 const sections=['Dashboard','Devices','Equipment Database','Settings','System Diagnostics','Help'];
 export function Navigation({tab,select}:{tab:string;select:(name:string)=>void}) {
   const button=(name:string,quick=false,label=names[name]||name)=><button key={name} className={(tab===name?'active ':'')+(quick?'quick-tab':'')}

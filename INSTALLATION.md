@@ -124,3 +124,13 @@ sudo bash ./restore.sh /var/tmp/astroapp-backup.tar.gz --replace-database
 ```
 
 For a support package, use **Diagnostics → Enable tracing**, reproduce the issue, then **Collect logs and stop**. The local `diagnostics.sh` can also report service information. Review diagnostics for identifiers or paths before sharing. `uninstall.sh` disables the managed services while preserving releases, configuration, the database and images.
+
+### Narrow-field plate solving
+
+For long focal lengths or small sensors, install the optional all-sky Gaia DR2/Tycho-2 indexes. The default add-on installs scales 5203–5206 and downloads several gigabytes. Run it once while online. The solver uses the local files afterward.
+
+```bash
+sudo bash install-narrow-indexes.sh
+```
+
+On a fresh install, use `sudo env ASTROAPP_INSTALL_NARROW_INDEXES=1 bash install.sh` to include them. For particularly small fields, `sudo bash install-narrow-indexes.sh 02` adds the finer 5202 scale.

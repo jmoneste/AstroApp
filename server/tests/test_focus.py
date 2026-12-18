@@ -62,3 +62,40 @@ def test_focus_loop_queues_motion_between_exposures(monkeypatch):
     assert focus.run.queued_position==90
     with pytest.raises(focus.HTTPException,match="previous focuser move"):
         asyncio.run(focus.start(command))
+
+
+def test_backlash_calculation_recovers_mechanical_play(monkeypatch):
+    position = 1000
+    optical_position = 1000.
+    play = 24.
+    y, x = np.mgrid[:160, :160]
+
+    class Focuser:
+        maximum = 2000
+        async def move(self, target, stop):
+            nonlocal position, optical_position
+            position = target
+            optical_position = float(np.clip(optical_position, target-play/2, target+play/2))
+
+    class Camera:
+        url = "indi"
+        base = "/camera/"
+        async def write(self, method, **params):
+            assert method == "startexposure"
+        async def read(self, method):
+            assert method == "imageready"
+            return True
+
+    async def image(*args):
+        sigma = np.sqrt(1.6**2+((optical_position-1000)/24)**2)
+        return (130+22000/sigma**2*np.exp(-((x-82.2)**2+(y-81.7)**2)/(2*sigma**2))).astype(np.uint16)
+
+    monkeypatch.setattr(focus, "run", focus.FocusRun())
+    monkeypatch.setattr(focus.local_indi, "camera_image", image)
+    command = focus.FocusCommand(server=1,camera=1,focuser=2,step=25,action="backlash")
+    asyncio.run(focus.execute(command,Camera(),Focuser(),position,(160,160,65535,None)))
+    assert focus.run.state["state"] == "Completed", focus.run.state
+    result = focus.run.state["backlash_result"]
+    assert result["steps"] == pytest.approx(play, abs=5)
+    assert result["recommended"] >= play
+    assert position == 1000

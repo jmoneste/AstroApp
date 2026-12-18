@@ -1,3 +1,4 @@
+import {writePreference} from './profile-preferences';
 import {useState} from 'react';
 
 type RecordFile={version:1;kind:string;name:string;data:unknown};
@@ -21,7 +22,7 @@ export function Projects({kind,data,load,defaultName,accept=[kind]}:{
   const [chosen,setChosen]=useState('');
   const [note,setNote]=useState('');
   const record=():RecordFile=>({version:1,kind,name:(name.trim()||defaultName||kind).slice(0,100),data});
-  function persist(items:RecordFile[]){localStorage.setItem(key,JSON.stringify(items));setList(items)}
+  function persist(items:RecordFile[]){writePreference(key,JSON.stringify(items));setList(items)}
   function use(item:unknown){
     const file=object(item);
     if(file.version!==1||typeof file.kind!=='string'||!accept.includes(file.kind))throw new Error('Choose an AstroApp JSON file for this workspace.');

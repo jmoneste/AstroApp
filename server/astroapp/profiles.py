@@ -42,8 +42,11 @@ class Centering(BaseModel):
 
 
 class DeviceProfile(Rig):
+    optical_multiplier: float = Field(default=1, gt=0, le=20)
+    optical_accessory_id: int | None = Field(default=None, ge=1)
     telescope_id: int | None = Field(default=None, ge=1)
     guide_scope_id: int | None = Field(default=None, ge=1)
+    guiding_disabled: bool = False
     guiding_profile_id: int | None = Field(default=None, ge=1)
     centering: Centering = Field(default_factory=Centering)
     guide_rate: Literal[.25,.5,.75,1.] = .5
@@ -92,6 +95,11 @@ async def capture_profile(profile, existing=None):
             telescope = db.execute("SELECT category FROM equipment WHERE id=?", (profile.telescope_id,)).fetchone()
             if telescope is None or telescope[0] not in {"Telescope", "Camera lens"}:
                 raise HTTPException(422, "Choose a telescope or lens from Equipment Database")
+        if profile.optical_accessory_id is not None:
+            accessory = db.execute("SELECT category,properties FROM equipment WHERE id=?", (profile.optical_accessory_id,)).fetchone()
+            if (not accessory or accessory["category"] not in {"Barlow","Reducer","Extender","Accessory"}
+                    or json.loads(accessory["properties"]).get("multiplier") != profile.optical_multiplier):
+                raise HTTPException(422, "Choose a matching reducer or Barlow from Equipment Database")
         if profile.guide_scope_id is not None:
             scope = db.execute("SELECT category FROM equipment WHERE id=?", (profile.guide_scope_id,)).fetchone()
             if not scope or scope[0] not in {"Guide scope", "OAG"}:
@@ -139,7 +147,7 @@ async def capture_profile(profile, existing=None):
                 settings[member] = value
         if kind == "camera":
             setpoint = acquisition.Camera(local_indi.URL, number).saved_setpoint()
-            if setpoint is not None:
+            if setpoint is not None and item.get("CanSetTemperature"):
                 settings["setpoint"] = setpoint
     return data
 
@@ -161,6 +169,11 @@ async def save_profile(profile, ident=None):
             if ident is None:
                 ident = db.execute("INSERT INTO rig_profiles(name,configuration) VALUES(?,?)", record).lastrowid
             else:
+                db.execute("BEGIN IMMEDIATE")
+                latest = db.execute("SELECT configuration FROM rig_profiles WHERE id=?", (ident,)).fetchone()
+                if latest:
+                    data["preferences"] = json.loads(latest[0]).get("preferences", {})
+                    record = (record[0], json.dumps(data))
                 updated = db.execute("UPDATE rig_profiles SET name=?,configuration=? WHERE id=?", (*record, ident))
                 if not updated.rowcount:
                     raise HTTPException(404, "Profile not found")
@@ -170,6 +183,8 @@ async def save_profile(profile, ident=None):
                 optics = (db.execute("SELECT category,properties FROM equipment WHERE id=?", (profile.telescope_id,)).fetchone()
                           if scope and scope["category"] == "OAG" else scope)
                 focal_length = json.loads(optics["properties"]).get("focal_length_mm") if optics else None
+                if scope and scope["category"] == "OAG" and isinstance(focal_length,(int,float)):
+                    focal_length *= profile.optical_multiplier
                 if isinstance(focal_length,(int,float)) and 0 < focal_length <= 20000:
                     db.execute("""UPDATE guide_profiles SET settings=json_set(settings,'$.focal_length',?),modified=?
                                   WHERE id=? AND json_extract(settings,'$.focal_length') IS NOT ?""",
@@ -177,6 +192,54 @@ async def save_profile(profile, ident=None):
     except sqlite3.IntegrityError as exc:
         raise HTTPException(409, "A profile already uses that name. Select it and choose Edit profile.") from exc
     return {"id": ident, "name": record[0], **data}
+
+
+PREFERENCE_KEYS = {
+    "astroapp.focus.settings", "astroapp.refocus.settings", "astroapp.capture.target",
+    "astroapp.capture.camera", "astroapp.survey-source", "astroapp.mount.zone",
+    "astroapp.mount.dst", "astroapp.fullMoonAvoidance", "astroapp.moonSeparation",
+    "astroapp.target-field-fill", "astroapp.guiding.current-pier", "astroapp.favorite-objects",
+    "astroapp.planner.framing", "astroapp.visibility.settings", "astroapp.camera-angle.settings",
+    "astroapp.video.settings", "astroapp.framing.settings", "astroapp.goto.settings",
+    "astroapp.comet.settings", "astroapp.polar.settings",
+}
+
+
+def valid_preference(key):
+    return key in PREFERENCE_KEYS or key.startswith(("astroapp.exposure-groups.", "astroapp.projects.", "astroapp.capture.filter.", "astroapp.capture.camera."))
+
+
+@router.get("/active")
+def active_profile():
+    with connection() as db:
+        row = db.execute("SELECT value FROM app_metadata WHERE key='active_rig_profile'").fetchone()
+        ident = int(row[0]) if row else None
+    return next((profile for profile in profiles() if profile["id"] == ident), None)
+
+
+@router.put("/active")
+def select_active(ident: int = Body(embed=True)):
+    with connection() as db:
+        if not db.execute("SELECT 1 FROM rig_profiles WHERE id=?", (ident,)).fetchone():
+            raise HTTPException(404, "Profile not found")
+        db.execute("INSERT OR REPLACE INTO app_metadata VALUES('active_rig_profile',?)", (str(ident),))
+    return active_profile()
+
+
+@router.put("/{ident:int}/preferences")
+def save_preferences(ident: int, values: dict[str, str] = Body()):
+    if len(values) > 100 or any(not valid_preference(key) or len(value) > 500_000 for key, value in values.items()):
+        raise HTTPException(422, "Invalid profile preferences")
+    with connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT configuration FROM rig_profiles WHERE id=?", (ident,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Profile not found")
+        config = json.loads(row[0])
+        preferences = config.setdefault("preferences", {})
+        preferences.update(values)
+        db.execute("UPDATE rig_profiles SET configuration=? WHERE id=?", (json.dumps(config), ident))
+    return {"preferences": preferences}
 
 
 @router.post("",status_code=201)
@@ -208,6 +271,7 @@ def delete_profile(ident: int):
     with connection() as db:
         if not db.execute("DELETE FROM rig_profiles WHERE id=?", (ident,)).rowcount:
             raise HTTPException(404, "Profile not found")
+        db.execute("DELETE FROM app_metadata WHERE key='active_rig_profile' AND value=?", (str(ident),))
 
 
 @router.put("/{ident:int}/guide-rate")
@@ -234,6 +298,8 @@ def update_profile_settings(ident, **values):
 
 
 class ConnectRig(Rig):
+    guiding_disabled: bool = False
+    location: SiteLocation | None = None
     discover_all: bool = False
     profile_id: int | None = None
 
@@ -250,12 +316,13 @@ async def restore_settings(entry, settings):
             member = "bin" + axis
             if member in settings and await camera.read(member, optional=True) != settings[member]:
                 await camera.write(member, **{"Bin" + axis.upper(): settings[member]})
-        if "setpoint" in settings:
+        if "setpoint" in settings and await camera.read("cansetccdtemperature", optional=True):
             camera.save_setpoint(max(-15, settings["setpoint"]))
-        if settings.get("cooleron") is False and await camera.read("cooleron", optional=True) is not False:
-            await camera.write("cooleron", CoolerOn=False)
-        if settings.get("cooleron") is True and "setpoint" not in settings and await camera.read("cooleron", optional=True) is not True:
-            await camera.write("cooleron", CoolerOn=True)
+        cooler = settings.get("cooleron")
+        if (isinstance(cooler, bool) and await camera.read("canswitchcooler", optional=True)
+                and (not cooler or "setpoint" not in settings)
+                and await camera.read("cooleron", optional=True) is not cooler):
+            await camera.write("cooleron", CoolerOn=cooler)
     elif kind == "filterwheel" and settings.get("names"):
         await local_indi.put(url, base+"names", Names=settings["names"])
         offsets = settings.get("focusoffsets")
@@ -303,7 +370,8 @@ async def connect_rig(rig: ConnectRig):
         if not record:
             raise HTTPException(404, "Profile not found")
         saved = json.loads(record[0])
-        rig = ConnectRig.model_validate({**saved, "profile_id": rig.profile_id})
+        rig = ConnectRig.model_validate({**saved, "profile_id": rig.profile_id,
+                                         "guiding_disabled": rig.guiding_disabled or saved.get("guiding_disabled", False)})
     async with acquisition.coordinator.controls:
         coordinator = acquisition.coordinator
         if coordinator.active or coordinator.mount_job or not await coordinator.accessories_idle():
@@ -312,7 +380,9 @@ async def connect_rig(rig: ConnectRig):
         if guider.alive:
             raise HTTPException(409,"Stop guiding before reconnecting or switching profiles")
         try:
-            only = set(rig.slots.values()) if not rig.discover_all else None
+            slots = {role: number for role, number in rig.slots.items()
+                     if role != "guide" or not rig.guiding_disabled}
+            only = set(slots.values()) if not rig.discover_all else None
             available = {entry["DeviceNumber"]:entry
                          for entry in await local_indi.refresh_devices(local_indi.URL, only=only)}
         except ValueError as exc:
@@ -322,25 +392,32 @@ async def connect_rig(rig: ConnectRig):
             known_names = dict(db.execute("SELECT id,name FROM indi_devices"))
         kept = dict(rig.slots)
         selected = {}
-        for role,number in rig.slots.items():
+        for role,number in slots.items():
             kind = ROLES[role]
             if number not in available or available[number]["DeviceType"] != kind:
                 label = known_names.get(number) or (saved.get("device_settings", {}).get(str(number), {}).get("device_name"))
                 device = local_indi.display_name(label) if label else "The assigned device"
-                errors[role] = f"{device} is offline. Attach it and refresh local devices."
+                if not rig.discover_all:
+                    errors[role] = f"{device} is offline. Attach it and refresh local devices."
                 if rig.discover_all:
                     kept.pop(role, None)
             else:
                 selected[number] = (available[number],role)
         if rig.discover_all:
             for number,entry in available.items():
-                selected.setdefault(number, (entry, entry["DeviceName"]))
+                if not rig.guiding_disabled or number != rig.slots.get("guide"):
+                    selected.setdefault(number, (entry, entry["DeviceName"]))
         verified = []
         for number,(entry,label) in selected.items():
             kind = entry["DeviceType"]
             path = f"/devices/{kind}/{number}/connected"
             try:
-                if not await local_indi.get(local_indi.URL,path):
+                if kind == "telescope":
+                    warnings = await local_indi.put(local_indi.URL, path, Connected=True,
+                                                    Location=rig.location.model_dump() if rig.location else None)
+                    if warnings:
+                        errors[label] = " · ".join(warnings)
+                elif not await local_indi.get(local_indi.URL,path):
                     await local_indi.put(local_indi.URL,path,Connected=True)
                 if await local_indi.get(local_indi.URL,path) is True:
                     verified.append(entry)
@@ -373,7 +450,12 @@ async def connect_rig(rig: ConnectRig):
                                if item["DeviceType"]==kind and item["DeviceNumber"] not in kept.values()]
                     if len(choices)==1:
                         kept[role]=choices[0]
-            if not verified and not errors:
-                errors["Discovery"] = "No attached devices were found. Check USB connections and serial port assignments."
-            return {"errors":errors,"verified":len(verified),"slots":kept}
-        return {"errors":errors}
+            disconnected = {label: errors[label] for number, (_, label) in selected.items()
+                            if label in errors and all(entry["DeviceNumber"] != number for entry in verified)}
+            return {"errors":errors,"verified":len(verified),"slots":kept,
+                    **({"disconnected": disconnected} if disconnected else {})}
+        connected = {entry["DeviceNumber"] for entry in verified}
+        return {"errors": errors, "disconnected": {
+            role: errors[role] for role, number in slots.items()
+            if number not in connected and role in errors
+        }}

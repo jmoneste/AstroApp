@@ -1,3 +1,4 @@
+import {writePreference} from './profile-preferences';
 import {NumberInput} from './number-input';
 import {Projects,object,range} from './projects';
 import type {FramingTarget} from './astronomy';
@@ -9,17 +10,17 @@ import {useEffect,useState} from 'react';
 import {AccessorySelect,EquipmentSelect,cameraCategories,profileCamera,type Equipment} from './equipment-optics';
 
 type Api=<T>(path:string, init?:RequestInit)=>Promise<T>;
-export type FramingSelection={target:string;ra:number;dec:number;panels:Panel[];rotation:number};
+export type FramingSelection={target:string;ra:number;dec:number;panels:Panel[];rotation:number;focalLength?:number};
 export type Panel={row:number;column:number;ra:number;dec:number;plane_corners:[number,number][]};
 type CatalogObject={name:string;aliases:string;ra:number;dec:number};
 type Values=Record<string,string>;
 const defaultFields:Values={ra:'',dec:'',fov_x:'2',fov_y:'1.5',rotation:'0',rows:'2',columns:'2',overlap:'18'};
 const radians=Math.PI/180;
-const draftKey='astroapp.framing.draft';
+const draftKey='astroapp.framing.settings';
 type Draft={values:Values;catalog:CatalogObject[];target:string;importedTarget:FramingTarget|null;query:string;
   mosaic:boolean;serpentine:boolean;cameraChoice:number|null;focal:number|null;multiplier:number};
 function readDraft():Partial<Draft>{
-  try{return JSON.parse(sessionStorage.getItem(draftKey)??'{}')??{}}catch{return {}}
+  try{return JSON.parse(localStorage.getItem(draftKey)??'{}')??{}}catch{return {}}
 }
 
 function offsetSky(ra:number,dec:number,x:number,y:number) {
@@ -49,12 +50,14 @@ export function Framing({api,items,onPlan,onDraft,onClear,servers,canOperate,vis
   const [source,setSource]=useSurveySource();
   const [layout,setLayout]=useState<{panels:Panel[]; ra:number;dec:number}|null>(null);
   const [error,setError]=useState('');
+  const [reframe,setReframe]=useState(false);
   const [drag,setDrag]=useState<{x:number;y:number}|null>(null);
-  const [multiplier,setMultiplier]=useState(saved.multiplier??1);
+  const [multiplier,setMultiplier]=useState(rig.opticalMultiplier??saved.multiplier??1);
+  useEffect(()=>setMultiplier(rig.opticalMultiplier??1),[rig.opticalMultiplier]);
   const [focal,setFocal]=useState<number|null>(saved.focal??null);
   const [sensor,setSensor]=useState<{sensor_width_mm:number;sensor_height_mm:number}|null>(null);
   useEffect(()=>{
-    try{sessionStorage.setItem(draftKey,JSON.stringify({values,catalog,target,importedTarget,query,mosaic,serpentine,cameraChoice,focal,multiplier}))}catch{}
+    try{writePreference(draftKey,JSON.stringify({values,catalog,target,importedTarget,query,mosaic,serpentine,cameraChoice,focal,multiplier}))}catch{}
   },[values,catalog,target,importedTarget,query,mosaic,serpentine,cameraChoice,focal,multiplier]);
   const sensorWidth=Number(chosenCamera?.properties.sensor_width_mm);
   const sensorHeight=Number(chosenCamera?.properties.sensor_height_mm);
@@ -107,12 +110,12 @@ export function Framing({api,items,onPlan,onDraft,onClear,servers,canOperate,vis
   },[values,mosaic,serpentine,api]);
   useEffect(()=>{
     onDraft(layout?{target:target||query||'Custom framing',ra:layout.ra,dec:layout.dec,panels:layout.panels,
-      rotation:((+values.rotation%360)+360)%360}:null);
-  },[layout,target,query,values.rotation,onDraft]);
+      rotation:((+values.rotation%360)+360)%360,focalLength:focal?focal*multiplier:undefined}:null);
+  },[layout,target,query,values.rotation,focal,multiplier,onDraft]);
   function clear(){
     setValues({...defaultFields});setCatalog([]);setTarget('');setImportedTarget(null);setQuery('');setLayout(null);
-    setMosaic(false);setSerpentine(true);setDrag(null);setMultiplier(1);setFocal(null);setCameraChoice(null);setSensor(sensorWidth>0&&sensorHeight>0?{sensor_width_mm:sensorWidth,sensor_height_mm:sensorHeight}:null);
-    setError('');setFailedImage('');setReset(value=>value+1);onClear();
+    setMosaic(false);setSerpentine(true);setDrag(null);setMultiplier(rig.opticalMultiplier??1);setFocal(null);setCameraChoice(null);setSensor(sensorWidth>0&&sensorHeight>0?{sensor_width_mm:sensorWidth,sensor_height_mm:sensorHeight}:null);
+    setReframe(false);setDrag(null);setError('');setFailedImage('');setReset(value=>value+1);onClear();
   }
   function loadProject(data:unknown,kind:string){
     const project=object(data), input=object(project.values);
@@ -155,7 +158,7 @@ export function Framing({api,items,onPlan,onDraft,onClear,servers,canOperate,vis
       <option value="">{connectedCamera?'Connected · '+connectedCamera.DeviceName:'Choose a camera'}</option>
       {items.filter(item=>cameraCategories.includes(item.category)).map(item=><option key={item.id} value={item.id}>{item.manufacturer} {item.model}</option>)}
     </select></label>
-    <AccessorySelect key={'accessory'+reset} label="Reducer or Barlow" items={items} onChange={setMultiplier}/>
+    <AccessorySelect key={'accessory'+reset} label="Reducer or Barlow" items={items} factor={multiplier} onChange={setMultiplier}/>
     <div className="form-fields">
       <label className="check"><input type="checkbox" checked={mosaic} onChange={e=>setMosaic(e.target.checked)}/>Mosaic</label>
       {fields.map(([key,label])=><label key={key}>{label}<NumberInput step={['rows','columns'].includes(key)?1:'any'}
@@ -167,12 +170,12 @@ export function Framing({api,items,onPlan,onDraft,onClear,servers,canOperate,vis
     {error&&<p className="error-box" role="alert">{error}</p>}
   </section><div>
     <section className="panel"><h2>{mosaic?'Mosaic footprint':'Camera framing'}</h2>
-    {layout?<><div className="sky-framing">
+    {layout?<><label className="check"><input type="checkbox" checked={reframe} onChange={e=>{setReframe(e.target.checked);setDrag(null)}}/>Reframe</label><div className={"sky-framing"+(reframe?" reframe-enabled":"")}>
       {!imageFailed&&fov<=120&&<img key={imageUrl} src={imageUrl} onError={()=>setFailedImage(imageUrl)} alt="Survey image of the selected field"/>}
       <svg viewBox="0 0 768 768" aria-label={mosaic?'Overlapping mosaic panel outlines':'Camera field outline'}
-        onPointerDown={e=>{e.currentTarget.setPointerCapture(e.pointerId);setDrag({x:e.clientX,y:e.clientY})}}
+        onPointerDown={e=>{if(!reframe)return;e.currentTarget.setPointerCapture(e.pointerId);setDrag({x:e.clientX,y:e.clientY})}}
         onPointerUp={e=>{
-          if(!drag)return;
+          if(!reframe||!drag)return;
           const bounds=e.currentTarget.getBoundingClientRect();
           const shiftX=(e.clientX-drag.x)*2*half/bounds.width,shiftY=(e.clientY-drag.y)*2*half/bounds.height;
           if(Math.hypot(e.clientX-drag.x,e.clientY-drag.y)>3){
@@ -196,7 +199,7 @@ export function Framing({api,items,onPlan,onDraft,onClear,servers,canOperate,vis
     <section className="panel"><Projects key={mosaic?'mosaic':'framing'} kind={mosaic?'mosaic':'framing'}
       accept={['framing','mosaic']} data={layout?{values,target:target||query,serpentine}:null}
       defaultName={target||query} load={loadProject}/></section>
-    <FramingPointing api={api} servers={servers} visible={visible} reset={reset} canOperate={canOperate}
+    <FramingPointing api={api} servers={servers} visible={visible} reset={reset} canOperate={canOperate} focalLength={focal?focal*multiplier:undefined}
       target={layout?{ra:layout.ra,dec:layout.dec,name:target||query||'Custom framing'}:null}/>
     {layout&&<section className="panel"><h2>Coordinates</h2>
       {layout.panels.map((panel,index)=><div className="result" key={`${panel.row}-${panel.column}`}>
@@ -205,7 +208,7 @@ export function Framing({api,items,onPlan,onDraft,onClear,servers,canOperate,vis
       <div className="row"><button className="secondary" onClick={()=>{
         const link=document.createElement('a');link.href=URL.createObjectURL(new Blob([JSON.stringify(layout.panels,null,2)],{type:'application/json'}));
         link.download=mosaic?'mosaic-panels.json':'framing-coordinates.json';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);
-      }}>Export coordinates</button><button onClick={()=>onPlan({target:target||query||'Custom framing',ra:layout.ra,dec:layout.dec,panels:layout.panels,rotation:((+values.rotation%360)+360)%360})}>Send to Session planner</button></div>
+      }}>Export coordinates</button><button onClick={()=>onPlan({target:target||query||'Custom framing',ra:layout.ra,dec:layout.dec,panels:layout.panels,rotation:((+values.rotation%360)+360)%360,focalLength:focal?focal*multiplier:undefined})}>Send to Session planner</button></div>
     </section>}
   </div></div>;
 }

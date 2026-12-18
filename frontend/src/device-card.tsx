@@ -1,3 +1,4 @@
+import {connectionLocation} from './mount-plan';
 import {NumberInput} from './number-input';
 import {PowerBox,PowerBoxSerial,type PowerChange,type PowerData} from './power-box';
 import {useEffect,useState} from 'react';
@@ -25,7 +26,7 @@ export function DeviceControls({api,path,kind,dslr=false,canOperate,openMount,vi
     if(!visible)return;
     let active=true;
     const poll=()=>void api<{readings:Readings}>(path).then(result=>{
-      if(active){setReading(result.readings);if(kind!=='switch')setError('')}
+      if(active)setReading(result.readings);
     }).catch(e=>{if(active)setError(e.message)});
     poll();
     const timer=setInterval(poll,2500);
@@ -34,8 +35,9 @@ export function DeviceControls({api,path,kind,dslr=false,canOperate,openMount,vi
   async function send(action:string,body:unknown) {
     setBusy(true);setError('');
     try {
-      await api(path+'/'+action,{method:'PUT',body:JSON.stringify(body)});
+      const result=await api<{warnings?:string[]}>(path+'/'+action,{method:'PUT',body:JSON.stringify(body)});
       await refresh();
+      if(result?.warnings?.length)setError(result.warnings.join(' · '));
     } catch(e){setError(e instanceof Error?e.message:String(e))}
     finally{setBusy(false)}
   }
@@ -73,7 +75,7 @@ export function DeviceControls({api,path,kind,dslr=false,canOperate,openMount,vi
   return <>
     {reading&&<div className="row">
       <span className="device-status" data-connected={connected}>{connected?'Connected':'Disconnected'}</span>
-      {canOperate&&<button className="secondary" disabled={busy||powerSaving} onClick={()=>void send('connection',{connected:!connected})}>{connected?'Disconnect':'Connect'}</button>}
+      {canOperate&&<button className="secondary" disabled={busy||powerSaving} onClick={()=>void send('connection',{connected:!connected,location:kind==='telescope'&&!connected?connectionLocation():undefined})}>{connected?'Disconnect':'Connect'}</button>}
     </div>}
     {kind==='switch'&&canOperate&&reading&&!connected&&<PowerBoxSerial api={api} disabled={busy}
       port={typeof reading.serialport?.value==='string'?reading.serialport.value:''}
@@ -86,9 +88,9 @@ export function DeviceControls({api,path,kind,dslr=false,canOperate,openMount,vi
       {kind==='camera'&&<>
         {!dslr&&<><dl className="device-values">
           <div><dt>Sensor temperature</dt><dd>{typeof reading.ccdtemperature?.value==='number'?reading.ccdtemperature.value.toFixed(1)+' °C':reading.ccdtemperature?.error||'Unavailable'}</dd></div>
-          <div><dt>Cooler</dt><dd>{reading.cooleron?.value===true?'On':reading.cooleron?.value===false?'Off':'Unavailable'}</dd></div>
-          <div><dt>Cooler power</dt><dd>{value('coolerpower','%')}</dd></div>
-          <div><dt>Cooling setpoint</dt><dd>{value('coolingsetpoint',' °C')}</dd></div>
+          {reading.canswitchcooler?.value===true&&<div><dt>Cooler</dt><dd>{reading.cooleron?.value===true?'On':reading.cooleron?.value===false?'Off':'Unavailable'}</dd></div>}
+          {(reading.cansetccdtemperature?.value===true||reading.canswitchcooler?.value===true)&&<div><dt>Cooler power</dt><dd>{value('coolerpower','%')}</dd></div>}
+          {reading.cansetccdtemperature?.value===true&&<div><dt>Cooling setpoint</dt><dd>{value('coolingsetpoint',' °C')}</dd></div>}
         </dl>
         {typeof reading.coolerpower?.value==='number'&&<progress aria-label="Cooler power" max={100} value={reading.coolerpower.value}/>}
         {canOperate&&(reading.cansetccdtemperature?.value===true||reading.canswitchcooler?.value===true)&&<Cooling api={api} path={path}

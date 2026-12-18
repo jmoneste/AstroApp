@@ -331,3 +331,76 @@ def test_onstep_applies_and_restores_preferred_pier_side(monkeypatch, pier, choi
     with pytest.raises(ValueError, match="Slew rejected"):
         asyncio.run(blocked_slew())
     assert changes == [choice, "3"]
+
+
+def test_mount_connect_sends_profile_coordinates_and_current_time(tmp_path, monkeypatch):
+    import asyncio
+    from datetime import datetime, timezone
+    from astroapp.database import connection, migrate
+
+    monkeypatch.setenv("ASTROAPP_DB", str(tmp_path / "test.sqlite"))
+    migrate()
+    with connection() as db:
+        db.execute("INSERT INTO app_metadata VALUES('mount_clock_zone',?)",
+                   ('{"timezone":"America/Costa_Rica","apply_dst":true}',))
+
+    class Vector(dict):
+        enable = True
+        perm = "rw"
+
+    class Mount(dict):
+        devicename = "Test mount"
+
+    device = Mount(GEOGRAPHIC_COORD=Vector(LAT=0, LONG=0), TIME_UTC=Vector(UTC="", OFFSET=""))
+    calls = []
+
+    async def change(backend, selected, kind, status):
+        calls.append(("connection", kind, status))
+
+    async def location(backend, selected, coordinates, latitude, longitude, elevation):
+        calls.append(("location", latitude, longitude, elevation))
+
+    async def clock(backend, selected, utc, offset):
+        instant = datetime.fromisoformat(utc).replace(tzinfo=timezone.utc)
+        assert abs((datetime.now(timezone.utc) - instant).total_seconds()) < 5
+        calls.append(("clock", offset))
+
+    async def connect():
+        from types import SimpleNamespace
+        backend = SimpleNamespace(connection_lock=asyncio.Lock())
+        monkeypatch.setattr(local_indi, "selected", lambda *_: (backend, device, "telescope", "connected"))
+        await local_indi.put(local_indi.URL, "/devices/telescope/1/connected", Connected=True,
+                             Location={"latitude": 10, "longitude": -84, "elevation": 1200})
+
+    monkeypatch.setattr(local_indi, "change_connection", change)
+    monkeypatch.setattr(local_indi, "set_mount_location", location)
+    monkeypatch.setattr(local_indi, "set_mount_clock", clock)
+    asyncio.run(connect())
+    assert calls == [("connection", "telescope", True), ("clock", -6), ("location", 10, -84, 1200)]
+
+
+@pytest.mark.parametrize(("replies", "expected"), [
+    ({b":GVP#": rb"On-Step#"}, ("LX200 OnStep", 19200)),
+    ({b":03#": rb"F291#", b":00#": rb"P450#"}, ("MyFocuserPro2", 19200)),
+    ({b">VR#": b"*TPGNNN#"}, ("TerransPowerBoxGoV2", 9600)),
+    ({None: rb"ZXWBProV3A123A"}, ("WandererBox Pro V3", 19200)),
+    ({b":GVP#": rb"LX200#", b":03#": rb"F291#"}, None),
+])
+def test_serial_identification_requires_device_specific_replies(monkeypatch, replies, expected):
+    import os
+    import pty
+    import re
+    from astroapp import serial_discovery
+
+    master, slave = pty.openpty()
+    try:
+        monkeypatch.setattr(serial_discovery, "query", lambda fd, command, pattern:
+                            bool(re.search(pattern, replies.get(command, b""), re.IGNORECASE)))
+        monkeypatch.setattr(serial_discovery, "read_reply", lambda fd, pattern, seconds:
+                            bool(re.search(pattern, replies.get(None, b""), re.IGNORECASE)))
+        assert serial_discovery.probe(os.ttyname(slave)) == expected
+        with pytest.raises(BlockingIOError):
+            serial_discovery.identify(os.ttyname(slave))
+    finally:
+        os.close(slave)
+        os.close(master)

@@ -1,3 +1,4 @@
+import {readPreference,writePreference} from './profile-preferences';
 import {NumberInput} from './number-input';
 import {Projects,object,range} from './projects';
 import {CaptureFiles} from './capture-files';
@@ -44,16 +45,16 @@ const editingCameraView=(view:string)=>['Imaging','AutoRun','Calibration Frames'
 function groupFilterName(slot:string|undefined,filters:string[]){
   return slot==null||slot===''?'Current':filters[+slot]??'Unavailable';
 }
-function GroupTable({groups,update,calibration,lightOnly,iso,template,reference,filters}:{groups:Group[];update:(groups:Group[])=>void;calibration:boolean;lightOnly:boolean;iso?:number[];template:Group;reference:Group|null;filters:string[]}){
+function GroupTable({groups,update,calibration,lightOnly,iso,canSetTemperature,template,reference,filters}:{groups:Group[];update:(groups:Group[])=>void;calibration:boolean;lightOnly:boolean;iso?:number[];canSetTemperature:boolean;template:Group;reference:Group|null;filters:string[]}){
   const [draft,setDraft]=useState<Group|null>(null);
   const [editing,setEditing]=useState<number|null>(null);
   const group=draft??reference??template;
   const fields=[['seconds','Exposure (s)'],['count','Count'],['gain','Gain'],['offset','Offset'],['binning','Bin'],['temperature','Temperature (°C)'],['delay','Delay (s)']] as const;
-  const visibleFields=fields.filter(([key])=>!iso||!['offset','binning','temperature'].includes(key)&&(key!=='gain'||iso.length>0));
+  const visibleFields=fields.filter(([key])=>(key!=='temperature'||canSetTemperature)&&(!iso||!['offset','binning','temperature'].includes(key)&&(key!=='gain'||iso.length>0)));
   function minimum(key:typeof fields[number][0]){
     return key==='temperature'?-15:key==='seconds'?.001:key==='count'||key==='binning'?1:0;
   }
-  const valid=group.seconds!==''&&group.count!==''&&fields.every(([key])=>{
+  const valid=group.seconds!==''&&group.count!==''&&visibleFields.every(([key])=>{
     const value=group[key];
     return value===''||(+value>=minimum(key)&&(key==='temperature'?+value<=30:key==='binning'?+value<=16:true)&&
       (['seconds','temperature','delay'].includes(key)||Number.isInteger(+value)));
@@ -85,7 +86,7 @@ function GroupTable({groups,update,calibration,lightOnly,iso,template,reference,
     </fieldset>
   </>;
 }
-type UsbTransfer = {state?:'moving'|'finished'|'failed';action?:'copy'|'move';total_bytes:number;bytes_copied:number;
+type UsbTransfer = {state?:'moving'|'cancelling'|'cancelled'|'finished'|'failed';action?:'copy'|'move';total_bytes:number;bytes_copied:number;
   moved:number;total_files:number;remaining_seconds?:number;errors?:string[]};
 
 function UsbExport({api,calibration,statusOnly=false,refresh}:{api:<T>(path:string,init?:RequestInit)=>Promise<T>;calibration:boolean;statusOnly?:boolean;refresh:()=>void}){
@@ -96,7 +97,7 @@ function UsbExport({api,calibration,statusOnly=false,refresh}:{api:<T>(path:stri
   const [status,setStatus]=useState('');
   const [error,setError]=useState('');
   const path='/api/acquisition/usb-export';
-  const moving=transfer?.state==='moving';
+  const moving=transfer?.state==='moving'||transfer?.state==='cancelling';
 
   useEffect(()=>{
     let active=true;
@@ -116,7 +117,7 @@ function UsbExport({api,calibration,statusOnly=false,refresh}:{api:<T>(path:stri
     return ()=>{active=false;clearInterval(timer)};
   },[api]);
   useEffect(()=>{
-    if(transfer?.state==='finished')refresh();
+    if(transfer?.state==='finished'||transfer?.state==='cancelled')refresh();
   },[transfer?.state]);
 
   async function run(eject:boolean){
@@ -146,6 +147,12 @@ function UsbExport({api,calibration,statusOnly=false,refresh}:{api:<T>(path:stri
         if(confirm('Move all '+(calibration?'calibration frames':'saved images')+' to this flash drive? The originals will be removed. This cannot be reversed.'))void run(false);
       }}>{moving?'Moving files…':'Move all to USB'}</button>}
       <button type="button" className="secondary" disabled={unavailable} onClick={()=>void run(true)}>Safely eject USB</button>
+      {moving&&<button type="button" className="danger" disabled={pending||transfer?.state==='cancelling'} onClick={async ()=>{
+        setPending(true);setError('');
+        try {setTransfer(await api<UsbTransfer>(path+'/cancel',{method:'POST'}))}
+        catch(error){setError(error instanceof Error?error.message:String(error))}
+        finally {setPending(false)}
+      }}>Cancel transfer</button>}
     </div>
     {moving&&transfer&&<>
       <progress aria-label="USB transfer progress" max={transfer.total_bytes||undefined}
@@ -155,6 +162,8 @@ function UsbExport({api,calibration,statusOnly=false,refresh}:{api:<T>(path:stri
         :'Checking files and available space…'}{transfer.remaining_seconds!==undefined&&
         (transfer.remaining_seconds>0?' · About '+Math.ceil(transfer.remaining_seconds/60)+' min left':' · Finalizing writes…')}</p>
     </>}
+    {transfer?.state==='cancelling'&&<p role="status">Cancelling. Waiting for the current disk operation to return.</p>}
+    {transfer?.state==='cancelled'&&<p role="status">Transfer cancelled. {transfer.moved} completed files retained.</p>}
     {transfer?.state==='finished'&&<p role="status">Transfer finished. {transfer.moved} files {transfer.action==='copy'?'copied':'moved'}.</p>}
     {transfer?.state==='failed'&&<p role="status">Transfer stopped. {transfer.moved} files {transfer.action==='copy'?'copied':'moved'}.</p>}
     {status&&<p role="status">{status}</p>}{error&&<p role="alert">{error}</p>}
@@ -177,8 +186,10 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
       .then(result=>{if(open&&Array.isArray(result.readings.names?.value))setFilters(result.readings.names.value as string[])}).catch(()=>{});
     return ()=>{open=false};
   },[api,servers[0]?.id,wheel?.DeviceNumber]);
-  const [rotationStep,setRotationStep]=useState('10');
-  const [rotationDirection,setRotationDirection]=useState('1');
+  const [polarSettings]=useState(()=>readPreference('astroapp.polar.settings',{rotationStep:'10',rotationDirection:'1'}));
+  const [rotationStep,setRotationStep]=useState(polarSettings.rotationStep);
+  const [rotationDirection,setRotationDirection]=useState(polarSettings.rotationDirection);
+  useEffect(()=>{if(view==='Polar Alignment')writePreference('astroapp.polar.settings',JSON.stringify({rotationStep,rotationDirection}))},[rotationStep,rotationDirection,view]);
   const [expanded,setExpanded]=useState<number|null>(null);
   const [testJob,setTestJob]=useState('');
   const [estimate,setEstimate]=useState<{suggested_seconds:number;current_seconds:number;sky_adu:number;background_noise_adu:number;clipped_percent:number;limit:string}|null>(null);
@@ -193,7 +204,8 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
     alert(failed.detail);
   },[jobs,view,workspaceVisible]);
   const [images, setImages] = useState<Image[]>([]);
-  const [cameraChoice,setCamera]=useState('');
+  const [cameraChoice,setCamera]=useState(()=>localStorage.getItem('astroapp.capture.camera.'+view)||'');
+  useEffect(()=>writePreference('astroapp.capture.camera.'+view,cameraChoice),[view,cameraChoice]);
   const camera=String((cameras.find(item=>String(item.DeviceNumber)===cameraChoice)||
     cameras.find(item=>String(item.DeviceNumber)===rig.slots.main)||cameras[0])?.DeviceNumber||'');
   const polar=view==='Polar Alignment', planning=view==='Session Planner';
@@ -207,7 +219,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
   function updateGroups(next:Group[]){
     setGroups(next);
     try {
-      localStorage.setItem(groupStorageKey,JSON.stringify(next));
+      writePreference(groupStorageKey,JSON.stringify(next));
     } catch {
       setError('Exposure groups could not be saved in this browser.');
     }
@@ -216,6 +228,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
   const [temporary,setTemporary]=useState<Image|null>(null);
   const [start, setStart] = useState('');
   const [preTasks,setPreTasks]=useState({guide:false,cooler_on:false,center:true});
+  const startGuiding=!rig.guidingDisabled&&preTasks.guide;
   const [flipEnabled,setFlipEnabled]=useState(false);
   const [flip,setFlip]=useState({minutes_after:'5',max_minutes_after:'10',pause_before:'0',
     settle_seconds:'10',use_pier_side:true,recenter:true,rotate_preview:false});
@@ -283,7 +296,8 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
   const [unmonitored, setUnmonitored] = useState(false);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
-  const [filterText,setFilterText] = useState('');
+  const [filterText,setFilterText] = useState(()=>localStorage.getItem('astroapp.capture.filter.'+view)||'');
+  useEffect(()=>writePreference('astroapp.capture.filter.'+view,filterText),[filterText,view]);
   const [filterCamera,setFilterCamera] = useState('');
   const [page,setPage] = useState(0);
   const [checked,setChecked]=useState<Map<string,ImageRef>>(()=>new Map());
@@ -302,8 +316,8 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
 
   const [savedCameraNames,setSavedCameraNames]=useState<string[]>([]);
   const [filterFrame,setFilterFrame] = useState('');
-  useEffect(()=>{if(!polar&&view!=='Imaging'&&target)localStorage.setItem('astroapp.capture.target',target)},[target,polar,view]);
-  useEffect(()=>{if(camera)localStorage.setItem('astroapp.capture.camera',camera)},[camera]);
+  useEffect(()=>{if(!polar&&view!=='Imaging'&&target)writePreference('astroapp.capture.target',target)},[target,polar,view]);
+  useEffect(()=>{if(camera)writePreference('astroapp.capture.camera',camera)},[camera]);
   const [crosshair, setCrosshair] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [selection, setSelection] = useState<Image | null>(null);
@@ -387,6 +401,8 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
   const selectedCamera=cameras.find(device=>String(device.DeviceNumber)===camera);
   const deviceName=selectedCamera?.DeviceName;
   const tethered=!!selectedCamera?.DSLR;
+  const canSetTemperature=selectedCamera?.CanSetTemperature===true;
+  const canSwitchCooler=selectedCamera?.CanSwitchCooler===true;
   const [iso,setIso]=useState<number[]>([]);
   useEffect(()=>{
     setIso([]);
@@ -400,7 +416,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
     [item.model,item.properties.driver_model,item.manufacturer+' '+item.model].some(value=>value&&cameraKey(value)===cameraKey(deviceName)));
   const savedSettings=rig.deviceSettings?.[camera];
   const defaultBinning=typeof savedSettings?.binx==='number'&&savedSettings.binx===savedSettings.biny?String(savedSettings.binx):'1';
-  const defaultTemperature=savedSettings?.cooleron===true&&typeof savedSettings.setpoint==='number'?String(savedSettings.setpoint):'';
+  const defaultTemperature=canSetTemperature&&savedSettings?.cooleron===true&&typeof savedSettings.setpoint==='number'?String(savedSettings.setpoint):'';
   const defaultGain=tethered?'':cameraEntry&&typeof cameraEntry.properties.gain==='number'?String(cameraEntry.properties.gain):typeof savedSettings?.gain==='number'?String(savedSettings.gain):'0';
   const defaultOffset=typeof savedSettings?.offset==='number'?String(savedSettings.offset):cameraEntry&&typeof cameraEntry.properties.offset==='number'?String(cameraEntry.properties.offset):'';
   useEffect(()=>{
@@ -476,7 +492,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
         {editing ? <form onSubmit={event => {
           event.preventDefault();
           void act(async () => {
-            if((planning||view==='AutoRun')&&preTasks.guide&&(!rig.slots.guide||!rig.slots.mount)){
+            if((planning||view==='AutoRun')&&startGuiding&&(!rig.slots.guide||!rig.slots.mount)){
               alert('Guiding is not configured for this plan. Assign a guide camera in Profile management.');
               throw new Error('Assign a guide camera before starting the plan.');
             }
@@ -485,24 +501,24 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
               ? acquisitionRefocus(view==='Imaging',+camera,rig.slots.eaf):null;
             const plan={
             refocus,filterwheel:wheel?.DeviceNumber??null,
-            ...((polar||planning)?{mount:mountRequest(mount)}:{}),
+            ...((polar||planning)?{mount:{...mountRequest(mount),solve_focal_mm:planning?framing?.focalLength:undefined}}:{}),
             ...(polar?{polar:{degrees:+rotationStep,direction:+rotationDirection}}:{}),
-            ...(planning?{pointings:framing?.panels.map(({ra,dec})=>({ra,dec})),after_completion:afterCompletion,workspace:'planner',
-              pre_tasks:{guide_camera:preTasks.guide?+rig.slots.guide:null,cooler_on:!tethered&&preTasks.cooler_on,center:preTasks.center,guide_profile:preTasks.guide?Number(localStorage.getItem('astroapp.guide.profile'))||null:null},
+            ...(planning?{pointings:framing?.panels.map(({ra,dec})=>({ra,dec})),after_completion:{...afterCompletion,cooler_off:canSwitchCooler&&afterCompletion.cooler_off},workspace:'planner',
+              pre_tasks:{guide_camera:startGuiding?+rig.slots.guide:null,cooler_on:canSwitchCooler&&preTasks.cooler_on,center:preTasks.center,guide_profile:startGuiding?rig.guidingProfile??(Number(localStorage.getItem('astroapp.guide.profile'))||null):null},
               meridian_flip:flipEnabled?{...flip,minutes_after:+flip.minutes_after,max_minutes_after:+flip.max_minutes_after,
                 pause_before:+flip.pause_before,settle_seconds:+flip.settle_seconds}:null}: {}),
-            ...(view==='AutoRun'?{workspace:'autorun',pre_tasks:{guide_camera:preTasks.guide?+rig.slots.guide:null,
-              guide_mount:preTasks.guide?+rig.slots.mount:null,guide_profile:preTasks.guide?Number(localStorage.getItem('astroapp.guide.profile'))||null:null}}:{}),
-            telescope_id:rig.telescope??null,
+            ...(view==='AutoRun'?{workspace:'autorun',pre_tasks:{guide_camera:startGuiding?+rig.slots.guide:null,
+              guide_mount:startGuiding?+rig.slots.mount:null,guide_profile:startGuiding?rig.guidingProfile??(Number(localStorage.getItem('astroapp.guide.profile'))||null):null}}:{}),
+            telescope_id:rig.telescope??null,optical_multiplier:rig.opticalMultiplier??1,
             server_id: Number(server), camera: Number(camera), target:planning?framing!.target:view==='Imaging'?'Preview':view==='Exposure'?'Exposure measurement':target,
-            preview:['Imaging','Exposure'].includes(view),sky_angle:planning?framing!.rotation:null,
+            preview:['Imaging','Exposure'].includes(view),preview_loop:view==='Imaging'&&(event.nativeEvent as SubmitEvent).submitter?.getAttribute('value')==='loop',sky_angle:planning?framing!.rotation:null,
             rotator:rotatorFor(rig,camera)&&!polar?+rotatorFor(rig,camera):null,
             start: view!=='Imaging'&&start ? new Date(start).toISOString() : null,
             acknowledge_unmonitored_schedule: unmonitored,
             groups: groups.map(group => ({...group, filter_slot:group.filter_slot==null||group.filter_slot===''?null:+group.filter_slot, seconds: Number(group.seconds), count: view==='Imaging'?1:Number(group.count),
               gain: group.gain === '' || (tethered&&!iso.includes(+group.gain)) ? null : Number(group.gain), offset: tethered||group.offset === '' ? null : Number(group.offset),
               binning: tethered||group.binning === '' ? null : Number(group.binning),
-              temperature: tethered||group.temperature === '' ? null : Number(group.temperature),
+              temperature: !canSetTemperature||group.temperature === '' ? null : Number(group.temperature),
               delay: Number(group.delay)}))
             };
             if(view==='Exposure') {
@@ -511,11 +527,11 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
               setTestJob(result.id);
             } else if(parallel&&slotNumbers.length>1) {
               await api('/api/acquisition/parallel',json({plans:slotNumbers.map((number,index)=>({...plan,camera:number,refocus:index===0?plan.refocus:null,rotator:rotatorFor(rig,number)?+rotatorFor(rig,number):null,
-                groups:index===0?plan.groups:plan.groups.map(group=>({...group,gain:null,offset:null,temperature:view==='Calibration Frames'?group.temperature:null}))}))}));
+                groups:index===0?plan.groups:plan.groups.map(group=>({...group,gain:null,offset:null,temperature:view==='Calibration Frames'&&cameras.some(device=>device.DeviceNumber===number&&device.CanSetTemperature)?group.temperature:null}))}))}));
             } else {
               try{await api('/api/acquisition',json(plan))}
               catch(error){
-                if(planning&&preTasks.guide&&String(error).includes('Guiding'))alert(error instanceof Error?error.message:String(error));
+                if(planning&&startGuiding&&String(error).includes('Guiding'))alert(error instanceof Error?error.message:String(error));
                 throw error;
               }
             }
@@ -553,7 +569,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
                 ['gain','Gain','0','1'],['offset','Offset','0','1'],['binning','Binning (full-frame)','1','1'],
                 ['temperature','Cooling setpoint (°C)','-15','any'],
                 ...(view==='Imaging'?[]:[['delay','Delay between exposures (seconds)','0','any'] as const])] as const)
-                .filter(([key])=>!tethered||!['offset','binning','temperature','gain'].includes(key))
+                .filter(([key])=>(key!=='temperature'||canSetTemperature)&&(!tethered||!['offset','binning','temperature','gain'].includes(key)))
                 .map(([key, label, min, step]) => <label key={key}>{label}<NumberInput min={min} max={key==='temperature'?30:key==='binning'?16:undefined} step={step} required={key === 'seconds' || key === 'count'} value={group[key]} onChange={e => assign(key,e.target.value)}/></label>)}
               {tethered&&iso.length>0&&<label>ISO<select value={iso.includes(+group.gain)?group.gain:''} onChange={e=>assign('gain',e.target.value)}>
                 <option value="">Current ISO</option>{iso.map(value=><option key={value}>{value}</option>)}
@@ -575,18 +591,19 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
             setError('');
           }}><option value="">Select a reference frame</option>{images.filter(item=>['Light','Flat'].includes(String(item.metadata.IMAGETYP))).map(item=>
             <option key={item.job_id+'/'+item.sequence} value={item.job_id+'/'+item.sequence}>{item.metadata.OBJECT} · {item.metadata.IMAGETYP} · {item.metadata.EXPTIME} s · {item.metadata['DATE-OBS']}</option>)}</select></label>}
-          {grouped&&<GroupTable groups={groups} update={updateGroups} lightOnly={lightOnly} iso={tethered?iso:undefined} calibration={view==='Calibration Frames'} reference={reference} filters={filters}
+          {grouped&&<GroupTable groups={groups} update={updateGroups} lightOnly={lightOnly} iso={tethered?iso:undefined} canSetTemperature={canSetTemperature} calibration={view==='Calibration Frames'} reference={reference} filters={filters}
             template={{...newGroup(view==='Calibration Frames'?'Dark':'Light'),gain:defaultGain,offset:defaultOffset,binning:defaultBinning,temperature:defaultTemperature}}/>}
           {hasLegacyFrames&&<p role="status">AutoRun captures Light frames only. Edit or delete saved calibration groups before starting.</p>}
           {!polar&&!['Exposure','Offset','Imaging'].includes(view)&&<label>Optional start time (browser local time)<input type="datetime-local" value={start} onChange={e => setStart(e.target.value)}/></label>}
           {start && view!=='Imaging' && !planning && <label className="check"><input type="checkbox" required checked={unmonitored} onChange={e=>setUnmonitored(e.target.checked)}/>I understand this scheduled acquisition has no automatic weather protection.</label>}
           {(planning||view==='AutoRun')&&<fieldset className="rig-device completion-tasks planner-card" disabled={pending||!canOperate}>
             <legend>{planning?'Pre-tasks':'Guiding'}</legend>
-            {([['guide','Start guiding'],['cooler_on','Turn on cooler'],['center','GoTo and center object']] as const).filter(([key])=>(planning||key==='guide')&&(!tethered||key!=='cooler_on')).map(([key,label])=>
-              <label key={key} className="check"><input type="checkbox" checked={preTasks[key]}
+            {([['guide','Start guiding'],['cooler_on','Turn on cooler'],['center','GoTo and center object']] as const).filter(([key])=>(planning||key==='guide')&&(canSwitchCooler||key!=='cooler_on')).map(([key,label])=>
+              <label key={key} className="check"><input type="checkbox" checked={key==='guide'?startGuiding:preTasks[key]} disabled={key==='guide'&&rig.guidingDisabled}
                 onChange={e=>setPreTasks(current=>({...current,[key]:e.target.checked}))}/>{label}</label>)}
-            {preTasks.guide&&<small className="muted">Dither settings come from the guiding profile.</small>}
-            {view==='AutoRun'&&rig.side&&<small className="muted">Side by Side synchronizes dithering automatically when it is enabled in the guiding profile. All cameras finish their current exposure before one shared dither.</small>}
+            {startGuiding&&<small className="muted">Dither settings come from the guiding profile.</small>}
+            {rig.guidingDisabled&&<small className="muted">Guiding is off because the profile’s guide scope is set to None.</small>}
+            {view==='AutoRun'&&rig.side&&!rig.guidingDisabled&&<small className="muted">Side by Side synchronizes dithering automatically when it is enabled in the guiding profile. All cameras finish their current exposure before one shared dither.</small>}
           </fieldset>}
           {planning&&<fieldset className="rig-device completion-tasks planner-card" disabled={pending||!canOperate}>
             <legend>Automated meridian flip</legend>
@@ -613,7 +630,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
               <option value="home">Send to Home</option>
               <option value="park">Park</option>
             </select></label>
-            {([['disconnect','Disconnect all equipment'],['cooler_off','Turn off camera cooler'],['shutdown','Shut down server']] as const).map(([key,label])=>
+            {([['disconnect','Disconnect all equipment'],['cooler_off','Turn off camera cooler'],['shutdown','Shut down server']] as const).filter(([key])=>key!=='cooler_off'||canSwitchCooler).map(([key,label])=>
               <label key={key} className="check"><input type="checkbox" checked={afterCompletion[key]}
                 disabled={key==='shutdown'&&!canShutdown}
                 onChange={e=>setAfterCompletion(current=>({...current,[key]:e.target.checked}))}/>{label}</label>)}
@@ -623,6 +640,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
           {planning&&<><button type="button" className="secondary" disabled={!canOperate||pending||!localStorage.getItem('astroapp.profile.id')} onClick={()=>void act(savePlanner)}>Save planner settings to profile</button>
             {plannerNotice&&<p role="status">{plannerNotice}</p>}</>}
           <button disabled={pending || hasLegacyFrames || (grouped&&!groups.length) || !deviceName || !canOperate || ((planning||polar)&&(!ready)) || (planning&&!framing)}>{view==='Imaging'?'Take preview':view==='Exposure'?'Capture and estimate':polar?'Start three-point alignment':start?'Schedule acquisition':planning?'Start now':'Start Acquisition'}</button>
+          {view==='Imaging'&&<button type="submit" value="loop" disabled={pending||!deviceName||!canOperate}>Loop preview</button>}
         </form> : jobs.length ? jobs.slice(0, 10).map(job => <div className="list-row" key={job.id}><span>{job.target} · {job.state.toLowerCase()} · {job.completed}/{job.total}</span>
           {canOperate&&removable.includes(job.state)&&<button className="danger" onClick={()=>{if(confirm('Remove this activity from history? Saved images are kept.'))void act(()=>api('/api/acquisition/'+job.id,{method:'DELETE'}))}}>Delete</button>}</div>) : <p>No acquisition history.</p>}
       </section>}
@@ -631,7 +649,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
           {slotNumbers.map((number,index)=>{
             const latest=visible.find(item=>item.camera===number&&item.server_id===+server);
             return <button className="secondary" key={number} aria-pressed={previewCamera===number} onClick={()=>setExpanded(expanded===number?null:number)}>
-              {cameras.find(d=>d.DeviceNumber===number)?cameraName(rig,cameras.find(d=>d.DeviceNumber===number)!):'Main camera '+(index+1)}{latest?.preview_ready&&<img className={latest.metadata.FLIPVIEW?'flipped-exposure':undefined} src={imagePath(latest)+'/jpeg'} alt={`Main camera ${index+1}`}/>}
+              {cameras.find(d=>d.DeviceNumber===number)?cameraName(rig,cameras.find(d=>d.DeviceNumber===number)!):'Main camera '+(index+1)}{latest?.preview_ready&&<img className={latest.metadata.FLIPVIEW?'flipped-exposure':undefined} src={imagePath(latest)+'/jpeg?t='+latest.created_at} alt={`Main camera ${index+1}`}/>}
             </button>;
           })}
         </div>}
@@ -664,10 +682,10 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
             }}>Delete image</button>}
           </div>
           {image.preview_ready ? <div className={'image-preview'+(crosshair ? ' crosshair' : '')}><div>
-            <div className="preview-frame" style={{width:`${zoom*100}%`}}><img className={image.metadata.FLIPVIEW?'flipped-exposure':undefined} src={imagePath(image)+'/jpeg'} alt={`Exposure of ${image.metadata.OBJECT}`}/>
+            <div className="preview-frame" style={{width:`${zoom*100}%`}}><img className={image.metadata.FLIPVIEW?'flipped-exposure':undefined} src={imagePath(image)+'/jpeg?t='+image.created_at} alt={`Exposure of ${image.metadata.OBJECT}`}/>
             {crosshair&&<div className="alignment-reticle" aria-hidden="true"><i/><i/></div>}</div>
           </div></div> : <p>JPEG preview is not available yet.</p>}
-          {!summary&&image.preview_ready&&<AduHistogram key={imagePath(image)} api={api} path={imagePath(image)}/>}
+          {!summary&&image.preview_ready&&<AduHistogram key={imagePath(image)+image.created_at} api={api} path={imagePath(image)}/>}
           <details><summary>FITS metadata</summary>{Object.entries(image.metadata).map(([key,value]) => <div className="result" key={key}><span>{key}</span><span>{value}</span></div>)}</details>
           {image.quality&&<BackgroundEstimate key={imagePath(image)} api={api} job={image.job_id} sequence={image.sequence}/>}
           {image.quality&&<details><summary>Linear image quality</summary>{Object.entries(image.quality).map(([key,value])=><div className="result" key={key}><span>{key.replaceAll('_',' ')}</span><span>{value===null?'Unavailable':Number(value.toFixed(3))}</span></div>)}</details>}

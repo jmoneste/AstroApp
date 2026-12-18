@@ -101,11 +101,12 @@ def test_mosaic_plan_slews_solves_and_stores_each_panel(state_dir, monkeypatch):
                     "alignmentmode":2,"equatorialsystem":2,"sideofpier":0,"destinationsideofpier":0,
                     "rightascension":solution_ra/15,"declination":45}[member]
         return {"connected":True,"camerastate":0,"canabortexposure":True,"cfapattern":None,"exposuremin":.001,
-                "exposuremax":10,"numx":2,"numy":3,"maxadu":65535,"name":"Fixture Cam","imageready":True,
+                "exposuremax":10,"cansetccdtemperature":False,"canswitchcooler":False,"numx":2,"numy":3,"maxadu":65535,"name":"Fixture Cam","imageready":True,
                 "gain":0,"offset":0,"ccdtemperature":0,"binx":1,"biny":1,"pixelsizex":4,"pixelsizey":4}[member]
 
     async def fake_put(url,path,**parameters):
         nonlocal solution_ra
+        assert not path.endswith(("/setccdtemperature", "/cooleron"))
         if path.endswith("/slewtocoordinatesasync"):
             solution_ra = parameters["RightAscension"]*15
             events.append("slew")
@@ -135,7 +136,7 @@ def test_mosaic_plan_slews_solves_and_stores_each_panel(state_dir, monkeypatch):
         response=client.post("/api/acquisition",json={"server_id":server,"camera":0,"target":"Test mosaic",
             "mount":{"server_id":server,"number":0,"latitude":10,"longitude":-84,"elevation":0,
                      "minimum_altitude":20,"maximum_hour_angle":4,"clearance_confirmed":True,"solve_exposure":.05},
-            "pointings":[{"ra":30,"dec":45},{"ra":40,"dec":45}],"groups":[{"seconds":.1}]})
+            "pointings":[{"ra":30,"dec":45},{"ra":40,"dec":45}],"groups":[{"seconds":.1,"temperature":-10}],"pre_tasks":{"cooler_on":True}})
         assert response.status_code==201,response.text
         job=wait_for_job(client,response.json()["id"])
         assert job["state"]=="COMPLETED",job
@@ -143,6 +144,7 @@ def test_mosaic_plan_slews_solves_and_stores_each_panel(state_dir, monkeypatch):
         assert events==["slew","expose","solve","expose"]*2
         frames=client.get("/api/images?camera=fixturecam&target=mosaic").json()
         assert {frame["metadata"]["PANEL"] for frame in frames}=={1,2}
+        assert all("SET-TEMP" not in frame["metadata"] for frame in frames)
         assert client.get("/api/images/cameras").json()==["Fixture Cam"]
         assert client.get("/api/images?camera=other").json()==[]
 
@@ -165,8 +167,8 @@ def test_accessory_positions_are_bounded_and_verified(state_dir, monkeypatch):
         server=client.get("/api/servers").json()[0]["id"]
         focuser=f"/api/servers/{server}/devices/focuser/0/position"
         wheel=f"/api/servers/{server}/devices/filterwheel/0/position"
-        assert client.put(focuser,json={"position":200}).status_code==502
-        assert client.put(focuser,json={"position":125}).json()=={"position":125}
+        assert client.put(focuser,json={"position":200}).status_code==422
+        assert client.put(focuser,json={"position":125}).json()=={"position":125,"stopped":False}
         assert client.put(wheel,json={"position":2}).status_code==502
         assert client.put(wheel,json={"position":1}).json()=={"position":1}
         assert writes==["move","position"]
@@ -385,7 +387,7 @@ def test_parallel_cameras_prepare_before_any_trigger(state_dir, monkeypatch, gui
             pass
 
         monkeypatch.setattr(guiding, "guider", SimpleNamespace(alive=True, camera=4, ident=1, settle=settle, wait_for_tracking=wait_for_tracking,
-                                                              stop_capture=stop_capture))
+                                                              stop_capture=stop_capture,tracking_only=False))
     async def devices(url):
         return [{"DeviceType":"camera","DeviceNumber":n,"UniqueID":f"test-{n}"} for n in (1,2,3)]
 
@@ -503,7 +505,8 @@ def test_profile_connections_and_preview_do_not_archive(state_dir, monkeypatch):
         with connection() as db:
             db.execute("INSERT INTO indi_devices(id,name,kind) VALUES(2,'Fixture Mount','telescope')")
         assert client.post("/api/profiles/connect",json={"slots":{"main":1,"mount":2}}).json() == {
-            "errors":{"mount":"Fixture Mount is offline. Attach it and refresh local devices."}}
+            "errors":{"mount":"Fixture Mount is offline. Attach it and refresh local devices."},
+            "disconnected":{"mount":"Fixture Mount is offline. Attach it and refresh local devices."}}
         payload={"server_id":1,"camera":1,"target":"Fixture","groups":[{"seconds":.1}],"preview":True}
         response=client.post("/api/acquisition",json=payload)
         assert response.status_code == 201, response.text
@@ -750,7 +753,7 @@ def test_completion_tasks_order_and_cancel(monkeypatch, mount_action):
         pass
 
     async def read(member, **kwargs):
-        return member in {"connected", "canpark", "cansetccdtemperature"}
+        return member in {"connected", "canpark", "canswitchcooler"}
 
     async def move(url, path, **kwargs):
         assert path.endswith("/gohome")
@@ -1351,7 +1354,8 @@ def test_profile_only_connects_saved_slots_and_names_offline_devices(state_dir, 
             }))).lastrowid
         response = client.post("/api/profiles/connect", json={"profile_id": ident, "slots": {"eaf": 2}, "discover_all": True})
         assert response.status_code == 200
-        assert response.json() == {"errors": {"mount": "Offline mount is offline. Attach it and refresh local devices."}}
+        expected = {"mount": "Offline mount is offline. Attach it and refresh local devices."}
+        assert response.json() == {"errors": expected, "disconnected": expected}
         assert requested == [{1, 3}]
         assert writes == ["/devices/camera/1/connected"]
 
@@ -1420,3 +1424,143 @@ def test_device_profile_save_links_guide_scope_without_replacing_site_or_planner
         assert saved["planner"] == plan and saved["location"]["longitude"] == -84
         assert saved["centering"]["filters"]["1"]["gain"] == 180
         assert client.get("/api/guiding").json()["profiles"][0]["focal_length"] == 240
+
+
+def test_manual_focuser_can_stop_during_video(state_dir, monkeypatch):
+    import asyncio
+    from astroapp import acquisition
+
+    async def run(server):
+        moving = False
+        position = 100
+        started = asyncio.Event()
+
+        async def get(url, path):
+            return {"connected": True, "absolute": True, "ismoving": moving, "position": position,
+                    "maxstep": 1000, "maxincrement": 1000}[path.rsplit("/", 1)[1]]
+
+        async def put(url, path, **values):
+            nonlocal moving, position
+            if path.endswith("/move"):
+                assert values["Position"] == 500
+                moving = True
+                started.set()
+            else:
+                assert path.endswith("/halt")
+                moving = False
+                position = 180
+
+        monkeypatch.setattr(local_indi, "get", get)
+        monkeypatch.setattr(local_indi, "put", put)
+        monkeypatch.setattr(acquisition.coordinator, "controls", asyncio.Lock())
+        monkeypatch.setattr(acquisition.coordinator, "video_cameras", {(local_indi.URL, 1)})
+        task = asyncio.create_task(acquisition.manual_focuser_position(
+            local_indi.URL, "/devices/focuser/7/", 500.))
+        await asyncio.wait_for(started.wait(), 2)
+        assert await acquisition.stop_manual_focuser(server, 7) == {"requested": True}
+        assert await asyncio.wait_for(task, 2) == {"position": 180, "stopped": True}
+
+    with TestClient(app) as client:
+        authenticate(client)
+        server = client.get("/api/servers").json()[0]["id"]
+    asyncio.run(run(server))
+
+
+@pytest.mark.parametrize("action", ["copy", "move"])
+def test_usb_transfer_cancels_before_publishing_partial_file(state_dir, monkeypatch, action):
+    from threading import Event
+    from astroapp import acquisition, capture_files
+
+    source, usb = state_dir / "images", state_dir / "usb"
+    source.mkdir()
+    usb.mkdir()
+    for name in ("a.ser", "b.ser"):
+        (source / name).write_bytes(b"capture")
+    monkeypatch.setattr(acquisition, "mounted_storage",
+                        lambda: [{"id": "usb", "path": str(usb), "usb": True}])
+    staged, release = Event(), Event()
+    real_fsync = capture_files.os.fsync
+
+    def pause_second_file(fd):
+        if (usb / "a.ser").exists() and acquisition.usb_transfer["moved"] == 1:
+            staged.set()
+            assert release.wait(3)
+        real_fsync(fd)
+
+    monkeypatch.setattr(capture_files.os, "fsync", pause_second_file)
+    with TestClient(app) as client:
+        authenticate(client)
+        endpoint = "/api/acquisition/usb-export"
+        assert client.post("/api/acquisition/files", json={
+            "action": action, "paths": ["b.ser", "a.ser"], "root": str(source), "mount_id": "usb"
+        }).is_success
+        try:
+            assert staged.wait(3)
+            assert client.post(endpoint + "/cancel").json()["state"] == "cancelling"
+            assert client.post("/api/acquisition/usb-eject", json={"mount_id": "usb"}).status_code == 409
+        finally:
+            release.set()
+        for _ in range(60):
+            result = client.get(endpoint).json()
+            if result["state"] == "cancelled":
+                break
+            time.sleep(.02)
+        assert result["state"] == "cancelled"
+        assert result["moved"] == 1
+        assert sorted(path.name for path in usb.iterdir()) == ["a.ser"]
+        assert (usb / "a.ser").read_bytes() == b"capture"
+        assert (source / "b.ser").read_bytes() == b"capture"
+        assert (source / "a.ser").exists() == (action == "copy")
+
+
+def test_none_guide_scope_skips_saved_guide_camera(state_dir, monkeypatch):
+    async def discover(url, *, only=None):
+        assert only == set()
+        return []
+
+    monkeypatch.setattr(local_indi, "refresh_devices", discover)
+    with TestClient(app) as client:
+        authenticate(client)
+        result = client.post("/api/profiles", json={
+            "name": "Unguided", "slots": {"guide": 31}, "guiding_disabled": True,
+            "location": {"latitude": 10, "longitude": -84}, "minimum_altitude": 25,
+        })
+        assert result.status_code == 201
+        saved = client.get("/api/profiles").json()[0]
+        assert saved["guiding_disabled"] is True and saved["guide_scope_id"] is None
+        assert saved["slots"] == {"guide": 31}
+        response = client.post("/api/profiles/connect", json={"profile_id": saved["id"], "slots": {"efw": 32}})
+        assert response.json() == {"errors": {}, "disconnected": {}}
+
+
+def test_active_profile_and_preferences_are_server_owned(state_dir, monkeypatch):
+    from astroapp import focus
+    async def devices(url):
+        return []
+    monkeypatch.setattr(local_indi, "present_devices", devices)
+    with TestClient(app) as client:
+        authenticate(client)
+        with connection() as db:
+            telescope = db.execute("INSERT INTO equipment(category,model) VALUES('Telescope','Test telescope')").lastrowid
+            scope = db.execute("INSERT INTO equipment(category,model) VALUES('Guide scope','Test guide scope')").lastrowid
+        payload = {"name":"Shared","slots":{"main":1,"eaf":2},"location":{"latitude":10,"longitude":-84},
+                   "minimum_altitude":25,"telescope_id":telescope,"guide_scope_id":scope,"optical_multiplier":.7}
+        result = client.post("/api/profiles",json=payload)
+        assert result.status_code == 201, result.text
+        ident = result.json()["id"]
+        assert client.put("/api/profiles/active",json={"ident":ident}).is_success
+        path = f"/api/profiles/{ident}/preferences"
+        assert client.put(path,json={"astroapp.focus.settings":json.dumps({"step":40,"backlash":0}),
+                                     "astroapp.exposure-groups.AutoRun":"[]"}).is_success
+        monkeypatch.setattr(focus.run,"state",{"state":"Completed","action":"backlash","camera":1,"focuser":2,
+                                              "backlash_result":{"recommended":44}})
+        assert client.post(f"/api/focus/apply-backlash/{ident}").json()["backlash"] == 44
+        assert client.put(f"/api/profiles/{ident}/devices",json={**payload,"optical_multiplier":.8}).is_success
+        # Independent browser session retrieves the same configuration from the server.
+        client.cookies.clear()
+        assert client.post("/api/login",json={"password":"integration-test-password"}).is_success
+        loaded = client.get("/api/profiles/active").json()
+        assert loaded["id"] == ident
+        assert loaded["guide_scope_id"] == scope and loaded["optical_multiplier"] == .8
+        assert json.loads(loaded["preferences"]["astroapp.focus.settings"]) == {"step":40,"backlash":44}
+        assert loaded["preferences"]["astroapp.exposure-groups.AutoRun"] == "[]"

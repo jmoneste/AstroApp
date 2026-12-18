@@ -12,6 +12,8 @@ Pending frames are complete only after the FITS has been stored. **Delete all fi
 
 ## Profile management
 
+Saved profiles and their active selection are stored on the mini PC. Opening AstroApp in a different browser restores the active profile, including device assignments, optics and saved workflow preferences. Use **Save to profile** after changing rig equipment, reducer or guide scope.
+
 1. Attach and power your equipment. Expand **Driver connection and diagnostics** and select **Refresh local devices**. The list should contain physically detected equipment. **Read state** shows the current driver readings.
 2. For a generic USB serial adapter, open **Identify a USB serial device**, select the matching driver and attached port, and set the baud rate only if your controller requires a specific value. **Verify and connect** runs the driver handshake. Keep generic adapters in their verified USB sockets.
 3. Assign equipment under its device submenu. Select **Telescope or lens** and **Guide scope** from the Equipment Database. The telescope supplies focal length for framing. The guide scope supplies focal length to the guiding profile. Select an OAG from the same dropdown to use the main telescope or lens focal length automatically.
@@ -69,10 +71,10 @@ AstroApp uses the wheel's actual slot at the time of a centering exposure and re
 2. Under **Guiding profile**, choose a saved calibration profile for this mount and camera, or enter a name for a new one. The selected guide scope supplies the focal length. Verify focal length, guide exposure, gain and binning against the actual optics.
 3. Set **RA and Dec aggressiveness** to control the fraction of measured error corrected. **Max RA/Dec correction** limits each guiding pulse in milliseconds. **Dec mode** lets corrections run in both directions, one direction, or neither. **Stability tolerance**, **duration** and **timeout** determine when guiding is settled.
 4. Enable **Reuse compatible calibration automatically** to reuse matching camera, mount and geometry data. **Use guide dark library** subtracts a matching master dark where one is available. Build that library in Guiding.
-5. Under **Dither**, enable light-frame dithering and set distance in guide pixels, cadence in light frames, optional RA only, stability in arcseconds, settle time and timeout. The acquisition waits for all Side by Side cameras before one shared dither.
+5. Under **Dither**, select **Continue** or **Halt** for settle timeouts, then enable light-frame dithering and set distance in guide pixels, cadence in light frames, optional RA only, stability in arcseconds, settle time and timeout. The acquisition waits for all Side by Side cameras before one shared dither.
 6. Press **Save to profile**. In the Guiding workspace, check calibration and tracking before relying on this profile in a plan.
 
-For directional Dec guiding, AstroApp limits dithers to RA. When a dither times out, acquisition can continue if guide stars are still tracked. Loss of tracking can stop the acquisition.
+For directional Dec guiding, AstroApp limits dithers to RA. When a dither times out, acquisition can continue if guide stars are still tracked. If all guide stars disappear, acquisition continues with mount tracking only. Guiding resumes automatically when stars return. After 60 minutes without visible stars, acquisition stops and the mount goes home.
 
 ## Powerbox
 
@@ -100,6 +102,15 @@ Preview keeps a temporary frame. Use Autorun, Session Planner or Calibration Fra
 4. For **Autofocus**, begin near focus. **Autofocus step size** is the distance between samples. **Initial offset** multiplies that step to choose the first position away from the starting point. **Backlash** specifies extra motor steps to take up slack on a direction reversal. Check that the focuser has enough remaining travel. Set an exposure with usable stars, start autofocus, check the focus curve and review the verification result.
 5. Where automatic refocus is offered in acquisition settings, enable only the desired triggers and set their intervals, temperature thresholds, or image-quality thresholds. A filter offset is a change in focuser steps between filters.
 
+## EAF Backlash Calculator
+
+1. Connect a main imaging camera and absolute-position EAF, then select a saved profile. Point at a star field and bring the telescope to rough focus.
+2. Open **Tools → EAF Backlash Calculator**. The exposure, step size and initial offset are shared with autofocus. Use a step size that produces a measurable HFD change on either side of focus.
+3. Press **Start EAF B/S calculation**. AstroApp takes short exposures while moving the focuser through both directions, fits two HFD curves and estimates lost motion in motor steps. The routine checks the available travel before moving and rejects poor fits.
+4. Review the two curves, measured backlash and recommended overshoot. Press **Apply to autofocus and save profile** to store the recommendation. Manual autofocus and scheduled automatic refocus use that compensation.
+5. If the sweep fails to bracket focus, adjust the step size or initial offset and retry. Stop interrupts the measurement and attempts to restore the starting position.
+
+
 ## Target Visibility
 
 1. Verify the site, date and local start time. Enter coordinates manually or acquire the location. Set the minimum altitude for the intended session.
@@ -111,6 +122,8 @@ Preview keeps a temporary frame. Use Autorun, Session Planner or Calibration Fra
 Frame fill compares the target's catalog dimensions to your field of view. It is an estimate. Check the actual composition in Framing and Mosaic.
 
 ## Framing and Mosaic
+
+Enable **Reframe** to drag the survey image and change the pointing center. Leave it unchecked to scroll normally. **Get camera angle** remains available in either state.
 
 1. Search for a target or accept one from Target Visibility or Plate Solving. Verify RA and Dec in ICRS degrees. Select the telescope, camera and reducer or Barlow. AstroApp can select the connected imaging camera, and the camera dropdown lets you compare a different sensor.
 2. Choose the offline N.I.N.A. cache or online DSS. The horizontal and vertical field sizes set the footprint. **Camera angle** is measured east of north. Drag the footprint to change the center.
@@ -159,6 +172,7 @@ Manual coordinates provide a position. Comet-rate compensation needs a motion es
 3. Use **Slew and calibrate** after confirming clearance. **Use current side of pier** asks the assistant to target the equator near the meridian on that side. The read-only calibration step uses guide-camera pixel scale and the mount's reported shared pulse-guide rate. AstroApp measures RA and Dec and saves a valid calibration to the guide profile.
 4. Start guiding. Check RA and Dec error traces, total RMS, correction bars and star measurements. Change the graph window to inspect longer or shorter intervals. Pause or stop guiding with the corresponding control.
 5. Use **Dither now** between exposures, or use the guide profile's dither settings for automated acquisition. Capture a covered guide dark library if needed and download the session CSV to review the time series.
+6. Under **Guiding logs**, select a recorded session to inspect RA and DEC errors, RMS, lost-star counts and recovery events. Download a PHD2-compatible guide log for external analysis in PHD2 Log Viewer.
 
 ## Calibration Frames
 
@@ -255,7 +269,7 @@ Use Video Capture for short, continuously streamed exposures of the planets, Moo
 1. Open **Video Capture → Planetary**. AstroApp requests sidereal tracking on the connected mount. Confirm the reported rate in the status line.
 2. Select Mercury, Venus, Mars, Jupiter, Saturn, Uranus, or Neptune. **GoTo** uses the current time and observing site to calculate its apparent position. The same targets are accessible from the Solar system selector in **GoTo**.
 3. Start at **Native (Full Sensor)** so the target is easier to find. Start video preview and adjust exposure and gain until the disk is visible with a dark background and minimal clipping. The exposure field is in milliseconds. Leave gain blank to use the camera's current gain.
-4. Use **GoTo and center** with a connected mount, the effective focal length, and the camera orientation. The tracker isolates the resolved disk from background noise. If the planet is too faint or cloud obscures it, restore a visible image before trying again.
+4. Use **GoTo and center** with a connected mount and the effective focal length. The app measures image orientation and mirroring using short east and north mount moves. The tracker isolates the resolved disk from background noise. If the planet is too faint or cloud obscures it, restore a visible image before trying again.
 
 ### Lunar
 
@@ -275,7 +289,7 @@ Use Video Capture for short, continuously streamed exposures of the planets, Moo
 
 1. **Native** reads the full sensor. The presets center a fixed crop, subject to sensor geometry and the driver's alignment limits. **Custom** uses pixel coordinates measured from the upper-left of the full sensor. Enter X, Y, width and height, or draw a rectangle on a live preview. A drawn ROI applies on the next start.
 2. Fixed crops request camera subframing. **Center & Track within ROI** keeps the camera on full sensor readout and moves the output crop within it. This maintains constant recorded dimensions and Bayer parity. It requires enough margin to follow the target and uses full-sensor bandwidth. When the target is lost, the output crop holds its last position.
-3. The top edge angle is the camera's sky position angle east of north. At zero, north is up and east is right unless **Image east is left at 0°** is checked. Enter the effective focal length in mm. **Centering tolerance** is in sensor pixels. Corrections are bounded, and an ambiguous frame or a mount error ends visual centering. Use **Abort slew** for an active pointing operation.
-4. Stop preview and choose **Record SER**. Select 8-bit or 16-bit where supported. Set a duration or leave it blank to stop manually. AstroApp records the raw stream and serves a separate JPEG preview. The rate depends on camera settings, driver stream limits, USB, ROI, and storage. The display shows skipped frames when processing cannot keep up.
+3. Enter the effective focal length in mm. **Center current field** refines the field already in view. Manual arrow inversion has no effect on GoTo coordinates or visual centering. **Centering tolerance** is in sensor pixels. Corrections are bounded, and an ambiguous frame or a mount error ends visual centering. Use **Abort slew** for an active pointing operation.
+4. Stop preview and choose **Record SER**. Video uses 16-bit raw capture. Set a duration or leave it blank to stop manually. AstroApp records the raw stream and serves a separate JPEG preview. The rate depends on camera settings, driver stream limits, USB, ROI, and storage. The display shows skipped frames when processing cannot keep up.
 5. **Stop video** closes the recording. Download the latest SER from the workspace or retrieve it from `Video/<UTC date>/<target>/` under the configured capture root. A recording continues on the mini PC when the browser disconnects. **Cancel acquisitions** also requests video stop.
-6. If no raw preview appears, check whether the driver exposes INDI video streaming and the requested pixel depth. A video job reserves the camera and mount resources, so stop it before starting DSO acquisition or changing tracking modes.
+6. If no raw preview appears, check whether the driver exposes INDI video streaming and the requested pixel depth. Video reserves its camera. Use the floating **Mount controls** during preview or video. With video idle, Planetary and Lunar **GoTo and center** first try five-second exposures and a local Astrometry.net solve. When stars cannot be solved, they use visual centering. Solar mode uses visual centering. A workflow that already controls the mount, such as guiding or automated pointing, must finish before manual mount movement. Some cameras cannot stream at native resolution over their current connection. Preview tries full-resolution snapshots and then a smaller stream, reporting the actual dimensions.

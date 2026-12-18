@@ -33,6 +33,10 @@ echo "Installing AstroApp on ${PRETTY_NAME:-Ubuntu} ($(dpkg --print-architecture
 apt-get install -y ca-certificates openssl acl sudo python3 python3-venv pkg-config nginx curl sqlite3 iproute2 usbutils ntfs-3g rsync astrometry.net \
     astrometry-data-tycho2-07 astrometry-data-tycho2-08 astrometry-data-tycho2-09 astrometry-data-tycho2-10-19 "${packages[@]}"
 
+if [[ "${ASTROAPP_INSTALL_NARROW_INDEXES:-0}" == 1 ]]; then
+    bash ./install-narrow-indexes.sh
+fi
+
 if [[ "${ASTROAPP_INSTALL_GPS:-0}" == 1 ]]; then
     apt-get install -y gpsd gpsd-clients
 fi
@@ -66,7 +70,7 @@ chmod 0755 "$stage"
 install -d "$stage/frontend"
 rsync -a --exclude __pycache__ server migrations packaging catalogs "$stage/"
 rsync -a --exclude node_modules --exclude dist --exclude '*.tsbuildinfo' frontend/ "$stage/frontend/"
-install -m 0755 install.sh install-drivers.sh configure-storage.sh update.sh uninstall.sh backup.sh restore.sh diagnostics.sh "$stage/"
+install -m 0755 install.sh install-drivers.sh install-narrow-indexes.sh configure-storage.sh update.sh uninstall.sh backup.sh restore.sh diagnostics.sh "$stage/"
 . "$stage/packaging/python-env.sh"
 create_astroapp_venv "$stage"
 "$stage/venv/bin/python" -m pip install --only-binary=:all: --requirement "$stage/server/requirements.lock"

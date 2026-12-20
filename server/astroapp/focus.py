@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from . import diagnostic_trace
 from . import acquisition, guiding, local_indi
 from .guide_measurements import guide_stars
-from .images import jpeg_preview, bayer_at_origin
+from .images import jpeg_preview, bayer_at_origin, preview_white_balance_enabled
 from .security import require_session
 
 router = APIRouter(prefix="/api/focus", dependencies=[Depends(require_session)])
@@ -209,7 +209,8 @@ async def execute(command,camera,focuser,origin,geometry,session=None):
             stamp=pixels[max(0,y-22):y+23,max(0,x-22):x+23]
             focus_run.star_image=await asyncio.to_thread(jpeg_preview,stamp,max_width=64,max_height=64,max_adu=maximum)
         if interactive:
-            focus_run.image=await asyncio.to_thread(jpeg_preview,pixels,max_width=1400,max_height=1000,bayer=bayer,max_adu=maximum)
+            focus_run.image=await asyncio.to_thread(jpeg_preview,pixels,max_width=1400,max_height=1000,bayer=bayer,max_adu=maximum,
+                                                       white_balance=bool(bayer or pixels.ndim==3) and preview_white_balance_enabled(command.camera))
         update(star=star,frame=time.time(),width=width,height=height)
         if strict and not star:
             raise ValueError("No usable unsaturated star was found. Focus roughly or adjust exposure and try again.")

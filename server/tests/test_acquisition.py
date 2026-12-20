@@ -1564,3 +1564,64 @@ def test_active_profile_and_preferences_are_server_owned(state_dir, monkeypatch)
         assert loaded["guide_scope_id"] == scope and loaded["optical_multiplier"] == .8
         assert json.loads(loaded["preferences"]["astroapp.focus.settings"]) == {"step":40,"backlash":44}
         assert loaded["preferences"]["astroapp.exposure-groups.AutoRun"] == "[]"
+
+
+def test_relative_focuser_step_uses_actual_position_and_second_press_stops(state_dir,monkeypatch):
+    import asyncio
+    from astroapp import acquisition
+    async def exercise():
+        position,moving=320,False
+        started=asyncio.Event()
+        async def read(url,path):
+            return {"connected":True,"absolute":True,"position":position,"ismoving":moving,
+                    "maxstep":1000,"maxincrement":100}[path.rsplit("/",1)[1]]
+        async def write(url,path,**params):
+            nonlocal position,moving
+            if path.endswith("/move"):
+                assert params["Position"]==370
+                moving=True
+                started.set()
+            elif path.endswith("/halt"):
+                moving=False
+                position=335
+        monkeypatch.setattr(local_indi,"get",read)
+        monkeypatch.setattr(local_indi,"put",write)
+        monkeypatch.setattr(acquisition,"coordinator",acquisition.Coordinator())
+        base="/devices/focuser/7/"
+        task=asyncio.create_task(acquisition.manual_focuser_position(local_indi.URL,base,None,delta=50))
+        await asyncio.wait_for(started.wait(),2)
+        stopped=await acquisition.manual_focuser_position(local_indi.URL,base,None,delta=-50)
+        assert stopped=={"position":335,"stopped":True}
+        assert await asyncio.wait_for(task,2)==stopped
+    asyncio.run(exercise())
+
+
+def test_profile_mount_clock_matches_sync_timestamp():
+    from datetime import datetime
+    from astroapp.acquisition import profile_mount_clock
+    manual = datetime(2026,7,1,12,0)
+    assert profile_mount_clock("America/New_York",manual,True)["utc"] == "2026-07-01T16:00:00+00:00"
+    assert profile_mount_clock("America/New_York",manual,False)["utc"] == "2026-07-01T17:00:00+00:00"
+    assert profile_mount_clock("America/Costa_Rica",manual,False)["local"] == "2026-07-01T12:00:00-06:00"
+
+
+def test_meridian_queue_phases_and_completed_history(state_dir,monkeypatch):
+    from astroapp import acquisition
+
+    with TestClient(app) as client:
+        authenticate(client)
+        with connection() as db:
+            db.execute("INSERT INTO acquisition_jobs VALUES('flip-test',1,0,'fixture','Target',?,0,'COMPLETED',NULL,NULL,0)",
+                       (json.dumps({"groups":[{"count":1}]}),))
+        def current():
+            return next(j for j in client.get("/api/acquisition").json() if j["id"]=="flip-test")["meridian"]
+        monkeypatch.setitem(acquisition.meridian_progress,"flip-test",{"phase":"countdown","due":1000})
+        assert current()=={"phase":"countdown","due":1000}
+        monkeypatch.setitem(acquisition.meridian_progress,"flip-test",{"phase":"waiting","started_at":900,"due":1000})
+        assert current()["started_at"]==900
+        monkeypatch.setitem(acquisition.meridian_progress,"flip-test",{"phase":"flipping"})
+        assert current()["phase"]=="flipping"
+        with connection() as db:
+            db.execute("INSERT INTO acquisition_meridian_flips VALUES('flip-test',1,1100)")
+        acquisition.meridian_progress.pop("flip-test")
+        assert current()=={"phase":"completed","completed_at":1100}

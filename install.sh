@@ -50,6 +50,23 @@ set -a
 . /etc/astroapp/astroapp.env
 set +a
 install -d -m 0750 -o astroapp -g astroapp "$ASTROAPP_DATA" "$(dirname "$ASTROAPP_DB")" "$ASTROAPP_PREVIEWS"
+# Use the official fixed JPL DE440s kernel for precise offline planetary pointing.
+ephemeris_file=${ASTROAPP_EPHEMERIS_FILE:-"$ASTROAPP_DATA/ephemeris/de440s.bsp"}
+ephemeris_sha=c1c7feeab882263fc493a9d5a5b2ddd71b54826cdf65d8d17a76126b260a49f2
+if ! printf '%s  %s\n' "$ephemeris_sha" "$ephemeris_file" | sha256sum -c --status 2>/dev/null; then
+    install -d -m 0755 "$(dirname "$ephemeris_file")"
+    ephemeris_part=$(mktemp "$ephemeris_file.part.XXXXXX")
+    if ! curl --fail --silent --show-error --location --retry 3 --connect-timeout 15 --max-time 300 \
+        https://ssd.jpl.nasa.gov/ftp/eph/planets/bsp/de440s.bsp -o "$ephemeris_part" ||
+       ! printf '%s  %s\n' "$ephemeris_sha" "$ephemeris_part" | sha256sum -c --status; then
+        rm -f "$ephemeris_part"
+        echo "Could not install the verified JPL planetary ephemeris." >&2
+        exit 1
+    fi
+    chmod 0644 "$ephemeris_part"
+    mv -f "$ephemeris_part" "$ephemeris_file"
+fi
+
 getent group astroimages >/dev/null || groupadd --system astroimages
 usermod -aG astroimages astroapp
 if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != root ]]; then

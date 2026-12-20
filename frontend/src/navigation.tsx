@@ -1,4 +1,4 @@
-export const names:Record<string,string>={'Devices':'Profile management','Imaging':'Preview','AutoRun':'Autorun','Offset':'Offset Calculator','Guidescope':'Guidescope Suitability','Exposure':'Exposure Calculator','System Diagnostics':'Diagnostics'};
+export const names:Record<string,string>={'Devices':'Profile management','Imaging':'Preview','AutoRun':'Quick Run','Offset':'Offset Calculator','Guidescope':'Guidescope Suitability','Exposure':'Exposure Calculator','System Diagnostics':'Diagnostics'};
 export const deviceMenus={main:'Main camera',mount:'Mount',eaf:'EAF',caa:'CAA',efw:'EFW',guide:'Guide Camera',power:'Powerbox'} as const;
 export type DeviceMenu=keyof typeof deviceMenus;
 for(const [key,name] of Object.entries(deviceMenus))names['device-'+key]=name;

@@ -22,6 +22,7 @@ def test_meridian_window_fits_exposures_and_prefers_next_gap():
 def test_meridian_flip_waits_recenters_and_restarts_guiding(monkeypatch, changes_side):
     events = []
     clock = iter([-2, -2, 5])
+    phases = []
     monkeypatch.setattr(meridian, "minutes_from_meridian", lambda *_: next(clock))
 
     class Mount:
@@ -60,11 +61,30 @@ def test_meridian_flip_waits_recenters_and_restarts_guiding(monkeypatch, changes
     monkeypatch.setattr(meridian, "wait", wait)
     options = meridian.MeridianFlip(pause_before=3)
     operation = meridian.flip_if_due(object(), Mount(), Pointing(ra=30, dec=40), 1,
-                                    options, asyncio.Event(), lambda *_: None)
+                                    options, asyncio.Event(), lambda *_: None, lambda phase,due=None: phases.append((phase,due)))
     if changes_side:
         assert asyncio.run(operation) is True
+        assert [phase for phase,_ in phases] == ["flipping","flipping"]
         assert events == ["stop-guiding", "tracking-off", "tracking-on", "slew", "center", "restart-guiding"]
     else:
         with pytest.raises(ValueError, match="change of pier side"):
             asyncio.run(operation)
         assert events == ["stop-guiding", "tracking-off", "tracking-on", "slew"]
+
+
+def test_waiting_reports_remaining_time_before_slew(monkeypatch):
+    clock=iter([1,3,5])
+    monkeypatch.setattr(meridian,"minutes_from_meridian",lambda *_:next(clock))
+    monkeypatch.setattr(meridian.time,"time",lambda:1000)
+    class Mount:
+        location=None
+        async def read(self,field):
+            return False
+    async def wait(seconds,stop):
+        pass
+    monkeypatch.setattr(meridian,"wait",wait)
+    phases=[]
+    asyncio.run(meridian.wait_for_transit(Mount(),None,meridian.MeridianFlip(),asyncio.Event(),lambda *_:None,
+                                          lambda phase,due:phases.append((phase,due))))
+    assert phases==[("waiting",pytest.approx(1000+240/1.0027379)),
+                    ("waiting",pytest.approx(1000+120/1.0027379))]

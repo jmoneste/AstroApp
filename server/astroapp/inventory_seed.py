@@ -7,7 +7,10 @@ ASKAR_V = (
     ("V 80 mm + Flattener", 80, 495),
     ("V 80 mm + Extender", 80, 600),
 )
+HYPERSTAR_8 = ("HyperStar", "Starizona", "HyperStar 8 v4 (C8)")
+
 ITEMS = [
+    HYPERSTAR_8,
     ("Telescope", "Celestron", "RASA 8"), ("Telescope", "Celestron", "8SE"),
     *(("Telescope", "Askar", name) for name, _, _ in ASKAR_V),
     ("Telescope", "Askar", "140 APO"), ("Telescope", "William Optics", "RedCat 71"),
@@ -26,6 +29,10 @@ ITEMS = [
 
 # Only exact models whose manufacturer specifications were checked.
 OPTICS = {
+    (HYPERSTAR_8[1], HYPERSTAR_8[2]): {
+        "multiplier": 390 / 2032, "effective_focal_length_mm": 390, "effective_focal_ratio": 1.9,
+        "source": "https://starizona.com/collections/starizona-optics/products/hyperstar-8-v4",
+        "compatibility": "Fastar-compatible Celestron C8 and EdgeHD 8; C8-specific optical assembly."},
     ("William Optics", "RedCat 71"): {
         "aperture_mm":71, "focal_length_mm":348, "source":"https://williamoptics.com/products/redcat-71"},
     ("ZWO", "ASI294MC Pro"): {
@@ -143,6 +150,12 @@ def backfill_verified_optics():
 
     with connection() as db:
         upgrade_initial_inventory(db)
+        # Add the supplied C8 HyperStar to inventories imported before this release.
+        if db.execute("SELECT 1 FROM app_metadata WHERE key='initial_inventory_imported'").fetchone():
+            if db.execute("INSERT OR IGNORE INTO app_metadata VALUES('hyperstar_8_inventory_v1','1')").rowcount:
+                if not db.execute("SELECT 1 FROM equipment WHERE category=? AND manufacturer=? AND model=?",HYPERSTAR_8).fetchone():
+                    db.execute("INSERT INTO equipment(category,manufacturer,model,properties) VALUES(?,?,?,?)",
+                               (*HYPERSTAR_8,json.dumps(verified_optics(*HYPERSTAR_8[1:]))))
         claimed=db.execute("INSERT OR IGNORE INTO app_metadata VALUES('equipment_defaults_0_4_2','1')")
         if not claimed.rowcount:
             return

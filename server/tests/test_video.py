@@ -310,3 +310,191 @@ def test_resolved_saturn_rejects_specks_and_accepts_expected_disk():
         PlanetaryTracker().measure(image, "planet", radius=27)
     image[((x - 155) / 28)**2 + ((y - 90) / 23)**2 <= 1] += 800
     assert PlanetaryTracker().measure(image, "planet", radius=27) == pytest.approx((155, 90), abs=.5)
+
+
+def test_partial_lunar_contour_and_planet_ephemeris_reject_wrong_source():
+    from astroapp.video_tracking import planet_near
+    y,x=np.mgrid[:240,:320]
+    # Only the left portion of the limb is visible, true center is off frame.
+    disk=((x-370)**2+(y-115)**2<170**2)
+    image=(100+disk*1800).astype(np.float32)
+    assert limb_center(image,170)==pytest.approx((370,115),abs=5)
+    star_field=(100+1000*np.exp(-((x-230)**2+(y-115)**2)/8)).astype(np.float32)
+    with pytest.raises(TargetLost):
+        planet_near(star_field,(140,115),radius=3,tolerance=6)
+    star_field+=600*np.exp(-((x-142)**2+(y-114)**2)/8)
+    assert planet_near(star_field,(140,115),radius=3,tolerance=6)==pytest.approx((142,114),abs=1)
+
+
+def test_planet_center_requires_wcs_and_actual_source(monkeypatch):
+    from astropy.coordinates import SkyCoord, EarthLocation
+    from astropy.time import Time
+    from astropy.wcs import WCS
+    import astropy.units as u
+
+    class Controller:
+        url=local_indi.URL
+        pitch=3.76
+        width,height=240,180
+        sensor=video.ROI(x=0,y=0,width=width,height=height)
+        window=sensor
+        device={}
+        bayer=None
+        async def update(self,*args): pass
+        async def start_snapshots(self,settings): pass
+        async def stop(self): pass
+        async def snapshot(self,timeout):
+            y,x=np.mgrid[:180,:240]
+            frame=np.full((180,240),100,dtype=np.float32)
+            if visible:
+                frame+=20000*np.exp(-((x-119.5)**2+(y-89.5)**2)/8)
+            return frame.astype(np.uint16),0
+    class Camera:
+        def __init__(self,*args): pass
+        async def read(self,key):
+            return {"exposuremin":.001,"exposuremax":300}[key]
+    class Mount:
+        location=EarthLocation.from_geodetic(-84,10)
+    target=SkyCoord(120*u.deg,20*u.deg,frame="icrs")
+    distance=20*u.au
+    wcs=WCS(naxis=2)
+    wcs.wcs.ctype=["RA---TAN","DEC--TAN"]
+    wcs.wcs.crval=[target.ra.deg,target.dec.deg]
+    wcs.wcs.crpix=[120.5,90.5]
+    wcs.wcs.cdelt=[-1/3600,1/3600]
+    async def probe(*args,**kwargs):
+        return {"wcs":dict(wcs.to_header()),"scale_arcsec_per_pixel":[1,1]},Time.now().utc.to_datetime()
+    monkeypatch.setattr(video.shutil,"which",lambda *_:"solve-field")
+    monkeypatch.setattr(video.acq,"Camera",Camera)
+    monkeypatch.setattr(video.motion,"probe",probe)
+    monkeypatch.setattr(video,"topocentric",lambda *_:(target,distance))
+    monkeypatch.setattr(video,"preview_white_balance_enabled",lambda *_:False)
+    monkeypatch.setattr(video,"run",video.VideoRun())
+    body=video.CenterRequest(mode="planetary",target="neptune",method="planet",server=1,camera=1,
+                             exposure_ms=50,focal_length=775,center=True)
+    visible=True
+    assert asyncio.run(video.plate_center_body(Controller(),body,Mount(),asyncio.Event())) < 1
+    visible=False
+    with pytest.raises(ValueError,match="no planetary disk"):
+        asyncio.run(video.plate_center_body(Controller(),body,Mount(),asyncio.Event()))
+
+
+def test_lunar_disk_visual_center_corrects_actual_mount_offset():
+    import astropy.units as u
+    from astropy.coordinates import SkyCoord
+    from astropy.time import Time
+
+    target=SkyCoord(120*u.deg,0*u.deg)
+    scale=206.265*2.9/700
+    initial=target.spherical_offsets_by(-24*scale*u.arcsec,12*scale*u.arcsec)
+
+    class Mount(video.motion.Mount):
+        sky=initial
+        async def read(self,_):
+            raise ValueError("Mount exposes equatorial slews")
+        async def current(self):
+            return self.sky.ra.hour,self.sky.dec.deg
+        async def check_target_altitude(self,_): pass
+        async def slew(self,goal,stop,**kwargs):
+            self.sky=SkyCoord(goal.icrs.frame)
+    mount=Mount(local_indi.URL,video.motion.MountConfig(server_id=1,number=1,latitude=10,longitude=-84,elevation=0))
+    mount.system=2
+
+    class Camera:
+        pitch=2.9
+        window=video.ROI(x=0,y=0,width=240,height=180)
+        async def stop(self): pass
+        async def frame(self,depth):
+            east,north=mount.sky.spherical_offsets_to(target)
+            x,y=119.5+east.arcsec/scale,89.5+north.arcsec/scale
+            yy,xx=np.mgrid[:180,:240]
+            return (100+30000*(((xx-x)**2+(yy-y)**2)<32**2)).astype(np.uint16),1
+        async def first_frame(self,settings,allow_snapshot):
+            return self.window,await self.frame(16)
+    async def exercise():
+        camera=Camera()
+        camera.queue=asyncio.Queue()
+        body=video.CenterRequest(mode="lunar",target="moon",method="disk",server=1,camera=1,
+                                 exposure_ms=10,focal_length=700,tolerance=4,center=True)
+        result=await video.SolarSystemAutoCenter.center(camera,body,mount,32,asyncio.Event())
+        assert result<=4
+        assert mount.sky.separation(target).arcsec<=5*scale
+    asyncio.run(exercise())
+
+
+def test_planetary_center_recovers_using_nearby_solved_field(monkeypatch):
+    from astropy.coordinates import SkyCoord
+    from astropy.time import Time
+    from astropy.wcs import WCS
+    from fastapi import HTTPException
+    import astropy.units as u
+
+    target=SkyCoord(120*u.deg,10*u.deg,frame="icrs")
+    class Mount(video.motion.Mount):
+        sky=target
+        async def read(self,member):
+            raise ValueError("No optional mount properties")
+        async def current(self):
+            return self.sky.ra.hour,self.sky.dec.deg
+        async def check_target_altitude(self,goal): pass
+        async def slew(self,goal,stop,**kwargs):
+            self.sky=SkyCoord(goal.icrs.frame)
+    mount=Mount(local_indi.URL,video.motion.MountConfig(server_id=1,number=1,latitude=10,longitude=-84,elevation=0))
+    mount.system=2
+    class Controller:
+        url=local_indi.URL
+        pitch=3.76
+        width,height=240,180
+        sensor=video.ROI(x=0,y=0,width=width,height=height)
+        window=sensor
+        device={}
+        bayer=None
+        async def update(self,*args): pass
+        async def start_snapshots(self,settings): pass
+        async def stop(self): pass
+        async def snapshot(self,timeout):
+            assert mount.sky.separation(target).arcsec<1
+            y,x=np.mgrid[:180,:240]
+            return (100+20000*np.exp(-((x-119.5)**2+(y-89.5)**2)/8)).astype(np.uint16),1
+    class Camera:
+        def __init__(self,*args): pass
+        async def read(self,key): return {"exposuremin":.001,"exposuremax":300}[key]
+    attempts=[]
+    async def probe(*args,**kwargs):
+        attempts.append(mount.sky.separation(target).deg)
+        if attempts[-1]<.1:
+            raise HTTPException(422,"Only one usable star")
+        wcs=WCS(naxis=2)
+        wcs.wcs.ctype=["RA---TAN","DEC--TAN"]
+        wcs.wcs.crval=[mount.sky.ra.deg,mount.sky.dec.deg]
+        wcs.wcs.crpix=[120.5,90.5]
+        wcs.wcs.cdelt=[-1/3600,1/3600]
+        return {"wcs":dict(wcs.to_header()),"scale_arcsec_per_pixel":[1,1]},Time.now().utc.to_datetime()
+    monkeypatch.setattr(video.shutil,"which",lambda *_:"solve-field")
+    monkeypatch.setattr(video.acq,"Camera",Camera)
+    monkeypatch.setattr(video.motion,"probe",probe)
+    monkeypatch.setattr(video,"topocentric",lambda *_:(target,20*u.au))
+    monkeypatch.setattr(video,"run",video.VideoRun())
+    body=video.CenterRequest(mode="planetary",target="neptune",method="planet",server=1,camera=1,
+                             exposure_ms=50,focal_length=775,center=True)
+    details={}
+    assert asyncio.run(video.plate_center_body(Controller(),body,mount,asyncio.Event(),details))<1
+    assert len(attempts)==4 and attempts[-1]>.1
+    assert "nearby star-field" in details["centering_method"]
+
+
+@pytest.mark.parametrize("body", ["moon", "saturn", "sun"])
+def test_video_goto_works_with_offline_aged_iers_predictions(monkeypatch, body):
+    from astropy.coordinates import AltAz, EarthLocation
+    from astropy.time import Time
+    from astropy.utils import iers
+
+    table = iers.IERS_Auto.open()
+    stamp = Time(table.meta["predictive_mjd"] + 45, format="mjd")
+    monkeypatch.setattr(table, "_time_now", stamp, raising=False)
+    assert not iers.conf.auto_download
+    assert iers.conf.auto_max_age is None
+    location = EarthLocation.from_geodetic(-84.0706, 9.9346, 1230)
+    direction, _ = video.topocentric(body, location, stamp)
+    result = direction.transform_to(AltAz(obstime=stamp, location=location))
+    assert np.isfinite([result.alt.deg, result.az.deg]).all()

@@ -64,7 +64,8 @@ export function deviceProfilePayload(rig:Rig){
     centering:{probe:+centering.probe,tolerance:+centering.tolerance,
       filters:Object.fromEntries(Object.entries(rig.centering?.filters??{}).map(([slot,item])=>[slot,{
         exposure:item.exposure===''||item.exposure==null?null:Number(item.exposure),
-        gain:item.gain===''||item.gain==null?null:Number(item.gain),
+        narrowband:item.narrowband===true,
+      gain:item.gain===''||item.gain==null?null:Number(item.gain),
       }]))},guide_rate:rig.guideRate??.5};
 }
 

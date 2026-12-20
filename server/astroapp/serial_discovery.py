@@ -8,7 +8,7 @@ import termios
 import time
 import tty
 
-SUPPORTED = {"LX200 OnStep", "MyFocuserPro2", "TerransPowerBoxGoV2", "WandererBox Pro V3"}
+SUPPORTED = {"EQMod Mount", "LX200 OnStep", "MyFocuserPro2", "TerransPowerBoxGoV2", "WandererBox Pro V3"}
 
 
 def read_reply(fd, pattern, seconds):
@@ -69,8 +69,17 @@ def probe(port):
                 termios.tcsetattr(fd, termios.TCSANOW, attributes)
                 if baud == 19200 and read_reply(fd, rb"ZXWBProV3A[0-9]+A", 1.8):
                     return "WandererBox Pro V3", baud
-                if baud == 9600 and query(fd, b">VR#", rb"\*TPGNNN#"):
-                    return "TerransPowerBoxGoV2", baud
+                if baud == 9600:
+                    # The powerbox can miss the first command after the USB
+                    # serial port opens. Only accept its protocol signature.
+                    if any(query(fd,b">VR#",rb"\*TPGNNN#") for _ in range(3)):
+                        return "TerransPowerBoxGoV2", baud
+                if baud in (9600,115200):
+                    # Sky-Watcher motor-controller version is read-only.
+                    # Confirm both axes to distinguish a real EQMod endpoint.
+                    version = rb"=[0-9A-F]{6}\r"
+                    if query(fd,b":e1\r",version) and query(fd,b":e2\r",version):
+                        return "EQMod Mount", baud
                 if query(fd, b":GVP#", rb"On-?Step(?:X)?[^#\r\n]*#"):
                     return "LX200 OnStep", baud
                 if (query(fd, b":03#", rb"F[0-9]{1,6}#")

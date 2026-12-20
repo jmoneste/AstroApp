@@ -127,7 +127,9 @@ For a support package, use **Diagnostics → Enable tracing**, reproduce the iss
 
 ### Narrow-field plate solving
 
-For long focal lengths or small sensors, install the optional all-sky Gaia DR2/Tycho-2 indexes. The default add-on installs scales 5203–5206 and downloads several gigabytes. Run it once while online. The solver uses the local files afterward.
+The installer downloads and verifies the 32 MB JPL DE440s ephemeris for accurate offline planetary, lunar and solar positions.
+
+For long focal lengths or small sensors, install the optional all-sky Gaia DR2/Tycho-2 indexes. The default add-on installs scales 5202–5206 and downloads several gigabytes. Run it once while online. The solver uses the local files afterward.
 
 ```bash
 sudo bash install-narrow-indexes.sh

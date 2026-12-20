@@ -15,7 +15,7 @@ AstroApp uses its existing local INDI device manager. A native guide session own
 | Full-frame and guide camera ROI | Implemented and deployed. ROI coordinates and size use unbinned sensor pixels |
 | Hysteresis, resist switch, low-pass, proportional and harmonic predictive corrections | Implemented and deployed |
 | Profile calibration reuse, declination scaling and pier-side invalidation | Implemented and deployed |
-| Session Planner and AutoRun guiding, dither barriers and settling (including Side by Side) | Implemented and deployed |
+| Session Planner and Quick Run guiding, dither barriers and settling (including Side by Side) | Implemented and deployed |
 | Plot, RMS, guide-star measurements, calibration samples, FITS frame and CSV export | Implemented and deployed |
 | Synthetic guide images and mount response | Automated tests recover calibrated axes and correct injected drift |
 | ZWO AM5 INDI pulse properties | Read back on the live server. No physical pulse or slew was issued |

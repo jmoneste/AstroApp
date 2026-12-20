@@ -14,7 +14,7 @@ export const opticalLabels = {
 export type OpticalKey = keyof typeof opticalLabels;
 export function opticalKeys(category:string): OpticalKey[] {
   if (cameraCategories.includes(category)) return ['pixel_um','sensor_width_mm','sensor_height_mm','driver_model','gain','offset'];
-  if (['Barlow','Reducer','Extender'].includes(category)) return ['multiplier'];
+  if (['Barlow','Reducer','Extender','HyperStar'].includes(category)) return ['multiplier'];
   if (category==='Telescope') return ['aperture_mm','focal_length_mm'];
   return opticsCategories.includes(category) ? ['focal_length_mm'] : [];
 }
@@ -45,12 +45,12 @@ export function EquipmentSelect({label, items, categories, select, profileId}:{
 }
 
 export function AccessorySelect({label,items,onChange,factor,accessoryId}:{label:string;items:Equipment[];factor?:number;accessoryId?:number|null;onChange:(factor:number,id?:number)=>void}) {
-  const choices=items.filter(item=>['Barlow','Reducer','Extender','Accessory'].includes(item.category)&&Number(item.properties.multiplier)>0);
+  const choices=items.filter(item=>['Barlow','Reducer','Extender','HyperStar','Accessory'].includes(item.category)&&Number(item.properties.multiplier)>0);
   return <label>{label}<select value={factor===undefined?undefined:String(accessoryId??(factor===1?"":choices.find(item=>Number(item.properties.multiplier)===factor)?.id??""))} defaultValue={factor===undefined?"":undefined} onChange={e=>{
     const item=choices.find(entry=>String(entry.id)===e.target.value);
     onChange(item?Number(item.properties.multiplier):1,item?.id);
   }}><option value="">None · 1×</option>{choices.map(item=><option key={item.id} value={item.id}>
-    {item.manufacturer} {item.model} · {String(item.properties.multiplier)}×</option>)}</select></label>;
+    {item.manufacturer} {item.model} · {Number(item.properties.multiplier).toLocaleString(undefined,{maximumFractionDigits:4})}×</option>)}</select></label>;
 }
 
 type Mode = 'Sampling'|'Guidescope'|'Field of View';
@@ -78,7 +78,7 @@ function SamplingOptions({values, result, items}:{values:Values;result:Results;i
   const binning=Number(values.binning);
   const pixel=Number(values.pixel_um);
   const options=[
-    ...items.filter(item=>['Barlow','Reducer','Extender'].includes(item.category)&&Number(item.properties.multiplier)>0)
+    ...items.filter(item=>['Barlow','Reducer','Extender','HyperStar'].includes(item.category)&&Number(item.properties.multiplier)>0)
       .map(item=>({label:`${item.manufacturer} ${item.model}`,scale:current*multiplier/Number(item.properties.multiplier)})),
     ...(multiplier!==1?[{label:'Remove optical accessory',scale:current*multiplier}]:[]),
     ...[1,2,3,4].filter(bin=>bin!==binning).map(bin=>({label:`Bin ${bin} if supported`,scale:current*bin/binning})),

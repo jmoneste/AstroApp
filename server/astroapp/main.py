@@ -248,6 +248,8 @@ class Equipment(BaseModel):
 def equipment_properties(item):
     import json
     properties = dict(item.properties)
+    if "antidew" in properties and not isinstance(properties["antidew"], bool):
+        raise HTTPException(422, "Anti-dew capability must be true or false")
     for key in ("aperture_mm","focal_length_mm","pixel_um","sensor_width_mm","sensor_height_mm","multiplier"):
         value=properties.get(key)
         if value is not None:
@@ -467,7 +469,7 @@ async def server_devices(server_id: int, _=Depends(security.require_session)):
 
 READABLE = {
     "camera": ("connected", "camerastate", "ccdtemperature", "cooleron", "coolerpower", "coolingsetpoint", "imageready",
-               "cansetccdtemperature", "canswitchcooler", "isochoices", "canabortexposure", "gain", "offset", "binx", "biny", "camerasizex", "camerasizey", "pixelsizex", "pixelsizey"),
+               "cansetccdtemperature", "canswitchcooler", "cfapattern", "auto_white_balance", "antidew", "isochoices", "canabortexposure", "gain", "offset", "binx", "biny", "camerasizex", "camerasizey", "pixelsizex", "pixelsizey"),
     "telescope": ("connected", "rightascension", "declination", "altitude", "azimuth", "tracking", "motioncontrols", "slewing", "atpark", "canpark"),
     "focuser": ("connected", "position", "ismoving", "canstop", "temperature", "absolute", "maxstep", "maxincrement"),
     "filterwheel": ("connected", "position", "names", "focusoffsets"),

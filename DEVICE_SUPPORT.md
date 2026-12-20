@@ -9,7 +9,7 @@ AstroApp uses local **INDI** drivers for the current WebApp. Ubuntu owns USB and
 | OnStep and OnStepX controllers | `indi_lx200_OnStep` | Serial GoTo, slew/stop, tracking, pier-side reading, timed guide pulses, supported park/home | Live OnStep mini-PC tests exercised connection, manual motions, GoTo, tracking and rate changes, and guide pulses. Full unattended calibration and flip coverage varies by firmware. |
 | JUWEI-17 with a supported OnStep-family controller | `indi_lx200_OnStep` | Same interface as above, subject to actual controller and firmware | Verify the exact controller, baud rate and which functions it reports. |
 | ZWO AM series using the compatible AM5 driver | `indi_lx200am5` | Serial mount control, tracking and guiding as reported | AM5 is the upstream driver target. Check exact AM-series variant and firmware before assuming equivalent behavior. |
-| Sky-Watcher mounts supported by EQMOD, including EQ6-R Pro in a compatible direct-control setup | `indi_eqmod_telescope` | Direct mount control via the motor-controller transport | Verify the direct USB or EQDIR connection, baud rate and alignment behavior on your setup. |
+| Sky-Watcher mounts supported by EQMOD, including EQ6-R Pro in a compatible direct-control setup | `indi_eqmod_telescope` | Direct motor-controller communication with automatic detection at 115200 baud (direct USB) or 9600 baud (EQMOD cable) | EQ6-R Pro direct USB connection verified on the mini PC at 115200 baud. The 9600 baud detection path has automated test coverage. |
 | Celestron AVX | — | Outside the currently packaged local driver set | Treat as unsupported by this deployment path. |
 
 Use persistent USB serial paths and confirm the handshake. Identical generic adapters may need one-time identification by USB socket. Configure mechanical travel limits in the controller before testing movement. OnStep’s standard shared pulse-guide choices in this integration are 0.25×, 0.5× and 1×. Mount tracking modes and slewing speeds depend on the driver.
@@ -33,13 +33,13 @@ For DSLR and mirrorless use, select manual exposure, Bulb when required, full-si
 
 | Equipment | Executable | Controls AstroApp uses |
 | --- | --- | --- |
-| ZWO EAF | `indi_asi_focuser` | Position, manual steps, autofocus and temperature when supported. |
+| ZWO EAF | `indi_asi_focuser` | Position, manual steps, autofocus, hardware travel-limit configuration and temperature when supported. |
 | Gemini EAF Pro via MyFocuserPro2-compatible controller | `indi_myfocuserpro2_focus` | Serial focuser position and supported telemetry. Verify exact firmware and port. |
 | ZWO EFW | `indi_asi_wheel` | Slot selection and names, saved focus offsets and per-filter centering settings. |
 | Player One Phoenix EFW | `indi_playerone_wheel` | Wheel SDK support as enumerated by the driver. Installer can provide the packaged hotplug-compatible variant on the target host. |
 | ToupTek EFW | `indi_toupcam_wheel` | SDK wheel path, model coverage depends on SDK. |
 | ZWO CAA | `indi_asi_rotator` | Mechanical rotator angle, with camera-angle verification via a new solve when requested. |
-| Terrans PowerBoxGo V2 | `indi_terrans_powerboxgo_v2` | USB serial. Switched channels, supported telemetry and the restore setting where reported. |
+| Terrans PowerBoxGo V2 | `indi_terrans_powerboxgo_v2` | USB serial. Switched channels, supported telemetry and the restore setting where reported. Live connection and outlet/voltage readback verified. |
 | WandererBox Pro V3 | `indi_wandererbox_pro_v3` | USB serial. Switched DC outlet pairs and USB groups, input voltage and total current where reported. |
 
 Device-specific udev rules and the `dialout`/USB permissions are part of the installer. The current automatic INDI package path is Ubuntu 26.04 on amd64/arm64. The driver packages and vendor SDK must support the selected architecture. Live validation is focused on the Ubuntu mini PC and the hardware actually exercised there.

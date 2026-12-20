@@ -1,7 +1,7 @@
 // Server-owned profile settings, with a synchronous browser cache for form initialization.
 const exact=new Set([
   'astroapp.focus.settings','astroapp.refocus.settings','astroapp.capture.target','astroapp.capture.camera',
-  'astroapp.survey-source','astroapp.mount.zone','astroapp.mount.dst','astroapp.fullMoonAvoidance',
+  'astroapp.survey-source','astroapp.mount.zone','astroapp.mount.dst','astroapp.mount.manual','astroapp.fullMoonAvoidance',
   'astroapp.moonSeparation','astroapp.target-field-fill','astroapp.guiding.current-pier','astroapp.favorite-objects',
   'astroapp.planner.framing','astroapp.visibility.settings','astroapp.camera-angle.settings','astroapp.video.settings','astroapp.framing.settings','astroapp.goto.settings','astroapp.comet.settings','astroapp.polar.settings',
 ]);

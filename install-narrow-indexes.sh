@@ -4,7 +4,7 @@ set -euo pipefail
 directory=${ASTROAPP_INDEX_DIR:-/usr/share/astrometry}
 base=https://portal.nersc.gov/project/cosmo/temp/dstn/index-5200/LITE
 install -d -m 0755 "$directory"
-scales=(04 03 05 06)
+scales=(04 03 05 06 02)
 if (( $# )); then scales=("$@"); fi
 for scale in "${scales[@]}"; do
     [[ $scale =~ ^0[2-6]$ ]] || { echo "Select index scales 02 to 06" >&2; exit 2; }

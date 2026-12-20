@@ -27,7 +27,7 @@ from . import local_indi, security, diagnostic_trace, dslr, comets
 from .database import connection, database_path
 from .camera_defaults import camera_equipment, camera_key
 from .refocus import RefocusPolicy, RefocusProgress
-from .images import adu_histogram, bayer_at_origin, jpeg_preview, write_fits_atomic
+from .images import adu_histogram, bayer_at_origin, jpeg_preview, preview_white_balance_enabled, set_preview_white_balance, write_fits_atomic
 from . import mount_workflows as motion
 from .meridian import MeridianFlip, flip_if_due, restart_guider, stop_guider, wait_before_initial_pointing
 
@@ -443,11 +443,14 @@ def snapshot():
     with connection() as db:
         return [dict(row) for row in db.execute("""
             SELECT j.id, j.target, j.state, j.detail, j.scheduled_at, j.exposure_ends, j.camera, j.server_id,
-                   (SELECT COUNT(*) FROM exposure_records e WHERE e.job_id=j.id) AS completed, j.plan
+                   (SELECT COUNT(*) FROM exposure_records e WHERE e.job_id=j.id) AS completed, j.plan,
+                   (SELECT MAX(completed_at) FROM acquisition_meridian_flips f WHERE f.job_id=j.id) AS meridian_completed_at,
+                   EXISTS(SELECT 1 FROM exposure_records e WHERE e.job_id=j.id AND json_extract(e.metadata,'$.MERFLIP')=1) AS meridian_previously_completed
             FROM acquisition_jobs j WHERE NOT EXISTS (SELECT 1 FROM hidden_acquisition_activity h WHERE h.job_id=j.id) ORDER BY created_at DESC LIMIT 100
         """)]
 
 
+meridian_progress = {}
 polar_counts = {}
 preview_counts = {}
 
@@ -467,7 +470,12 @@ def status():
         if plan.get("preview_loop"):
             row["completed"] = preview_counts.get(row["id"], 0)
             total = max(1,row["completed"]+1)
-        jobs.append({**row,"total":total,"workspace":plan.get("workspace")})
+        current = meridian_progress.get(row["id"])
+        completed_at = row.pop("meridian_completed_at")
+        previously_completed = row.pop("meridian_previously_completed")
+        if not current and (completed_at is not None or previously_completed):
+            current = {"phase": "completed", "completed_at": completed_at}
+        jobs.append({**row,"total":total,"workspace":plan.get("workspace"),"meridian":current})
     return jobs
 
 
@@ -729,7 +737,7 @@ def repair_capture_permissions():
     return result
 
 
-def store_preview(relative, pixels, bayer, max_adu):
+def store_preview(relative, pixels, bayer, max_adu, white_balance=False):
     _, preview_root = roots()
     path = preview_root / relative
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -738,7 +746,7 @@ def store_preview(relative, pixels, bayer, max_adu):
         temp.write_bytes(jpeg_preview(
             pixels, max_width=int(os.getenv("ASTROAPP_JPEG_WIDTH","1920")),
             max_height=int(os.getenv("ASTROAPP_JPEG_HEIGHT","1080")),
-            quality=int(os.getenv("ASTROAPP_JPEG_QUALITY","85")), bayer=bayer, max_adu=max_adu
+            quality=int(os.getenv("ASTROAPP_JPEG_QUALITY","85")), bayer=bayer, max_adu=max_adu, white_balance=white_balance
         ))
         temp.replace(path)
     finally:
@@ -1013,11 +1021,15 @@ class Coordinator:
                 bayer_y = await camera.read("bayeroffsety", optional=True)
             plan = Plan.model_validate_json(job["plan"])
             if plan.preview and plan.solve_preview:
-                defaults = motion.solve_defaults()
+                defaults,preset = await motion.active_solve_configuration(camera.url)
+                group=plan.groups[0]
+                restore_solve_gain = await camera.read("gain",optional=True)
+                group.seconds,group.gain=defaults.exposure,defaults.gain
                 if defaults.narrowband:
-                    group = plan.groups[0]
-                    restore_solve_gain = await camera.read("gain", optional=True)
-                    group.seconds, group.gain = await motion.narrowband_settings(camera, defaults, group.seconds, group.gain)
+                    group.seconds,group.gain=await motion.narrowband_settings(camera,defaults,defaults.narrowband_exposure,defaults.narrowband_gain)
+                if preset:
+                    group.seconds=preset.exposure if preset.exposure is not None else group.seconds
+                    group.gain=preset.gain if preset.gain is not None else group.gain
             optical_metadata = telescope_metadata(plan.telescope_id, plan.optical_multiplier)
             names = filename_options()
             filter_metadata_wheel = plan.filterwheel
@@ -1097,6 +1109,12 @@ class Coordinator:
             for panel_index,pointing in enumerate(pointings):
                 lights = 0
                 flipped = panel_index + 1 in flipped_panels
+
+                def flip_progress(phase, due=None):
+                    previous = meridian_progress.get(ident,{})
+                    started = previous.get("started_at") if previous.get("phase")==phase else None
+                    meridian_progress[ident] = {"phase":phase,"due":due,"started_at":started or time.time()}
+
                 if pointing and any(index+offset not in saved for offset in range(1,panel_size+1)):
                     if ident in self.pausing and not stop.is_set():
                         state(ident,"PAUSED")
@@ -1106,7 +1124,10 @@ class Coordinator:
                     if plan.meridian_flip or plan.pre_tasks.guide_camera:
                         resume_guiding = await stop_guider(stop)
                     if plan.meridian_flip:
-                        await wait_before_initial_pointing(mount, pointing, plan.meridian_flip, stop, update)
+                        await wait_before_initial_pointing(mount, pointing, plan.meridian_flip, stop, update, flip_progress)
+                        meridian_progress.pop(ident,None)
+                    if plan.filterwheel is not None and plan.groups[0].filter_slot is not None and (plan.comet or plan.pre_tasks.center):
+                        await prepare_filter(camera.url,plan.filterwheel,plan.groups[0].filter_slot,stop)
                     if plan.comet:
                         if plan.comet.mode=="comet" and not await mount.read("customtracking"):
                             raise ValueError("The mount does not expose custom equatorial tracking. Choose Track on stars.")
@@ -1148,8 +1169,18 @@ class Coordinator:
                         if stop.is_set():
                             raise Cancelled("Acquisition cancelled")
                         if pointing and plan.meridian_flip and not flipped:
+                            from .meridian import minutes_from_meridian
+                            if not plan.meridian_flip.use_pier_side or await mount.read("sideofpier") == 1:
+                                flip_progress("countdown",time.time()+max(0,(plan.meridian_flip.minutes_after-minutes_from_meridian(pointing.sky(),mount.location))*60/1.0027379))
+                            else:
+                                meridian_progress.pop(ident,None)
                             flipped = await flip_if_due(camera, mount, pointing, group.seconds + frame_overhead + group.delay,
-                                                        plan.meridian_flip, stop, update)
+                                                        plan.meridian_flip, stop, update, flip_progress)
+                            if flipped:
+                                with connection() as db:
+                                    db.execute("INSERT OR REPLACE INTO acquisition_meridian_flips VALUES(?,?,?)",
+                                               (ident,panel_index+1,time.time()))
+                                meridian_progress.pop(ident,None)
                             if flipped and plan.refocus:
                                 focus_progress.flip_pending = True
                         if guide_profile:
@@ -1357,7 +1388,8 @@ class Coordinator:
                         frame_overhead = max(2, time.monotonic() - exposure_started - group.seconds)
                         if plan.preview:
                             jpeg = await asyncio.to_thread(jpeg_preview,pixels,max_width=1920,max_height=1080,
-                                                           bayer=metadata.get("BAYERPAT"), max_adu=max_adu)
+                                                           bayer=metadata.get("BAYERPAT"), max_adu=max_adu,
+                                                           white_balance=preview_white_balance_enabled(plan.camera))
                             stride=max(1,int((pixels.shape[0]*pixels.shape[1]/8_000_000)**.5+.99))
                             sample=pixels[::stride,::stride].copy()
                             key=(job["server_id"],job["camera"])
@@ -1383,7 +1415,7 @@ class Coordinator:
                             db.execute("INSERT INTO exposure_storage VALUES(?,?,?)", (ident, index, str(root)))
                         if len(self.previews) >= 4:
                             await asyncio.wait(self.previews, return_when=asyncio.FIRST_COMPLETED)
-                        task = asyncio.create_task(self.preview(ident, index, jpg_path, pixels, group.frame, max_adu, metadata.get("BAYERPAT")))
+                        task = asyncio.create_task(self.preview(ident, index, jpg_path, pixels, group.frame, max_adu, metadata.get("BAYERPAT"), preview_white_balance_enabled(plan.camera)))
                         self.previews.add(task)
                         task.add_done_callback(self.previews.discard)
                         if group.delay:
@@ -1450,6 +1482,7 @@ class Coordinator:
                         await guider.stop_capture()
                     except Exception:
                         logging.getLogger(__name__).exception("Could not release the plan's guide camera")
+            meridian_progress.pop(ident,None)
             self.active.pop(ident, None)
             if self.mount_job == ident:
                 self.mount_job = None
@@ -1501,9 +1534,9 @@ class Coordinator:
                     task.cancel()
             await asyncio.gather(ready, cancelled, return_exceptions=True)
 
-    async def preview(self, job, sequence, path, pixels, frame_type, max_adu, bayer):
+    async def preview(self, job, sequence, path, pixels, frame_type, max_adu, bayer, white_balance=False):
         try:
-            await asyncio.to_thread(store_preview, path, pixels, bayer, max_adu)
+            await asyncio.to_thread(store_preview, path, pixels, bayer, max_adu, white_balance)
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning("Preview failed for job %s: %s", job, exc)
@@ -2031,6 +2064,24 @@ async def set_filter_names(server: int, number: int, body: FilterNames):
             raise HTTPException(422, str(exc)) from exc
 
 
+class FocusLimit(BaseModel):
+    limit: int = Field(ge=1,le=100000000)
+
+
+@router.put("/servers/{server}/devices/focuser/{number}/travel-limit")
+async def focus_limit(server: int, number: int, body: FocusLimit):
+    async with coordinator.controls:
+        if coordinator.active or coordinator.mount_job or not await coordinator.accessories_idle():
+            raise HTTPException(409,"Wait for hardware operations to finish")
+        try:
+            url=server_url(server)
+            base=f"/devices/focuser/{number}/"
+            await local_indi.put(url,base+"maxstep",Limit=body.limit)
+            return {"limit":await local_indi.get(url,base+"maxstep")}
+        except ValueError as exc:
+            raise HTTPException(422,str(exc)) from exc
+
+
 class AccessoryPosition(BaseModel):
     position: float = Field(ge=0, allow_inf_nan=False)
 
@@ -2078,14 +2129,34 @@ async def accessory_position(server: int, kind: Literal["focuser","filterwheel",
             raise HTTPException(502,str(exc)) from exc
 
 
-async def manual_focuser_position(url, base, target):
+class FocusStep(BaseModel):
+    direction: Literal[-1, 1]
+    step: int = Field(ge=1, le=100000)
+
+
+@router.put("/servers/{server}/devices/focuser/{number}/focus-step")
+async def step_manual_focuser(server: int, number: int, body: FocusStep):
+    return await manual_focuser_position(server_url(server),f"/devices/focuser/{number}/",
+                                          None,delta=body.direction*body.step)
+
+
+async def manual_focuser_position(url, base, target, *, delta=None):
     key = (url, base)
     stop = asyncio.Event()
     try:
         async with coordinator.controls:
             if key in coordinator.manual_focus_moves:
-                raise HTTPException(409, "The focuser is already moving")
+                if delta is None:
+                    raise HTTPException(409, "The focuser is already moving")
+                await local_indi.put(url,base+"halt")
+                coordinator.manual_focus_moves[key].set()
+                return {"position":await local_indi.get(url,base+"position"),"stopped":True}
             if coordinator.mount_job == "focus":
+                if delta is not None and await local_indi.get(url,base+"ismoving"):
+                    from .focus import run as focus_run
+                    if focus_run.state.get("focuser")==int(base.rstrip("/").split("/")[-1]):
+                        focus_run.stop.set()
+                        return {"position":await local_indi.get(url,base+"position"),"stopped":True}
                 raise HTTPException(409, "The Focus workspace currently controls the focuser")
             if coordinator.active:
                 with connection() as db:
@@ -2097,10 +2168,17 @@ async def manual_focuser_position(url, base, target):
             if not await local_indi.get(url, base + "connected") or not await local_indi.get(url, base + "absolute"):
                 raise HTTPException(409, "Connect a focuser with absolute positioning")
             if await local_indi.get(url, base + "ismoving"):
+                if delta is not None:
+                    await local_indi.put(url,base+"halt")
+                    return {"position":await local_indi.get(url,base+"position"),"stopped":True}
                 raise HTTPException(409, "The focuser is already moving")
             current = await local_indi.get(url, base + "position")
             maximum = await local_indi.get(url, base + "maxstep")
             increment = await local_indi.get(url, base + "maxincrement")
+            if delta is not None:
+                if abs(delta)>increment:
+                    raise HTTPException(422,"Step size exceeds the focuser's maximum increment")
+                target=float(max(0,min(maximum,current+delta)))
             if not target.is_integer() or target > maximum or abs(target - current) > increment:
                 raise HTTPException(422, "Enter a whole position within the focuser travel and maximum increment")
             if current == target:
@@ -2128,12 +2206,19 @@ async def stop_manual_focuser(server: int, number: int):
     async with coordinator.controls:
         stop = coordinator.manual_focus_moves.get((url, base))
         if stop is None:
-            return {"requested": False}
+            if coordinator.mount_job == "focus":
+                from .focus import run as focus_run
+                if focus_run.state.get("focuser") == number:
+                    focus_run.stop.set()
+                    return {"requested": True}
+            if not await local_indi.get(url, base + "ismoving"):
+                return {"requested": False}
         try:
             await local_indi.put(url, base + "halt")
         except ValueError as exc:
             raise HTTPException(502, str(exc)) from exc
-        stop.set()
+        if stop is not None:
+            stop.set()
     return {"requested": True}
 
 
@@ -2214,26 +2299,48 @@ def mount_timezones(local_time: datetime | None = None, apply_dst: bool = True):
     return zones
 
 
-@router.put("/acquisition/mount/site/{server}/{number}")
-async def sync_mount_site(server: int, number: int, data: MountSiteSync):
+@router.get("/acquisition/mount/site/{server}/{number}")
+async def read_mount_site(server: int, number: int):
+    try:
+        site = await local_indi.get(server_url(server),f"/devices/telescope/{number}/siteclock")
+        site["longitude"] = (site["longitude"]+180)%360-180
+        return site
+    except ValueError as exc:
+        raise HTTPException(409,str(exc)) from exc
+
+
+def mount_sync_timestamp(zone_name: str, local_time: datetime | None, apply_dst: bool):
     from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
     try:
-        zone = ZoneInfo(data.timezone)
+        zone = ZoneInfo(zone_name)
     except (ZoneInfoNotFoundError,ValueError) as exc:
         raise HTTPException(422,"Enter an IANA timezone, for example America/Costa_Rica") from exc
-    if data.local_time is None:
+    if local_time is None:
         stamp = datetime.now(timezone.utc).astimezone(zone)
     else:
-        if data.local_time.tzinfo is not None:
+        if local_time.tzinfo is not None:
             raise HTTPException(422,"Enter the local time without an embedded UTC offset")
-        stamp = data.local_time.replace(tzinfo=zone)
+        stamp = local_time.replace(tzinfo=zone)
         converted = stamp.astimezone(timezone.utc).astimezone(zone).replace(tzinfo=None)
-        if data.apply_dst and (converted!=data.local_time or stamp.replace(fold=1).utcoffset()!=stamp.utcoffset()):
+        if apply_dst and (converted!=local_time or stamp.replace(fold=1).utcoffset()!=stamp.utcoffset()):
             raise HTTPException(422,"This local time is ambiguous or does not exist in the selected timezone")
-    if not data.apply_dst and stamp.dst():
+    if not apply_dst and stamp.dst():
         standard = timezone(stamp.utcoffset()-stamp.dst())
-        stamp = stamp.replace(tzinfo=standard) if data.local_time is not None else stamp.astimezone(standard)
+        stamp = stamp.replace(tzinfo=standard) if local_time is not None else stamp.astimezone(standard)
+    return stamp
+
+
+@router.get("/acquisition/mount/clock")
+def profile_mount_clock(zone_name: str, local_time: datetime | None = None, apply_dst: bool = True):
+    stamp = mount_sync_timestamp(zone_name, local_time, apply_dst)
+    return {"utc":stamp.astimezone(timezone.utc).isoformat(timespec="seconds"), "local":stamp.isoformat(timespec="seconds"),
+            "offset":stamp.utcoffset().total_seconds()/3600}
+
+
+@router.put("/acquisition/mount/site/{server}/{number}")
+async def sync_mount_site(server: int, number: int, data: MountSiteSync):
+    stamp = mount_sync_timestamp(data.timezone,data.local_time,data.apply_dst)
     utc = stamp.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     offset = stamp.utcoffset().total_seconds()/3600
     async with coordinator.controls:
@@ -2587,7 +2694,7 @@ async def solve_quick_preview(job: str, target: motion.Pointing):
         path=Path(temporary)/"preview.fits"
         image=pixels if pixels.ndim==2 else pixels.mean(axis=-1)
         await asyncio.to_thread(write_fits_atomic,path,image,{})
-        return await solve_path(path,Solve(job=job,sequence=1,coordinates=target.model_dump(),radius=12,narrowband=motion.solve_defaults().narrowband))
+        return await solve_path(path,Solve(job=job,sequence=1,coordinates=target.model_dump(),radius=12,narrowband=(await motion.active_solve_configuration(local_indi.URL))[0].narrowband))
 
 
 class CoolingRequest(BaseModel):
@@ -2643,6 +2750,8 @@ async def camera_cooling(server: int, number: int, body: CoolingRequest):
 class CameraSettings(BaseModel):
     gain: int | None = Field(default=None, ge=0)
     offset: int | None = Field(default=None, ge=0)
+    auto_white_balance: bool | None = None
+    antidew: bool | None = None
 
 
 @router.put("/servers/{server}/devices/camera/{number}/camera-settings")
@@ -2651,7 +2760,12 @@ async def set_camera_settings(server: int, number: int, data: CameraSettings):
     camera = Camera(url, number)
     changes = data.model_dump(exclude_none=True)
     if not changes:
-        raise HTTPException(422, "Enter a new gain or offset")
+        raise HTTPException(422, "Select a camera setting")
+    if set(changes)=={"auto_white_balance"}:
+        if not await camera.read("connected"):
+            raise HTTPException(409,"Connect the camera first")
+        set_preview_white_balance(number,data.auto_white_balance)
+        return {"submitted":changes}
     async with coordinator.controls:
         if (url,number) in coordinator.video_cameras:
             raise HTTPException(409,"Stop video capture before changing its camera settings")
@@ -2673,7 +2787,7 @@ async def set_camera_settings(server: int, number: int, data: CameraSettings):
                 elif await camera.read(setting, optional=True) is None:
                     raise ValueError(f"The camera does not report {setting}")
             for setting, value in changes.items():
-                await camera.write(setting, **{setting.capitalize(): value})
+                await camera.write(setting, **{("Enabled" if setting in {"auto_white_balance","antidew"} else setting.capitalize()): value})
         except (ValueError,httpx.HTTPError) as exc:
             raise HTTPException(502,str(exc)) from exc
     return {"submitted":changes}

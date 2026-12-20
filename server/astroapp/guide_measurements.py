@@ -155,25 +155,64 @@ def calibration_matrix(ra_samples, dec_samples):
 
 
 class AxisCorrection:
+    """Per-axis guide algorithms following PHD2's behaviour.
+
+    Inputs are errors in seconds of guide pulse; ``minimum`` is the min-move
+    converted to the same unit. The return value is the pulse to send."""
+
     def __init__(self):
         self.history = deque(maxlen=600)
         self.previous = 0.
         self.sign = 0
         self.streak = 0
+        # ResistSwitch state (PHD2 keeps a short history and a current side).
+        self.resist_history = deque(maxlen=10)
+        self.side = 0
 
-    def correction(self, error, now, algorithm, aggression, minimum, period, horizon, maximum):
+    def resist(self, error, minimum, fast_switch=True):
+        """PHD2 ResistSwitch: reverse only after compelling evidence.
+
+        A direction change needs three consecutive deflections in the new
+        direction that are not shrinking; a deflection larger than three times
+        min-move switches at once when fast switch is enabled."""
+        self.resist_history.append(error)
+        if abs(error) < minimum:
+            return False
+        sign = int(np.sign(error))
+        if sign == self.side:
+            return True
+        if fast_switch and abs(error) > 3*minimum:
+            self.side = sign
+            self.resist_history.clear()
+            self.resist_history.append(error)
+            return True
+        recent = list(self.resist_history)[-3:]
+        if len(recent) < 3 or any(abs(value) < minimum or int(np.sign(value)) != sign for value in recent):
+            return False
+        if abs(recent[-1]) < abs(recent[0]):
+            return False
+        self.side = sign
+        return True
+
+    def correction(self, error, now, algorithm, aggression, minimum, period, horizon, maximum,
+                   hysteresis=.1, fast_switch=True):
         self.history.append((now, error))
         sign = int(np.sign(error))
         self.streak = self.streak+1 if sign==self.sign else 1
         self.sign = sign
+        if algorithm=="resist":
+            if not self.resist(error, minimum, fast_switch):
+                return 0.
+            return float(np.clip(-error*aggression, -maximum, maximum))
         if abs(error)<minimum:
             return 0.
-        estimate = error
         if algorithm=="hysteresis":
-            estimate = .85*error+.15*self.previous
-        elif algorithm=="resist" and self.streak<2:
-            return 0.
-        elif algorithm=="lowpass":
+            # PHD2: move = ((1-h)*input + h*lastMove) * aggression; lastMove = move
+            move = ((1-hysteresis)*error + hysteresis*self.previous)*aggression
+            self.previous = float(move)
+            return float(np.clip(-move, -maximum, maximum))
+        estimate = error
+        if algorithm=="lowpass":
             estimate = float(np.median([point[1] for point in list(self.history)[-5:]]))
         elif algorithm=="predictive" and len(self.history)>=20 and now-self.history[0][0]>=period:
             elapsed = np.array([point[0]-now for point in self.history])
@@ -186,3 +225,160 @@ class AxisCorrection:
             estimate += .4*float(np.clip(predictive_delta, -maximum, maximum))
         self.previous = float(estimate)
         return float(np.clip(-estimate*aggression, -maximum, maximum))
+
+
+# PHD2 calibration defaults (calstep_dialog): travel 25 px in about 12 steps,
+# never fewer than 6, Dec limited to 60 degrees, pulses rounded up to 50 ms.
+CALIBRATION_DISTANCE = 25
+CALIBRATION_STEPS = 12
+CALIBRATION_MIN_STEPS = 6
+CALIBRATION_MAX_STEPS = 60
+MAX_CALIBRATION_DECLINATION = 60
+
+
+def phd2_calibration_step(scale, guide_rate, declination=0., distance=CALIBRATION_DISTANCE,
+                          steps=CALIBRATION_STEPS):
+    """Calibration pulse in ms exactly as PHD2's calibration step calculator.
+
+    ``scale`` is arcsec per (binned) guide pixel, ``guide_rate`` the mount's
+    guide speed as a fraction of sidereal."""
+    if not all(np.isfinite(value) and value > 0 for value in (scale, guide_rate)):
+        raise ValueError("Calibration requires a positive guide image scale and mount guide rate")
+    declination = min(abs(float(declination or 0)), MAX_CALIBRATION_DECLINATION)
+    total = distance*scale/(15.0*guide_rate)
+    pulse = total/steps*1000
+    maximum = total/CALIBRATION_MIN_STEPS*1000
+    pulse = min(maximum, pulse/np.cos(np.radians(declination)))
+    return int(np.ceil(pulse/50.0)*50)
+
+
+class GuideStarSet:
+    """PHD2-style multi-star lock.
+
+    One primary star defines the lock. Up to eight secondary stars are kept
+    ready: when they agree with the primary they refine its measurement, and
+    if the primary is lost the best secondary is promoted without moving the
+    lock position (all reference positions share the same zero shift)."""
+
+    MAXIMUM = 9
+    PROMOTE_AFTER = 2
+    DROP_AFTER = 6
+
+    def __init__(self, stars, primary=None, *, edge=(0, 0), search_radius=15):
+        if not stars:
+            raise ValueError("No guide stars available")
+        primary = primary or stars[0]
+        self.stars = [self._entry(primary)]
+        self.search_radius = search_radius
+        for star in stars:
+            if star is primary or len(self.stars) >= self.MAXIMUM:
+                continue
+            if all(np.hypot(star["x"]-item["x"], star["y"]-item["y"]) > 2*max(4, star.get("hfd", 3)) for item in self.stars):
+                self.stars.append(self._entry(star))
+        self.primary_lost = 0
+        self.promotions = 0
+        self.last_used = 0
+
+    @staticmethod
+    def _entry(star, shift=(0., 0.)):
+        return {"x": float(star["x"]-shift[0]), "y": float(star["y"]-shift[1]), "snr": float(star.get("snr", 10)),
+                "hfd": float(star.get("hfd", 3)), "lost": 0}
+
+    @property
+    def primary(self):
+        return self.stars[0]
+
+    def positions(self, shift):
+        return [{"x": star["x"]+float(shift[0]), "y": star["y"]+float(shift[1]),
+                 "primary": index == 0, "lost": star["lost"] > 0} for index, star in enumerate(self.stars)]
+
+    def update(self, detections, prediction, radius):
+        """Return (shift or None, event or None) for a new frame."""
+        prediction = np.asarray(prediction, dtype=float)
+        if not detections:
+            for star in self.stars:
+                star["lost"] += 1
+            return None, None
+        found = np.array([(star["x"], star["y"]) for star in detections])
+        pairs = []
+        for index, star in enumerate(self.stars):
+            expected = np.array([star["x"], star["y"]])+prediction
+            distances = np.linalg.norm(found-expected, axis=1)
+            for detection in np.flatnonzero(distances <= radius):
+                pairs.append((distances[detection], index, int(detection)))
+        matched, used = {}, set()
+        for _, index, detection in sorted(pairs):
+            if index in matched or detection in used:
+                continue
+            reference = self.stars[index]
+            # A sudden collapse in SNR means the wrong object or a cloud.
+            if detections[detection]["snr"] < .25*reference["snr"]:
+                continue
+            matched[index] = found[detection]-[reference["x"], reference["y"]]
+            used.add(detection)
+        for index, star in enumerate(self.stars):
+            star["lost"] = 0 if index in matched else star["lost"]+1
+        event = None
+        if 0 in matched:
+            self.primary_lost = 0
+            anchor = matched[0]
+        else:
+            self.primary_lost += 1
+            backups = [index for index in matched if index]
+            if not backups:
+                return None, None
+            anchor = np.median([matched[index] for index in backups], axis=0)
+            if self.primary_lost >= self.PROMOTE_AFTER:
+                best = max(backups, key=lambda index: self.stars[index]["snr"])
+                self.stars[0], self.stars[best] = self.stars[best], self.stars[0]
+                matched = {(0 if key == best else best if key == 0 else key): value for key, value in matched.items()}
+                self.primary_lost = 0
+                self.promotions += 1
+                event = "Primary guide star lost; promoted a backup star"
+        offsets = np.array(list(matched.values()))
+        weights = np.array([self.stars[index]["snr"] for index in matched])
+        deviation = np.linalg.norm(offsets-anchor, axis=1)
+        tolerance = max(1., 3*float(np.median(deviation))) if len(offsets) > 2 else 1.
+        agree = deviation <= tolerance
+        shift = (offsets[agree]*weights[agree, None]).sum(axis=0)/weights[agree].sum()
+        self.last_used = int(agree.sum())
+        self._maintain(detections, used, shift)
+        return shift, event
+
+    def _maintain(self, detections, used, shift):
+        keep = [self.stars[0]]+[star for star in self.stars[1:] if star["lost"] < self.DROP_AFTER]
+        self.stars = keep
+        if len(self.stars) >= self.MAXIMUM:
+            return
+        minimum = max(8., .1*self.primary["snr"])
+        for index, star in enumerate(detections):
+            if len(self.stars) >= self.MAXIMUM:
+                break
+            if index in used or star["snr"] < minimum:
+                continue
+            origin = (star["x"]-shift[0], star["y"]-shift[1])
+            if all(np.hypot(origin[0]-item["x"], origin[1]-item["y"]) > 2*max(4, star.get("hfd", 3)) for item in self.stars):
+                self.stars.append(self._entry(star, shift))
+
+
+def select_primary(stars, width, height, search_radius, selection=None):
+    """PHD2-like star choice: the user's click, else a bright isolated star
+    well inside the frame."""
+    if not stars:
+        raise ValueError("No guide stars detected")
+    if selection is not None:
+        x, y = selection
+        closest = min(stars, key=lambda star: np.hypot(star["x"]-x, star["y"]-y))
+        if np.hypot(closest["x"]-x, closest["y"]-y) > search_radius:
+            raise ValueError("The selected guide star was not found")
+        return closest
+    margin = max(search_radius, 16)
+    def isolated(star):
+        return all(other is star or np.hypot(other["x"]-star["x"], other["y"]-star["y"]) > 2*search_radius
+                   for other in stars)
+    def inside(star):
+        return margin <= star["x"] <= width-1-margin and margin <= star["y"] <= height-1-margin
+    for candidates in ([star for star in stars if inside(star) and isolated(star)],
+                       [star for star in stars if inside(star)], stars):
+        if candidates:
+            return max(candidates, key=lambda star: star["snr"])

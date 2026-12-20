@@ -1,5 +1,5 @@
 import {NumberInput} from './number-input';
-import {useEffect,useState} from 'react';
+import {useEffect,useRef,useState} from 'react';
 
 export function AccessoryControls({api,path,reading,onChanged,position}:{
   api:<T>(path:string,init?:RequestInit)=>Promise<T>;path:string;
@@ -12,18 +12,28 @@ export function AccessoryControls({api,path,reading,onChanged,position}:{
   const [pending,setPending]=useState(false);
   const [status,setStatus]=useState('');
   const [step,setStep]=useState('50');
+  const [travelLimit,setTravelLimit]=useState('');
   const [stopping,setStopping]=useState(false);
+  const held=useRef<{released:boolean;started:number}|null>(null);
+  const busyMove=useRef(false);
   const focuser=path.includes('/focuser/');
   const wheel=path.includes('/filterwheel/');
   const rotator=path.includes('/rotator/');
+  useEffect(()=>{
+    const cancel=()=>release(true);
+    window.addEventListener('blur',cancel);window.addEventListener('pagehide',cancel);
+    document.addEventListener('visibilitychange',cancel);
+    return()=>{window.removeEventListener('blur',cancel);window.removeEventListener('pagehide',cancel);
+      document.removeEventListener('visibilitychange',cancel);release(true)};
+  },[path]);
   if(reading.connected?.value!==true||
     !(focuser&&reading.absolute?.value===true||wheel&&Array.isArray(reading.names?.value)||rotator&&typeof reading.position?.value==='number'))return null;
   function move(position:number) {
-    setPending(true);setStatus('');
+    setPending(true);busyMove.current=true;setStatus('');
     void api<{position:number;stopped?:boolean}>(path+'/position',{method:'PUT',body:JSON.stringify({position})})
       .then(result=>setStatus(result.stopped?`Stopped at ${result.position} steps`:`Position verified: ${result.position}`))
       .catch(error=>setStatus(error.message))
-      .finally(()=>{setPending(false);void onChanged?.()});
+      .finally(()=>{busyMove.current=false;setPending(false);void onChanged?.()});
   }
   const current=typeof reading.position?.value==='number'?reading.position.value:null;
   const limit=typeof reading.maxstep?.value==='number'?reading.maxstep.value:0;
@@ -31,16 +41,59 @@ export function AccessoryControls({api,path,reading,onChanged,position}:{
   const steps=Number(step);
   const maxIncrement=typeof reading.maxincrement?.value==='number'?reading.maxincrement.value:limit;
   const validStep=Number.isInteger(steps)&&steps>0&&steps<=maxIncrement;
-  return <><form onSubmit={e=>{e.preventDefault();move(Number(value))}}>
+  async function stopMove(){
+    setStopping(true);
+    try {await api(path+'/focus-stop',{method:'PUT',keepalive:true})}
+    catch(error){setStatus(error instanceof Error?error.message:String(error))}
+    finally{setStopping(false)}
+  }
+  function release(force=false){
+    const session=held.current;
+    if(!session)return;
+    session.released=true;held.current=null;
+    // A short tap completes one configured step. Releasing a hold stops motion.
+    if(force||performance.now()-session.started>=220)void stopMove();
+  }
+  async function press(direction:number){
+    if(held.current||busyMove.current||reading.ismoving?.value===true){
+      if(held.current)release(true);
+      else await stopMove();
+      return;
+    }
+    if(!validStep||current===null)return;
+    const session={released:false,started:performance.now()};
+    held.current=session;busyMove.current=true;setPending(true);setStatus('');
+    let position=current;
+    try{
+      do{
+        const result=await api<{position:number;stopped?:boolean}>(path+'/focus-step',{
+          method:'PUT',body:JSON.stringify({direction,step:steps})});
+        position=result.position;
+        if(result.stopped||session.released||held.current!==session||(direction<0?position<=0:position>=limit))break;
+        // A completed fast step must not become a second step on a tap.
+        await new Promise(resolve=>setTimeout(resolve,Math.max(60,220-(performance.now()-session.started))));
+      }while(!session.released&&held.current===session);
+      setStatus('Position verified: '+position+' steps');
+    }catch(error){setStatus(error instanceof Error?error.message:String(error))}
+    finally{
+      if(held.current===session)held.current=null;
+      busyMove.current=false;setPending(false);void onChanged?.();
+    }
+  }
+  return <>{focuser&&<form onSubmit={e=>{e.preventDefault();setPending(true);void api<{limit:number}>(path+'/travel-limit',{method:'PUT',body:JSON.stringify({limit:Number(travelLimit)})}).then(result=>{setTravelLimit('');setStatus('Travel limit saved: '+result.limit+' steps');void onChanged?.()}).catch(e=>setStatus(e.message)).finally(()=>setPending(false))}}><label>Maximum travel (steps)<NumberInput min="1" step="1" required placeholder={String(limit)} value={travelLimit} onChange={e=>setTravelLimit(e.target.value)}/></label><button disabled={moving||!travelLimit}>Save travel limit</button></form>}<form onSubmit={e=>{e.preventDefault();move(Number(value))}}>
     {focuser&&current!==null&&limit>0&&<>
       <p>Current position {current} steps</p>
       <label>Step size<NumberInput min="1" max={maxIncrement} step="1" value={step}
         onChange={event=>setStep(event.target.value)}/></label>
       <div className="row">
-        <button type="button" className="secondary" disabled={moving||!validStep||current<steps}
-          onClick={()=>move(current-steps)}>In</button>
-        <button type="button" className="secondary" disabled={moving||!validStep||current+steps>limit}
-          onClick={()=>move(current+steps)}>Out</button>
+        {([-1,1] as const).map(direction=><button key={direction} type="button" className="secondary focus-motion-button"
+          disabled={!moving&&(!validStep||(direction<0?current<=0:current>=limit))}
+          onContextMenu={event=>event.preventDefault()}
+          onPointerDown={event=>{event.preventDefault();event.currentTarget.setPointerCapture(event.pointerId);void press(direction)}}
+          onPointerUp={()=>release()} onPointerCancel={()=>release(true)} onLostPointerCapture={()=>release()}
+          onKeyDown={event=>{if((event.key===' '||event.key==='Enter')&&!event.repeat){event.preventDefault();void press(direction)}}}
+          onKeyUp={event=>{if(event.key===' '||event.key==='Enter'){event.preventDefault();release()}}}
+          >{direction<0?'In':'Out'}</button>)}
       </div>
     </>}
     {focuser?<label>Absolute focus position<NumberInput required min="0" step="1"
@@ -52,17 +105,10 @@ export function AccessoryControls({api,path,reading,onChanged,position}:{
       <option value="">Choose a filter slot</option>
       {(reading.names.value as string[]).map((name,index)=><option key={index} value={index}>{index+1}. {name}</option>)}
     </select></label>}
-    <button disabled={moving||value===''}>{pending?'Waiting for device…':focuser?'Move focuser':rotator?'Rotate camera':'Select filter'}</button>
+    <button disabled={moving||value===''}>{focuser?'Move focuser':rotator?'Rotate camera':'Select filter'}</button>
     {focuser&&reading.canstop?.value===true&&<button type="button" className="danger" disabled={!moving||stopping}
-      onClick={async ()=>{
-        setStopping(true);
-        try {
-          const result=await api<{requested:boolean}>(path+'/focus-stop',{method:'PUT'});
-          if(!result.requested)setStatus('No manual focuser move is active.');
-        } catch(error) {setStatus(error instanceof Error?error.message:String(error))}
-        finally {setStopping(false)}
-      }}>Stop focuser</button>}
-    {status&&<p role="status">{status}</p>}
+      onClick={()=>{if(held.current)release(true);else void stopMove()}}>Stop focuser</button>}
+    {focuser?<p className="accessory-status" role="status">{status}</p>:status&&<p role="status">{status}</p>}
   </form>
     {wheel&&Array.isArray(reading.names?.value)&&<FilterNameEditor key={path} names={reading.names.value as string[]}
       offsets={Array.isArray(reading.focusoffsets?.value)?reading.focusoffsets.value as number[]:[]}

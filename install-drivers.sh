@@ -21,6 +21,11 @@ check_drivers() {
     for driver in "${drivers[@]}"; do
         [[ -x "/usr/bin/$driver" ]] || return 1
     done
+    # A present binary can still be unable to load due to a mismatched INDI
+    # library (for example when third-party driver packages were upgraded alone).
+    if ldd -r /usr/bin/indi_eqmod_telescope 2>&1 | grep -E 'undefined symbol|not found' >/dev/null; then
+        return 1
+    fi
 }
 if ! check_drivers; then
     if [[ "$suite" != resolute || ( "$arch" != amd64 && "$arch" != arm64 ) ]]; then
@@ -40,7 +45,7 @@ if ! check_drivers; then
     install -m 0644 "$keydir/key.asc" /etc/apt/keyrings/astroapp-indi.asc
     printf 'deb [arch=%s signed-by=/etc/apt/keyrings/astroapp-indi.asc] https://ppa.launchpadcontent.net/mutlaqja/ppa/ubuntu %s main\n' "$arch" "$suite" > /etc/apt/sources.list.d/astroapp-indi.list
     apt-get update
-    apt-get install -y --no-install-recommends indi-bin indi-3rdparty-drivers
+    apt-get install -y --no-install-recommends indi-bin indi-3rdparty-drivers libindi1 libindi-dev libindi-data
 fi
 check_drivers || { echo "The installed INDI packages do not include the complete equipment driver set." >&2; exit 1; }
 if ! command -v gphoto2 >/dev/null; then

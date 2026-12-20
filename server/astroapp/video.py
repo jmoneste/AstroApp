@@ -29,7 +29,8 @@ from pydantic import BaseModel, Field
 
 from . import acquisition as acq, local_indi as indi, mount_workflows as motion, security
 from .video_ser import COLORS, SerWriter
-from .video_tracking import PlanetaryTracker, TargetLost, luminance
+from .images import debayer, preview_white_balance, preview_white_balance_enabled
+from .video_tracking import PlanetaryTracker, TargetLost, contrast_point, luminance, planet_near
 
 router = APIRouter(prefix="/api/video", dependencies=[Depends(security.require_session)])
 Mode = Literal["planetary", "lunar", "solar"]
@@ -98,7 +99,7 @@ async def set_tracking(body: RateRequest, digest=Depends(security.require_sessio
     require_solar_http(body.mode, body.solar_permit, digest)
     try:
         async with acq.coordinator.controls:
-            if acq.coordinator.mount_job:
+            if acq.coordinator.mount_job and acq.coordinator.mount_job != "video-lock":
                 raise ValueError("Another operation is using the mount")
             await motion.require_idle_guider()
             url = acq.server_url(body.server)
@@ -149,6 +150,10 @@ class CenterRequest(CameraRequest):
     center: bool = False
     slew_first: bool = True
     tolerance: float = Field(default=10, ge=2, le=100)
+    # Degrees around the ephemeris to search when the GoTo misses the target.
+    search_radius: float = Field(default=2, ge=0, le=15)
+    # Start closed-loop mount guiding on the target after centering.
+    lock: bool = False
 
 
 @asynccontextmanager
@@ -536,8 +541,14 @@ async def camera_info(server: int, number: int):
         raise HTTPException(422, str(exc)) from exc
 
 
+def ephemeris_source():
+    path = Path(os.environ.get("ASTROAPP_EPHEMERIS_FILE",
+                              str(Path(os.environ.get("ASTROAPP_DATA","/var/lib/astroapp"))/"ephemeris"/"de440s.bsp")))
+    return str(path) if path.is_file() else "builtin"
+
+
 def topocentric(body, location, stamp):
-    position = get_body(body, stamp, location, ephemeris="builtin")
+    position = get_body(body, stamp, location, ephemeris=ephemeris_source())
     apparent = position.transform_to(TETE(obstime=stamp, location=location))
     # Strip distance so an offset is applied to a sky direction rather than
     # changing the observation origin when transforming to driver coordinates.
@@ -546,15 +557,25 @@ def topocentric(body, location, stamp):
 
 
 def apparent_radius(body, distance, pitch, focal_length):
-    km = {"sun": 695700, "moon": 1737.4, "saturn": 60268}.get(body)
+    km = {"sun":695700,"moon":1737.4,"mercury":2439.7,"venus":6051.8,"mars":3396.2,
+          "jupiter":71492,"saturn":60268,"uranus":25559,"neptune":24764}.get(body)
     if km is None or not focal_length or distance is None:
         return None
     angular_radius = math.asin(km/distance.to_value(u.km))*206264.806
     return angular_radius/(206.265*pitch/focal_length)
 
 
-def make_preview(frame, depth):
-    pixels = (frame >> 8).astype(np.uint8) if depth == 16 else frame
+def make_preview(frame, depth, bayer=None, white_balance=False):
+    if white_balance:
+        if bayer and frame.ndim == 2 and min(frame.shape) >= 4:
+            stride = max(1, 2*int(max(frame.shape[1]/1200,frame.shape[0]/900)//2)+1)
+            frame = debayer(frame[::stride,::stride],bayer)
+        if frame.ndim==3 and frame.shape[-1]==3:
+            frame = preview_white_balance(frame,2**depth-1)
+    if np.issubdtype(frame.dtype,np.integer):
+        pixels = (frame >> 8).astype(np.uint8) if depth == 16 else frame.astype(np.uint8,copy=False)
+    else:
+        pixels = np.clip(frame/(256 if depth==16 else 1),0,255).astype(np.uint8)
     image = Image.fromarray(pixels)
     image.thumbnail((1200, 900))
     output = io.BytesIO()
@@ -571,6 +592,25 @@ def crop_at(roi, frame, position):
     left = max(0, min((frame.shape[1]-roi.width)//2*2, left))
     top = max(0, min((frame.shape[0]-roi.height)//2*2, top))
     return frame[top:top+roi.height, left:left+roi.width], left, top
+
+
+async def publish_pointing_preview(frame, camera, body):
+    if run.task and not run.task.done():
+        return
+    window = camera.window
+    display = frame
+    x,y = window.x,window.y
+    if body.roi and not body.track_roi:
+        roi=body.roi
+        left,top=roi.x-window.x,roi.y-window.y
+        if 0<=left and 0<=top and left+roi.width<=frame.shape[1] and top+roi.height<=frame.shape[0]:
+            display=frame[top:top+roi.height,left:left+roi.width]
+            x,y=roi.x,roi.y
+    run.preview=await asyncio.to_thread(make_preview,display,16 if display.dtype.itemsize>1 else 8,
+                                        getattr(camera,"bayer",None),
+                                        bool(getattr(camera,"bayer",None) or display.ndim==3) and preview_white_balance_enabled(body.camera))
+    run.crop=x,y,display.shape[1],display.shape[0]
+    run.version+=1
 
 
 @dataclass
@@ -598,10 +638,14 @@ class VideoRun:
     endpoint: tuple[int,int] | None = None
     source: CameraROIController | None = None
     raw: tuple[np.ndarray,int] | None = None
+    settings: RecordingRequest | None = None
+    lock: "TargetLock | None" = None
 
     def status(self):
-        return {name:getattr(self,name) for name in
-                ("state","error","tracking","frames","dropped","fps","version","last_file","crop","position","mode","recording","preview_note","exposure_ms")}
+        result = {name:getattr(self,name) for name in
+                  ("state","error","tracking","frames","dropped","fps","version","last_file","crop","position","mode","recording","preview_note","exposure_ms")}
+        result["lock"] = self.lock.status() if self.lock else None
+        return result
 
 
 run = VideoRun()
@@ -637,7 +681,7 @@ async def acquire(settings, record, ready):
                 camera = CameraROIController(settings.server, settings.camera)
                 run.endpoint, run.source = (settings.server,settings.camera), camera
                 radius = None
-                if settings.mount and settings.focal_length and settings.target in {"sun", "moon", "saturn"}:
+                if settings.mount and settings.focal_length:
                     mount = motion.Mount(acq.server_url(settings.mount.server_id), settings.mount)
                     _, distance = await asyncio.to_thread(topocentric, settings.target, mount.location, Time.now())
                     radius = apparent_radius(settings.target, distance, camera.pitch, settings.focal_length)
@@ -693,7 +737,8 @@ async def acquire(settings, record, ready):
                     if show:
                         run.crop = x,y,roi.width,roi.height
                         depth = 16 if cropped.dtype.itemsize>1 else 8
-                        run.preview = await asyncio.to_thread(make_preview, cropped,depth)
+                        run.preview = await asyncio.to_thread(make_preview, cropped,depth,camera.bayer,
+                                                             preview_white_balance_enabled(settings.camera))
                         run.version += 1
                         run.fps = (None if camera.snapshotting else camera.max_rate()) or run.frames/max(.001, now-begin)
                         last_preview = now
@@ -739,28 +784,33 @@ def preview():
     return Response(run.preview, media_type="image/jpeg", headers={"Cache-Control":"no-store"})
 
 
+async def begin_capture(kind, settings):
+    if run.task and not run.task.done():
+        raise ValueError("Stop the active video session first")
+    run.stop = asyncio.Event()
+    run.state, run.error, run.tracking, run.mode = "Starting", "", "", settings.mode
+    run.preview_note = ""
+    run.exposure_ms = None
+    run.frames = run.dropped = 0
+    run.position = run.crop = run.preview = run.fps = None
+    run.feature = ((settings.feature_x, settings.feature_y)
+                   if settings.feature_x is not None and settings.feature_y is not None else None)
+    run.recording = kind == "record"
+    run.settings = settings
+    ready = asyncio.get_running_loop().create_future()
+    run.task = asyncio.create_task(acquire(settings,run.recording,ready))
+    await asyncio.shield(ready)
+    return run.status()
+
+
 @router.post("/start/{kind}")
 async def start(kind: Literal["preview","record"], settings: RecordingRequest, digest=Depends(security.require_session)):
     try:
         settings.verify(digest)
         async with start_lock:
-            if run.task and not run.task.done():
-                raise ValueError("Stop the active video session first")
-            run.stop = asyncio.Event()
-            run.state, run.error, run.tracking, run.mode = "Starting", "", "", settings.mode
-            run.preview_note = ""
-            run.exposure_ms = None
-            run.frames = run.dropped = 0
-            run.position = run.crop = run.preview = run.fps = None
-            run.feature = ((settings.feature_x, settings.feature_y)
-                           if settings.feature_x is not None and settings.feature_y is not None else None)
-            run.recording = kind == "record"
-            ready = asyncio.get_running_loop().create_future()
-            run.task = asyncio.create_task(acquire(settings, run.recording, ready))
-            await asyncio.shield(ready)
-            return run.status()
-    except (ValueError, OSError) as exc:
-        raise HTTPException(409, str(exc)) from exc
+            return await begin_capture(kind,settings)
+    except (ValueError,OSError) as exc:
+        raise HTTPException(409,str(exc)) from exc
 
 
 class PreviewExposure(BaseModel):
@@ -781,6 +831,8 @@ async def update_preview_exposure(body: PreviewExposure, digest=Depends(security
         except ValueError as exc:
             raise HTTPException(422,str(exc)) from exc
         run.exposure_ms = body.exposure_ms
+        if run.settings is not None:
+            run.settings = run.settings.model_copy(update={"exposure_ms":body.exposure_ms})
         return {"exposure_ms":run.exposure_ms}
 
 
@@ -798,6 +850,7 @@ async def feature(body: Feature):
 
 
 async def shutdown():
+    await stop_lock()
     if run.stop:
         run.stop.set()
     if run.task and not run.task.done():
@@ -823,7 +876,41 @@ class SolarSystemAutoCenter:
         return east*factor, north*factor
 
     @staticmethod
-    async def center(camera, body, mount, radius, stop, live=False):
+    async def move_offset(mount, east, north, stop, pier=None):
+        motion.ensure_not_cancelled(stop)
+        distance = math.hypot(east,north)
+        initial = SkyCoord(mount.from_driver(*await mount.current(),Time.now()).icrs.frame)
+        goal = initial.directional_offset_by(math.atan2(east,north)*u.rad,distance*u.arcsec)
+        await mount.check_target_altitude(goal)
+        from .guiding import PULSE
+        rates = None
+        if distance <= 18 and abs(initial.dec.deg)<80:
+            with suppress(ValueError,KeyError):
+                controls = await mount.read("motioncontrols")
+                candidate = controls.get("axis_guide_rates",{})
+                _,device,_,_ = indi.selected(mount.url,mount.path+"connected")
+                if (await mount.read("tracking")
+                        and all(isinstance(candidate.get(axis),(float,int)) and candidate[axis]>0 for axis in ("ra","dec"))
+                        and all({positive,negative}<=indi.writable_vector(device,field).keys()
+                                for field,positive,negative in PULSE)):
+                    rates=candidate
+        if rates:
+            if pier is not None and await mount.read("sideofpier")!=pier:
+                raise ValueError("Mount pier side changed during centering")
+            seconds=(-east/(15.041*rates["ra"]*math.cos(initial.dec.rad)),north/(15.041*rates["dec"]))
+            for pulse,duration in zip(PULSE,seconds):
+                motion.ensure_not_cancelled(stop)
+                if abs(duration)>=.001:
+                    await indi.guide_pulse(mount.url,mount.path+"connected",pulse,duration)
+            await asyncio.sleep(.5)
+        else:
+            await mount.slew(goal,stop,correction_deg=distance/3600,expected_pier=pier)
+        actual=SkyCoord(mount.from_driver(*await mount.current(),Time.now()).icrs.frame)
+        shifted_east,shifted_north=initial.spherical_offsets_to(actual)
+        return np.array([shifted_east.arcsec,shifted_north.arcsec])
+
+    @staticmethod
+    async def center(camera, body, mount, radius, stop, live=False, details=None):
         settings = body.model_copy(update={"roi":None, "track_roi":False})
         tracker = PlanetaryTracker()
         scale = 206.265*camera.pitch/body.focal_length
@@ -837,8 +924,9 @@ class SolarSystemAutoCenter:
                 pier = observed
 
         initial_frame = None
+        last_point = None
         async def read_point():
-            nonlocal initial_frame
+            nonlocal initial_frame,last_point
             motion.ensure_not_cancelled(stop)
             if live:
                 if run.source is not camera:
@@ -859,6 +947,8 @@ class SolarSystemAutoCenter:
                     camera.queue.get_nowait()
                 frame, _ = await camera.frame(body.bit_depth)
             motion.ensure_not_cancelled(stop)
+            if not live:
+                await publish_pointing_preview(frame,camera,body)
             image = await asyncio.to_thread(luminance, frame)
             if selected:
                 if tracker.template is None:
@@ -868,46 +958,23 @@ class SolarSystemAutoCenter:
                 x, y = await asyncio.to_thread(tracker.measure, image, body.method, radius)
             # When a user framed a smaller live ROI they are centering in
             # that active sensor window. Full sensor is the default.
-            return np.array([x-(image.shape[1]-1)/2, y-(image.shape[0]-1)/2])
+            desired = ((image.shape[1]-1)/2,(image.shape[0]-1)/2)
+            if not live and body.roi and not body.track_roi:
+                desired = (body.roi.x+(body.roi.width-1)/2-camera.window.x,
+                           body.roi.y+(body.roi.height-1)/2-camera.window.y)
+            last_point=np.array([x,y])
+            return last_point-np.array(desired)
 
-        from .guiding import PULSE
-        pulse_rates = None
-        with suppress(ValueError):
-            controls = await mount.read("motioncontrols")
-            rates = controls.get("axis_guide_rates", {})
-            _, device, _, _ = indi.selected(mount.url, mount.path + "connected")
-            if (await mount.read("tracking")
-                    and all(isinstance(rates.get(axis), (float, int)) and rates[axis] > 0 for axis in ("ra", "dec"))
-                    and all({positive, negative} <= indi.writable_vector(device, field).keys()
-                            for field, positive, negative in PULSE)):
-                pulse_rates = rates
+        async def move(east,north):
+            return await SolarSystemAutoCenter.move_offset(mount,east,north,stop,pier)
 
-        async def move(east, north):
-            motion.ensure_not_cancelled(stop)
-            distance = math.hypot(east,north)
-            stamp = Time.now()
-            initial = mount.from_driver(*await mount.current(), stamp)
-            goal = initial.directional_offset_by(math.atan2(east,north)*u.rad,distance*u.arcsec)
-            await mount.check_target_altitude(goal)
-            if pulse_rates and distance <= 18 and abs(initial.dec.deg) < 80:
-                if pier is not None and await mount.read("sideofpier") != pier:
-                    raise ValueError("Mount pier side changed during visual centering")
-                from math import cos, radians
-                west_seconds = -east / (15.041 * pulse_rates["ra"] * cos(radians(initial.dec.deg)))
-                north_seconds = north / (15.041 * pulse_rates["dec"])
-                for pulse, seconds in zip(PULSE, (west_seconds, north_seconds)):
-                    motion.ensure_not_cancelled(stop)
-                    if abs(seconds) >= .001:
-                        await indi.guide_pulse(mount.url, mount.path + "connected", pulse, seconds)
-                await asyncio.sleep(.5)
-            else:
-                await mount.slew(goal,stop,correction_deg=distance/3600,expected_pier=pier)
-            actual = mount.from_driver(*await mount.current(), Time.now())
-            # A TETE-to-ICRS transform retains the original observation time
-            # on SkyCoord. Compare the ICRS frames without those timestamps.
-            shifted_east, shifted_north = SkyCoord(initial.icrs.frame).spherical_offsets_to(
-                SkyCoord(actual.icrs.frame))
-            return np.array([shifted_east.arcsec,shifted_north.arcsec])
+        async def steady():
+            # Median of three frames resists seeing while calibrating.
+            points=[await read_point() for _ in range(3)]
+            last=last_point.copy()
+            result=np.median(points,axis=0)
+            last_point[:]=last+(result-points[-1])
+            return result
 
         try:
             if not live:
@@ -915,26 +982,56 @@ class SolarSystemAutoCenter:
             try:
                 position = await read_point()
             except TargetLost as exc:
-                message = f"The camera could not verify {body.target.title()}: {exc}. "
-                if body.slew_first:
-                    message = "The mount reached the requested coordinates. " + message
-                raise ValueError(message + "Check the exposure and use the full-sensor preview to locate the target before centering.") from exc
+                if body.slew_first and body.method in {"disk","partial","prominence"} and radius and not selected:
+                    # At long focal length a correctly pointed camera can be
+                    # entirely inside the disk. Probe the predicted limb first.
+                    origin = SkyCoord(mount.from_driver(*await mount.current(),Time.now()).icrs.frame)
+                    spacing = min(1800.,max(radius*scale,min(camera.window.width,camera.window.height)*scale*.55))
+                    position = None
+                    for angle in (0,90,180,270,45,135,225,315):
+                        motion.ensure_not_cancelled(stop)
+                        goal = origin.directional_offset_by(angle*u.deg,spacing*u.arcsec)
+                        await mount.check_target_altitude(goal)
+                        await mount.slew(goal,stop,correction_deg=spacing/3600,expected_pier=pier)
+                        try:
+                            position=await read_point()
+                            break
+                        except TargetLost:
+                            continue
+                    if position is None:
+                        # Return to the ephemeris pointing after a bounded
+                        # search instead of leaving the mount at a failed probe.
+                        await mount.slew(origin,stop,correction_deg=spacing/3600,expected_pier=pier)
+                        raise ValueError(f"No coherent {body.target} limb was visible in the nearby search fields. "
+                                         "Check exposure, focus and focal length.") from exc
+                else:
+                    message = f"The camera could not verify {body.target.title()}: {exc}. "
+                    if body.slew_first:
+                        message = "The mount reached the requested coordinates. " + message
+                    raise ValueError(message + "Check the exposure and use the full-sensor preview to locate the target before centering.") from exc
             if np.linalg.norm(position) <= body.tolerance:
-                return float(np.linalg.norm(position))
+                position = await read_point()
+                if np.linalg.norm(position) <= body.tolerance:
+                    return float(np.linalg.norm(position))
             # Measure optical orientation and handedness in the current pier
             # position. Browser arrow inversion has no role in sky coordinates.
             half_width = (camera.window.width - 1) / 2
             half_height = (camera.window.height - 1) / 2
-            clearance = min(half_width - abs(position[0]), half_height - abs(position[1]))
+            clearance = min(half_width - abs(last_point[0]-half_width),
+                            half_height - abs(last_point[1]-half_height))
+            if body.method in {"disk","partial","prominence"} and not selected:
+                clearance = max(clearance, min(half_width,half_height)*.22)
             # Leave room for both calibration moves even at an arbitrary camera angle.
-            probe = min(75., 35 * scale, clearance * scale / 3)
+            # A larger probe resists seeing at very long focal lengths.
+            probe = min(75., 80 * scale, clearance * scale / 3)
             if probe < 3 * scale:
                 raise ValueError("The target is too close to the preview edge to measure mount response. "
                                  "Use the full sensor or nudge the target inward, then center again.")
+            position = await steady()
             sky_east = await move(probe, 0)
-            after_east = await read_point()
+            after_east = await steady()
             sky_north = await move(0, probe)
-            after_north = await read_point()
+            after_north = await steady()
             measured = np.column_stack((sky_east,sky_north))
             changes = np.column_stack((after_east-position,after_north-after_east))
             if abs(np.linalg.det(measured)) < probe**2*.12:
@@ -943,8 +1040,19 @@ class SolarSystemAutoCenter:
             singular = np.linalg.svd(response, compute_uv=False)*scale
             if not (.25 <= singular[-1] <= singular[0] <= 4 and singular[0]/singular[-1] < 4):
                 raise ValueError("The target measurements did not agree with the mount motion. Verify the focal length and target lock")
+            if details is not None:
+                details["_calibration"] = LockCalibration(response, pier, scale, time.monotonic())
             position = after_north
             maximum = min(360., scale*min(camera.window.width,camera.window.height)*.32)
+            desired = last_point-position
+            far_corner = max(math.hypot(x-desired[0],y-desired[1]) for x in (0,camera.window.width-1)
+                             for y in (0,camera.window.height-1))
+            fills_sensor = (body.method in {"disk","partial","prominence"} and not selected and radius
+                            and radius > far_corner*1.03)
+            if fills_sensor:
+                # When there cannot be a visible limb at center, transfer the
+                # measured limb offset in a single calibrated mount movement.
+                maximum=min(1800.,max(maximum,scale*np.linalg.norm(position)*1.3))
             if selected:
                 maximum = min(maximum, 55*scale)
             for _ in range(10):
@@ -952,8 +1060,25 @@ class SolarSystemAutoCenter:
                 if separation <= body.tolerance:
                     return separation
                 east,north = SolarSystemAutoCenter.correction(position,response,maximum)
-                await move(east,north)
-                next_position = await read_point()
+                actual = await move(east,north)
+                try:
+                    next_position = await read_point()
+                except TargetLost:
+                    projected = position + response @ actual
+                    # The expected absence of the limb is distinct from
+                    # visual confirmation. Bound and verify any remaining
+                    # correction with the measured mount response.
+                    if fills_sensor and np.linalg.norm(projected) < radius-far_corner:
+                        for _ in range(3):
+                            if np.linalg.norm(projected)<=body.tolerance:
+                                if details is not None:
+                                    details["centering_method"]="limb-derived center; verified mount offset (disk fills sensor)"
+                                    details["estimated_center"]=True
+                                return float(np.linalg.norm(projected))
+                            east,north=SolarSystemAutoCenter.correction(projected,response,maximum)
+                            actual=await move(east,north)
+                            projected+=response@actual
+                    raise ValueError("The target contour was lost before the final center could be verified")
                 if np.linalg.norm(next_position) > separation*1.65+body.tolerance:
                     raise ValueError("The target moved away from center. The routine stopped after checking the correction")
                 position = next_position
@@ -964,64 +1089,214 @@ class SolarSystemAutoCenter:
                 await camera.stop()
 
 
-async def plate_center_body(controller, body, mount, stop):
+async def plate_center_body(controller, body, mount, stop, details=None):
+    from astropy.io import fits
+    from astropy.wcs import WCS
     from .astronomy import Coordinates
 
     camera = acq.Camera(controller.url,body.camera)
-    try:
+    logger = logging.getLogger("uvicorn.error")
+    if not shutil.which("solve-field"):
+        raise ValueError("Install Astrometry.net before planetary GoTo")
+    scale = 206.265*controller.pitch/body.focal_length
+    roi = controller.validate_roi(body.roi) if body.roi and not body.track_roi else controller.sensor
+    desired_pixel = np.array([roi.x+(roi.width-1)/2,roi.y+(roi.height-1)/2])
+    maximum = await camera.read("exposuremax")
+    minimum = await camera.read("exposuremin")
+    fov_arcmin=scale*min(controller.width,controller.height)/60
+    gain_field = None
+    original_gain = body.gain
+    high_gain = None
+    with suppress(ValueError,KeyError,AttributeError):
+        gain_field,gain_member=indi.camera_control(controller.device,"gain")
+        original_gain=body.gain if body.gain is not None else await camera.read("gain")
+        limits=await camera.read("gainlimits",optional=True)
+        if limits and original_gain is not None:
+            high_gain=round(min(limits[1],max(original_gain,limits[0]+.75*(limits[1]-limits[0]))))
+
+    async def prepare(gain):
         if "HOR_BIN" in indi.writable_vector(controller.device,"CCD_BINNING"):
             await controller.update("CCD_BINNING",{"HOR_BIN":1,"VER_BIN":1})
         await controller.update("CCD_FRAME",controller.sensor.values())
-        scale = 206.265*controller.pitch/body.focal_length
-        for _ in range(3):
-            expected,_ = await asyncio.to_thread(topocentric,body.target,mount.location,Time.now())
-            options = {"timeout":35,"downsample":1,"radius":5,"scale":scale,
-                       "coordinates":Coordinates(ra=expected.ra.deg,dec=expected.dec.deg)}
-            exposure = 5
+        if gain_field and gain is not None:
+            await controller.update(gain_field,{gain_member:gain})
+
+    async def solve_field(expected, attempts):
+        for index,(exposure,timeout,radius,scale_hint) in enumerate(attempts):
+            motion.ensure_not_cancelled(stop)
+            await prepare(high_gain if index and high_gain is not None else original_gain)
+            seconds=min(maximum,max(minimum,exposure))
+            options={"timeout":timeout,"downsample":1,"radius":radius,"scale":scale_hint,
+                     "coordinates":Coordinates(ra=expected.ra.deg,dec=expected.dec.deg),
+                     "narrowband":index>0}
             try:
-                solution,stamp = await motion.probe(camera,mount,exposure,stop,lambda *args,**kwargs:None,
-                                                    solve_options=options)
+                solution,stamp=await motion.probe(camera,mount,seconds,stop,lambda *args,**kwargs:None,
+                                                  solve_options=options,minimum_stars=4)
+                return solution,stamp,seconds
             except HTTPException as exc:
-                if exc.status_code not in (422, 504):
+                if exc.status_code not in (422,504):
                     raise
-                maximum = await camera.read("exposuremax")
-                exposure = min(10, maximum)
-                options.update(timeout=60, radius=8, scale=None)
-                solution,stamp = await motion.probe(camera,mount,exposure,stop,lambda *args,**kwargs:None,
-                                                    solve_options=options)
-            measured = Coordinates(ra=solution["ra_icrs_deg"],dec=solution["dec_icrs_deg"]).sky()
-            target,_ = await asyncio.to_thread(topocentric,body.target,mount.location,Time(stamp)+(exposure/2)*u.s)
-            separation = measured.separation(target)
-            if separation.arcsec <= body.tolerance*scale:
-                return separation.arcsec/scale
-            if separation.deg>3:
-                raise ValueError("Plate solve found a pointing error outside the solar-system correction range")
-            mount_position = mount.from_driver(*await mount.current(),Time.now())
-            target_now,_ = await asyncio.to_thread(topocentric,body.target,mount.location,Time.now())
-            correction = mount_position.directional_offset_by(measured.position_angle(target_now),
-                                                                measured.separation(target_now))
-            await mount.check_target_altitude(correction)
-            await mount.slew(correction,stop,correction_deg=separation.deg)
-        raise ValueError("Five-second plate-solve centering did not converge")
+                logger.warning("%s star-field solve at %.1fs failed: %s",body.target,seconds,exc.detail)
+        return None
+
+    async def verify_disk(wcs, solution, distance, *, nearby=False):
+        measured_scale=float(np.mean(solution["scale_arcsec_per_pixel"]))
+        planet_radius=apparent_radius(body.target,distance,controller.pitch,206.265*controller.pitch/measured_scale)
+        settings=body.model_copy(update={"roi":None,"track_roi":False,"gain":original_gain})
+        await controller.start_snapshots(settings)
+        try:
+            for ms in dict.fromkeys([body.exposure_ms,max(50,body.exposure_ms),max(250,body.exposure_ms),2000]):
+                motion.ensure_not_cancelled(stop)
+                controller.snapshot_exposure=max(minimum,min(maximum,ms/1000))
+                pixels,_=await controller.snapshot(timeout=controller.snapshot_exposure+12)
+                if nearby:
+                    prediction=desired_pixel
+                    # A separately solved field established the pointing. A
+                    # resolved disk can tolerate a somewhat larger initial
+                    # offset than an unresolved planet.
+                    search_tolerance=max(body.tolerance,25 if (planet_radius or 0)>=4 else 12)
+                else:
+                    current_target,_=await asyncio.to_thread(topocentric,body.target,mount.location,Time.now())
+                    prediction=wcs.world_to_pixel(current_target)
+                    search_tolerance=body.tolerance
+                try:
+                    detected=await asyncio.to_thread(planet_near,luminance(pixels),prediction,planet_radius,search_tolerance)
+                except TargetLost:
+                    continue
+                await publish_pointing_preview(pixels,controller,body)
+                return detected
+            return None
+        finally:
+            await controller.stop()
+
+    async def transfer(desired_sky, target):
+        separation=desired_sky.separation(target)
+        if separation.deg>20:
+            raise ValueError("Plate solve found a pointing error outside the planetary search radius")
+        angle=desired_sky.position_angle(target).rad
+        await SolarSystemAutoCenter.move_offset(mount,separation.arcsec*math.sin(angle),
+                                                separation.arcsec*math.cos(angle),stop)
+
+    async def nearby_recovery():
+        # A planet against a nearly empty field may have no catalog quad at
+        # all. Solve a nearby star field to establish the pointing error,
+        # then bring the independently calculated ephemeris onto the sensor.
+        origin=SkyCoord(mount.from_driver(*await mount.current(),Time.now()).icrs.frame)
+        spacing=min(1.2,max(.35,fov_arcmin/60*2.5))
+        pier=None
+        with suppress(ValueError):
+            observed=await mount.read("sideofpier")
+            if observed in (0,1):
+                pier=observed
+        try:
+            for angle in (0,90,180,270):
+                motion.ensure_not_cancelled(stop)
+                field=origin.directional_offset_by(angle*u.deg,spacing*u.deg)
+                await mount.check_target_altitude(field)
+                await mount.slew(field,stop,correction_deg=spacing,expected_pier=pier)
+                solved=await solve_field(field,((5,30,3,scale),(15,60,5,scale)))
+                if solved is None:
+                    continue
+                solution,_,_=solved
+                wcs=WCS(fits.Header(solution["wcs"])).celestial
+                desired_sky=wcs.pixel_to_world(*desired_pixel).icrs
+                target,distance=await asyncio.to_thread(topocentric,body.target,mount.location,Time.now())
+                logger.info("%s centering using solved nearby star field %.5f°, %.5f°",
+                            body.target,desired_sky.ra.deg,desired_sky.dec.deg)
+                await transfer(desired_sky,target)
+                # The nearby WCS provides camera orientation. Every final
+                # correction still requires a fresh source at the ephemeris.
+                for _ in range(4):
+                    detected=await verify_disk(wcs,solution,distance,nearby=True)
+                    if detected is None:
+                        break
+                    residual=float(np.linalg.norm(detected-desired_pixel))
+                    if residual<=body.tolerance:
+                        if details is not None:
+                            details["centering_method"]="nearby star-field plate solve and planetary image verification"
+                        return residual
+                    await transfer(desired_sky,wcs.pixel_to_world(*detected).icrs)
+        finally:
+            await controller.stop()
+        await mount.slew(origin,stop,expected_pier=pier)
+        raise ValueError("The planet could not be verified after nearby star-field plate solving. "
+                         "Check focus, filter and exposure. The mount returned to its initial ephemeris pointing.")
+
+    try:
+        for iteration in range(5):
+            motion.ensure_not_cancelled(stop)
+            expected,_=await asyncio.to_thread(topocentric,body.target,mount.location,Time.now())
+            solved=await solve_field(expected,((5,40,5,scale),(10,75,12,scale),(20,100,20,None)))
+            if solved is None:
+                if body.slew_first:
+                    return await nearby_recovery()
+                raise ValueError(f"Planetary plate solve failed for the {fov_arcmin:.1f} arcmin field. "
+                                 "Check focus, filter, gain, stars and installed small-field indexes.")
+            solution,stamp,seconds=solved
+            wcs=WCS(fits.Header(solution["wcs"])).celestial
+            target,distance=await asyncio.to_thread(topocentric,body.target,mount.location,Time(stamp)+(seconds/2)*u.s)
+            desired_sky=wcs.pixel_to_world(*desired_pixel).icrs
+            target_pixel=np.array(wcs.world_to_pixel(target),dtype=float)
+            error=float(np.linalg.norm(target_pixel-desired_pixel))
+            logger.info("%s solved field iteration %s: ephemeris pixel %.1f, %.1f, residual %.2f px",
+                        body.target,iteration+1,*target_pixel,error)
+            if not np.isfinite(error):
+                raise ValueError("The planet is outside the solvable camera projection")
+            if error<=body.tolerance:
+                detected=await verify_disk(wcs,solution,distance)
+                if detected is None:
+                    raise ValueError("The star-field solution reached the planet's ephemeris, but no planetary disk "
+                                     "was detected at that location. Check the filter, focus and exposure.")
+                residual=float(np.linalg.norm(detected-desired_pixel))
+                if residual<=body.tolerance:
+                    logger.info("%s verified on short exposure: %.2f px from center",body.target,residual)
+                    return residual
+                target=wcs.pixel_to_world(*detected).icrs
+            else:
+                target,_=await asyncio.to_thread(topocentric,body.target,mount.location,Time.now())
+            await transfer(desired_sky,target)
+        raise ValueError("Planetary centering did not converge within the requested pixel tolerance")
     finally:
         await controller.stop()
+
+
+def stop_lock_sync():
+    lock = run.lock
+    if lock:
+        lock.stop.set()
+    return lock
+
+
+async def stop_lock():
+    lock = stop_lock_sync()
+    if lock and lock.task and not lock.task.done():
+        await asyncio.gather(lock.task, return_exceptions=True)
 
 
 @router.post("/point")
 async def point(body: CenterRequest, digest=Depends(security.require_session)):
     try:
         body.verify(digest)
+        if body.slew_first and body.mode in {"lunar","solar"} and body.feature_x is None:
+            body = body.model_copy(update={"method":"disk"})
         if body.mount is None:
             raise ValueError("Select a connected mount and observing location")
         if body.center and (not body.focal_length or body.camera is None):
             raise ValueError("Connect a video camera and enter the effective focal length before visual centering")
+        if body.lock and not body.center:
+            raise ValueError("Target lock needs visual centering")
         url = acq.server_url(body.mount.server_id)
+        # The lock owns the mount; release it before any GoTo or centering.
+        await stop_lock()
 
         async def target(mount):
             sky, _ = await asyncio.to_thread(topocentric, body.target, mount.location, Time.now())
             return sky
 
         details = {}
+        def progress(message):
+            run.tracking = message
+
         async def slew_and_center(mount, stop):
             result = await MountTrackingManager.change(url, body.mount.number, body.mode)
             if result["warning"] and body.mode == "solar":
@@ -1030,31 +1305,347 @@ async def point(body: CenterRequest, digest=Depends(security.require_session)):
             await mount.check_target_altitude(sky)
             # A user-selected feature already belongs to the current field.
             if body.slew_first and (body.feature_x is None or body.feature_y is None):
-                requested = mount.to_driver(sky, Time.now())
-                logging.getLogger(__name__).info("%s GoTo to apparent RA %.5fh Dec %.5f°",
-                                                body.target,requested.ra.hour,requested.dec.deg)
-                await mount.slew(sky, stop)
+                goal = mount.corrected(sky)
+                requested = mount.to_driver(goal, Time.now())
+                logging.getLogger("uvicorn.error").info("%s GoTo to apparent RA %.5fh Dec %.5f° using %s%s",
+                                                body.target,requested.ra.hour,requested.dec.deg,
+                                                "JPL DE440s" if ephemeris_source()!="builtin" else "approximate built-in ephemeris",
+                                                " with app pointing offset" if goal is not sky else "")
+                progress(f"Slewing to {body.target.title()}")
+                await mount.slew(goal, stop)
             if body.center:
                 live = run.endpoint == (body.server,body.camera) and run.source is not None
                 if live:
                     camera = run.source
                     radius = apparent_radius(body.target,distance,camera.pitch,body.focal_length)
-                    error = await SolarSystemAutoCenter.center(camera,body,mount,radius,stop,live=True)
+                    error = await SolarSystemAutoCenter.center(camera,body,mount,radius,stop,live=True,details=details)
+                    details.setdefault("centering_method","visible disk limb" if body.feature_x is None else "surface feature")
                 else:
                     async with reserve_camera(acq.server_url(body.server),body.camera):
                         camera = CameraROIController(body.server,body.camera)
                         radius = apparent_radius(body.target,distance,camera.pitch,body.focal_length)
-                        if body.mode != "solar" and body.feature_x is None and body.method != "feature" and shutil.which("solve-field"):
-                            try:
-                                error = await plate_center_body(camera,body,mount,stop)
-                                details["centering_method"] = "plate solve"
-                            except (ValueError,HTTPException) as exc:
-                                logging.getLogger(__name__).info("Five-second plate solve unavailable: %s",exc)
-                                error = await SolarSystemAutoCenter.center(camera,body,mount,radius,stop)
+                        if body.slew_first and (body.feature_x is None or body.feature_y is None):
+                            from .body_search import locate_and_center
+                            error = await locate_and_center(camera,body,mount,stop,details,progress)
+                            details.setdefault("centering_method","planetary disk" if body.mode=="planetary"
+                                               else "visible disk limb")
                         else:
-                            error = await SolarSystemAutoCenter.center(camera,body,mount,radius,stop)
+                            error = await SolarSystemAutoCenter.center(camera,body,mount,radius,stop,details=details)
+                            details.setdefault("centering_method","planetary disk" if body.mode=="planetary" else
+                                               "visible disk limb" if body.feature_x is None else "surface feature")
                 details["centering_error_pixels"] = round(error,2)
-        result = await acq.run_manual_motion(body.mount,target,center=slew_and_center,check_altitude=body.slew_first)
-        return {**result, **details}
+        # An active preview is paused for full-sensor acquisition and
+        # restarted with the same settings once pointing ends.
+        async with start_lock:
+            resume = None
+            requires_full_sensor = body.center and (body.mode=="planetary" or body.slew_first)
+            if requires_full_sensor and run.endpoint == (body.server,body.camera) and run.task and not run.task.done():
+                if run.recording:
+                    raise HTTPException(409,"Stop recording before GoTo and center")
+                resume = run.settings
+                run.stop.set()
+                await asyncio.shield(run.task)
+            run.tracking = ""
+            try:
+                result = await acq.run_manual_motion(body.mount,target,center=slew_and_center,check_altitude=body.slew_first)
+            finally:
+                if resume:
+                    try:
+                        await begin_capture("preview",resume.model_copy(update={"seconds":None,
+                            **({"feature_x":None,"feature_y":None} if body.slew_first else {})}))
+                    except (ValueError,OSError) as exc:
+                        details["preview_warning"] = str(exc)
+                        logging.getLogger("uvicorn.error").warning("Could not resume video preview: %s",exc)
+            calibration = details.pop("_calibration", None)
+            if calibration is not None and body.camera is not None:
+                CALIBRATIONS[(body.server, body.camera)] = calibration
+            if body.lock:
+                try:
+                    if not (run.task and not run.task.done() and run.endpoint == (body.server, body.camera)):
+                        fields = RecordingRequest.model_fields.keys()
+                        await begin_capture("preview", RecordingRequest(**{key: value for key, value in
+                            body.model_dump().items() if key in fields}|{"seconds": None, "feature_x": None, "feature_y": None}))
+                    details["lock"] = start_target_lock(LockRequest(
+                        server=body.server, camera=body.camera, mount=body.mount, mode=body.mode, target=body.target,
+                        method=body.method, focal_length=body.focal_length, solar_permit=body.solar_permit))
+                except (ValueError, OSError) as exc:
+                    details["lock_warning"] = str(exc)
+            return {**result, **{key: value for key, value in details.items() if not key.startswith("_")}}
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+class SyncRequest(BaseModel):
+    mode: Mode
+    target: Body
+    mount: motion.MountConfig
+    solar_permit: str | None = None
+
+
+@router.post("/sync")
+async def sync_on_target(body: SyncRequest, digest=Depends(security.require_session)):
+    """The user has centered the body by hand: teach the mount where it is."""
+    require_solar_http(body.mode, body.solar_permit, digest)
+    await stop_lock()
+    found = {}
+
+    async def target(mount):
+        sky, _ = await asyncio.to_thread(topocentric, body.target, mount.location, Time.now())
+        found["sky"] = sky
+        return sky
+
+    async def sync(mount, stop):
+        believed = await mount.belief()
+        found["error_arcmin"] = round(believed.separation(found["sky"]).arcmin, 1)
+        found["method"] = await mount.sync(found["sky"])
+
+    result = await acq.run_manual_motion(body.mount, target, center=sync, check_altitude=True)
+    return {**result, "pointing_error_arcmin": found["error_arcmin"], "mount_sync": found["method"]}
+
+
+@dataclass
+class LockCalibration:
+    """Image displacement in pixels per arcsec of east and north mount motion."""
+    response: np.ndarray
+    pier: int | None
+    scale: float
+    created: float
+
+
+CALIBRATIONS: dict[tuple[int, int], LockCalibration] = {}
+
+
+class LockRequest(BaseModel):
+    server: int = Field(ge=1)
+    camera: int = Field(ge=1)
+    mount: motion.MountConfig
+    mode: Mode
+    target: Body
+    method: Method
+    focal_length: float = Field(gt=0, le=20000)
+    solar_permit: str | None = None
+    deadband: float = Field(default=3, ge=.5, le=50)
+    enabled: bool = True
+
+
+@dataclass
+class TargetLock:
+    request: LockRequest
+    stop: asyncio.Event
+    task: asyncio.Task | None = None
+    state: str = "Starting"
+    method: str = ""
+    corrections: int = 0
+    error_px: float | None = None
+    active: bool = True
+    anchor: tuple[float, float] | None = None
+
+    def status(self):
+        return {"state": self.state, "method": self.method, "corrections": self.corrections,
+                "error_px": None if self.error_px is None else round(self.error_px, 2), "active": self.active,
+                "anchor": None if self.anchor is None else [round(value, 1) for value in self.anchor]}
+
+
+LOCK_VIDEO_GRACE = 120
+
+
+def start_target_lock(request):
+    if run.lock and run.lock.active:
+        raise ValueError("A target lock is already active")
+    lock = TargetLock(request, asyncio.Event())
+    run.lock = lock
+    lock.task = asyncio.create_task(lock_loop(lock))
+    return lock.status()
+
+
+async def lock_loop(lock):
+    from .acquisition import Cancelled
+    request = lock.request
+    endpoint = (request.server, request.camera)
+    claimed = False
+    try:
+        async with acq.coordinator.controls:
+            if acq.coordinator.mount_job:
+                raise ValueError("Another operation is using the mount")
+            await motion.require_idle_guider()
+            acq.coordinator.mount_job = "video-lock"
+            claimed = True
+        url = acq.server_url(request.mount.server_id)
+        config = request.mount.model_copy()
+        config.identity = await motion.identity(url, "telescope", config.number)
+        mount = motion.Mount(url, config)
+        mount.system = await mount.read("equatorialsystem")
+        if not await mount.read("tracking"):
+            raise ValueError("Turn mount tracking on before locking on the target")
+        pier = None
+        with suppress(ValueError, indi.Unsupported):
+            observed = await mount.read("sideofpier")
+            pier = observed if observed in (0, 1) else None
+        tracker = PlanetaryTracker()
+        mode = "planet" if request.mode == "planetary" else request.method
+        state = {"stamp": 0, "origin": None, "radius": None, "scale": None}
+
+        def measure(image, origin):
+            # Feature templates live in frame coordinates: follow window moves.
+            if state["origin"] is not None and origin != state["origin"] and tracker.last is not None:
+                tracker.last = (tracker.last[0]+state["origin"][0]-origin[0], tracker.last[1]+state["origin"][1]-origin[1])
+            state["origin"] = origin
+            if mode == "surface":
+                return tracker.feature(image)
+            return tracker.measure(image, mode, state["radius"])
+
+        async def sample(timeout=4.):
+            """('ok', sensor point) | ('lost', message) | ('video', None)."""
+            deadline = time.monotonic()+timeout
+            while not lock.stop.is_set():
+                source, raw = run.source, run.raw
+                if source is not None and run.endpoint == endpoint and raw and raw[1] > state["stamp"]:
+                    frame, stamp = raw
+                    state["stamp"] = stamp
+                    if state["scale"] is None:
+                        state["scale"] = 206.265*source.pitch/request.focal_length
+                        location = mount.location
+                        _, distance = await asyncio.to_thread(topocentric, request.target, location, Time.now())
+                        state["radius"] = apparent_radius(request.target, distance, source.pitch, request.focal_length)
+                    origin = (source.window.x, source.window.y)
+                    image = await asyncio.to_thread(luminance, frame)
+                    try:
+                        x, y = await asyncio.to_thread(measure, image, origin)
+                    except TargetLost as exc:
+                        return "lost", str(exc), image
+                    return "ok", np.array([x+origin[0], y+origin[1]]), image
+                if time.monotonic() >= deadline:
+                    return "video", None, None
+                await asyncio.sleep(.04)
+            raise Cancelled("Target lock released")
+
+        async def steady(count=3):
+            points = []
+            for _ in range(count*3):
+                kind, value, _ = await sample()
+                if kind == "ok":
+                    points.append(value)
+                    if len(points) >= count:
+                        return np.median(points, axis=0)
+            raise TargetLost("The target could not be measured steadily for locking")
+
+        # Choose what to follow. A disk that fills the sensor has no limb, so
+        # lock on the highest-contrast surface detail near the center.
+        lock.state = "Measuring target"
+        while True:
+            kind, value, image = await sample(LOCK_VIDEO_GRACE)
+            if kind == "video":
+                raise ValueError("No live video from the locked camera. Start a preview or recording first")
+            if kind == "ok":
+                break
+            if mode == "planet" or mode == "surface":
+                raise ValueError(f"Lock could not find {request.target.title()} in the live video: {value}")
+            x, y = contrast_point(image)
+            tracker.lock(image, x, y)
+            mode = "surface"
+        lock.method = {"planet": "planetary disk", "surface": "surface detail"}.get(mode, "disk limb")
+        anchor = await steady()
+        lock.anchor = tuple(map(float, anchor))
+        scale = state["scale"]
+
+        calibration = CALIBRATIONS.get(endpoint)
+        if calibration is None or calibration.pier != pier or time.monotonic()-calibration.created > 6*3600 \
+                or abs(calibration.scale-scale) > .02*scale:
+            lock.state = "Calibrating mount response"
+            probe = min(30., max(4*scale, 40*scale))
+            start = await steady()
+            east = await SolarSystemAutoCenter.move_offset(mount, probe, 0, lock.stop, pier)
+            after_east = await steady()
+            north = await SolarSystemAutoCenter.move_offset(mount, 0, probe, lock.stop, pier)
+            after_north = await steady()
+            measured = np.column_stack((east, north))
+            if abs(np.linalg.det(measured)) < probe**2*.12:
+                raise ValueError("The mount did not move far enough to calibrate the target lock")
+            response = np.column_stack((after_east-start, after_north-after_east)) @ np.linalg.inv(measured)
+            singular = np.linalg.svd(response, compute_uv=False)*scale
+            if not (.25 <= singular[-1] <= singular[0] <= 4 and singular[0]/singular[-1] < 4):
+                raise ValueError("Lock calibration did not agree with the mount motion. Check the focal length")
+            calibration = LockCalibration(response, pier, scale, time.monotonic())
+            CALIBRATIONS[endpoint] = calibration
+
+        width = min(run.source.width, run.source.height) if run.source else 1000
+        maximum = min(20., .2*width*scale)
+        lock.state = f"Locked on {lock.method}"
+        logging.getLogger("uvicorn.error").info("%s lock engaged using %s at %.1f, %.1f px",
+                                                request.target, lock.method, *anchor)
+        missing_since = lost_since = None
+        # Proportional correction plus an integral term that learns a steady
+        # drift (imperfect lunar/solar rate, polar alignment) and cancels it.
+        integral = np.zeros(2)
+        while not lock.stop.is_set():
+            points = []
+            window_end = time.monotonic()+1.
+            kind = message = None
+            while time.monotonic() < window_end and len(points) < 5:
+                kind, message, _ = await sample(2.)
+                if kind == "ok":
+                    points.append(message)
+                elif kind == "video":
+                    break
+            if not points:
+                now = time.monotonic()
+                if kind == "video":
+                    missing_since = missing_since or now
+                    lock.state = "Waiting for video (lock held)"
+                    if now-missing_since > LOCK_VIDEO_GRACE:
+                        raise ValueError("Lock released: no live video for two minutes")
+                else:
+                    lost_since = lost_since or now
+                    lock.state = f"Target lost, holding: {message}"
+                await asyncio.sleep(.3)
+                continue
+            missing_since = lost_since = None
+            if pier is not None:
+                with suppress(ValueError, indi.Unsupported):
+                    if await mount.read("sideofpier") not in (pier, -1):
+                        raise ValueError("Lock released: the mount changed pier side")
+            error = np.median(points, axis=0)-anchor
+            lock.error_px = float(np.linalg.norm(error))
+            integral = integral+.3*error
+            limit = 4*request.deadband+10
+            if np.linalg.norm(integral) > limit:
+                integral *= limit/np.linalg.norm(integral)
+            command = .7*error+integral
+            if lock.error_px <= request.deadband and np.linalg.norm(command) < max(.5, request.deadband/2):
+                lock.state = f"Locked on {lock.method} · {lock.error_px:.1f} px"
+                continue
+            if lock.error_px <= request.deadband:
+                command = integral
+            east, north = SolarSystemAutoCenter.correction(command, calibration.response, maximum)
+            await SolarSystemAutoCenter.move_offset(mount, east, north, lock.stop, pier)
+            lock.corrections += 1
+            lock.state = f"Locked on {lock.method} · corrected {lock.error_px:.1f} px"
+            state["stamp"] = time.time_ns()
+        lock.state = "Released"
+    except Cancelled:
+        lock.state = "Released"
+    except (ValueError, TargetLost, indi.Unsupported, KeyError) as exc:
+        logging.getLogger("uvicorn.error").warning("Target lock stopped: %s", exc)
+        lock.state = f"Stopped: {exc}"
+    except Exception as exc:
+        logging.getLogger("uvicorn.error").exception("Target lock failed")
+        lock.state = f"Stopped: {exc}"
+    finally:
+        lock.active = False
+        if claimed and acq.coordinator.mount_job == "video-lock":
+            acq.coordinator.mount_job = None
+
+
+@router.post("/lock")
+async def target_lock(body: LockRequest, digest=Depends(security.require_session)):
+    require_solar_http(body.mode, body.solar_permit, digest)
+    if not body.enabled:
+        await stop_lock()
+        return run.lock.status() if run.lock else None
+    try:
+        if run.endpoint != (body.server, body.camera) or run.source is None:
+            raise ValueError("Start a video preview or recording on this camera first")
+        await stop_lock()
+        return start_target_lock(body)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc

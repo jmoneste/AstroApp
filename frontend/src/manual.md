@@ -15,7 +15,7 @@ Pending frames are complete only after the FITS has been stored. **Delete all fi
 Saved profiles and their active selection are stored on the mini PC. Opening AstroApp in a different browser restores the active profile, including device assignments, optics and saved workflow preferences. Use **Save to profile** after changing rig equipment, reducer or guide scope.
 
 1. Attach and power your equipment. Expand **Driver connection and diagnostics** and select **Refresh local devices**. The list should contain physically detected equipment. **Read state** shows the current driver readings.
-2. For a generic USB serial adapter, open **Identify a USB serial device**, select the matching driver and attached port, and set the baud rate only if your controller requires a specific value. **Verify and connect** runs the driver handshake. Keep generic adapters in their verified USB sockets.
+2. For a generic USB serial adapter, open **Identify a USB serial device**, select the matching driver and attached port, and set the baud rate only if your controller requires a specific value. **Verify and connect** runs the driver handshake. Keep generic adapters in their verified USB sockets. For an EQ6-R Pro, the EQMod driver automatically identifies its motor controller at 115200 baud (direct USB) or 9600 baud (EQMOD cable). To set it manually, disconnect the mount, use Read state in Driver connection and diagnostics, select the attached serial port and baud rate, then connect again.
 3. Assign equipment under its device submenu. Select **Telescope or lens** and **Guide scope** from the Equipment Database. The telescope supplies focal length for framing. The guide scope supplies focal length to the guiding profile. Select an OAG from the same dropdown to use the main telescope or lens focal length automatically.
 4. Choose **New profile** or **Edit profile**. Give the rig a name, enter its latitude and longitude in decimal or degrees/minutes/seconds, set elevation in metres, and enter the minimum altitude used by visibility and pointing workflows. Save when done.
 5. Select a saved profile to reconnect its assigned equipment. **Connect All** verifies connections. If an assigned device is missing, AstroApp names it in a dismissible message. **Disconnect All** releases connected drivers. **Delete profile** removes the configuration after confirmation.
@@ -23,6 +23,8 @@ Saved profiles and their active selection are stored on the mini PC. Opening Ast
 On LAN HTTP, **Location** can use a GPS receiver attached to Ubuntu through gpsd. To use the phone or tablet location, open AstroApp over trusted HTTPS and allow location access. Manual coordinates work on both HTTP and HTTPS. For DSLR and mirrorless preparation, open the connection guide below.
 
 ## Main camera
+
+**Auto white balance** neutralizes color casts in the display preview and leaves the original scientific pixel values intact. **Enable anti-dew heater** appears when the camera driver provides a controllable heater. If available, the saved heater level is restored when re-enabled. Mark camera heater capability in Equipment Database.
 
 1. Choose the connected imaging camera and press **Connect** if its driver is disconnected. Read the sensor temperature, cooler state and cooler power separately.
 2. Enter the temperature setpoint using **Set temperature**. Turn cooling on or off separately and allow the sensor to stabilize before collecting matched calibration data. A setpoint is a target, while cooler power shows the current effort when supported.
@@ -92,7 +94,7 @@ Check which equipment is fed by an outlet before switching it off. Power control
 3. Select **Take preview** and inspect **Latest exposure**. Crosshair adds a centering reference. Zoom magnifies the display. The ADU histogram shows the linear pixel distribution and its zoom control expands the displayed data range.
 4. Select a camera tile to expand its image and histogram. Compare centering and clipping for each optical train.
 
-Preview keeps a temporary frame. Use Autorun, Session Planner or Calibration Frames to archive science or calibration FITS.
+Preview keeps a temporary frame. Use Quick Run, Session Planner or Calibration Frames to archive science or calibration FITS.
 
 ## Focus
 
@@ -158,7 +160,7 @@ For mosaics, the exposure groups apply to each planned panel. Review the estimat
 
 Manual coordinates provide a position. Comet-rate compensation needs a motion estimate for the observing time.
 
-## Autorun
+## Quick Run
 
 1. Enter the target name and select the connected camera or Side by Side. Choose the intended filter per group or keep the current EFW slot.
 2. Add light groups using the exposure editor. **Count** is the number of frames, **Delay** is the spacing between exposures, and optional gain, offset, bin and temperature values override the applicable settings for that group. Edit or delete groups in the table.
@@ -168,8 +170,10 @@ Manual coordinates provide a position. Comet-rate compensation needs a motion es
 ## Guiding
 
 1. Assign the mount and camera and save guiding settings in **Profile management → Guide Camera**. Return to Guiding and verify the displayed guide camera and selected profile.
-2. Start tracking and use **Loop** to check exposure, focus and star signal. Auto-select the star field or pick a suitable star in the guide preview. Use zoom and stretch to inspect it.
-3. Use **Slew and calibrate** after confirming clearance. **Use current side of pier** asks the assistant to target the equator near the meridian on that side. The read-only calibration step uses guide-camera pixel scale and the mount's reported shared pulse-guide rate. AstroApp measures RA and Dec and saves a valid calibration to the guide profile.
+2. Start tracking and use **Loop** to check exposure, focus and star signal. Click a star in the guide preview to make it the **primary** guide star, or let AstroApp choose a bright, isolated star away from the edges. With **Multi-star guiding** (default) up to eight more stars are locked as **backups**: when they agree with the primary they refine its measurement, and if the primary is lost (cloud, edge, satellite) the best backup is promoted without moving the lock position. The primary star is ringed in green.
+3. Use **Slew and calibrate** after confirming clearance, or **Calibrate in current position**. Calibration follows PHD2: the step is calculated like PHD2's calculator from the guide focal length, guide-camera pixel size and binning, the mount's guide rate and the current declination (25 px in about 12 steps, at least 6 steps, Dec limited to 60°, rounded up to 50 ms). AstroApp moves West until the star travels 25 px, returns East, clears Dec backlash with North pulses until the star moves steadily, moves North 25 px and returns South. Rates are fitted over every step, so seeing at long focal lengths (OAG, SCT) does not invalidate calibration. PHD2's checks (few steps, axes more than 12.5° from perpendicular, unexpected RA/Dec rate ratio) appear as advisories. Enable **Assume Dec orthogonal to RA** if RA periodic error disturbs the Dec measurement.
+   **Meridian flip:** the calibration is flipped automatically after a flip, including when the mount flips by itself while guiding. RA always reverses. **Auto flip DEC after meridian flip** (PHD2 "Reverse Dec output after meridian flip") also reverses Dec; it is always on for OnStep and optional for other mounts. If Dec runs away right after a flip, toggle it.
+   Guide algorithms use PHD2 defaults: RA Hysteresis (10 % hysteresis, 70 % aggression), Dec ResistSwitch (100 % aggression, reversal only after three deflections or one larger than 3× min-move with fast switch), 2500 ms maximum pulses and a 15 px search region.
 4. Start guiding. Check RA and Dec error traces, total RMS, correction bars and star measurements. Change the graph window to inspect longer or shorter intervals. Pause or stop guiding with the corresponding control.
 5. Use **Dither now** between exposures, or use the guide profile's dither settings for automated acquisition. Capture a covered guide dark library if needed and download the session CSV to review the time series.
 6. Under **Guiding logs**, select a recorded session to inspect RA and DEC errors, RMS, lost-star counts and recovery events. Download a PHD2-compatible guide log for external analysis in PHD2 Log Viewer.
@@ -262,6 +266,16 @@ Use the contents and search to find a workspace by name, control or task. Open a
 
 ## Video Capture
 
+Solar-system GoTo uses the local JPL DE440s ephemeris for apparent, topocentric coordinates. An unsynced mount often lands a few degrees away, so after the GoTo AstroApp looks for the target in the camera instead of trusting the mount:
+
+- **Found in the GoTo field:** it is centered directly.
+- **Not found, wide field at night (8 arcmin or more, not the Sun):** the star field is plate-solved, the mount is synced to the solved position and the GoTo is repeated.
+- **Still not found:** a square spiral of fields is searched around the ephemeris position, up to the **Search radius** (default 2°, at most 220 fields). Narrow planetary fields cover much less than the radius; the message says how far the search reached.
+- **Moon and Sun:** any part of the disk counts as a sighting. When the sensor sits inside the disk, AstroApp steps outward to the limb. If the disk is much larger than the field (for example a Quark or a long focal length), it measures the limb distance at several points around the disk and computes the center by trilateration.
+- After centering, the mount is **synced on the body** (INDI sync), so the next GoTo to any nearby target lands close. If the driver has no sync, AstroApp keeps the measured pointing offset for later solar-system GoTos for eight hours.
+
+If the target is still out of reach, center it by hand with the mount arrows (or a finder) and press **Sync mount on target**, then GoTo again.
+
 Use Video Capture for short, continuously streamed exposures of the planets, Moon, or Sun. Assign a video-capable INDI main camera and the mount in Profile management. Set the observing site and telescope or lens in the profile before using visual GoTo. Use one main camera per video session.
 
 ### Planetary
@@ -289,7 +303,17 @@ Use Video Capture for short, continuously streamed exposures of the planets, Moo
 
 1. **Native** reads the full sensor. The presets center a fixed crop, subject to sensor geometry and the driver's alignment limits. **Custom** uses pixel coordinates measured from the upper-left of the full sensor. Enter X, Y, width and height, or draw a rectangle on a live preview. A drawn ROI applies on the next start.
 2. Fixed crops request camera subframing. **Center & Track within ROI** keeps the camera on full sensor readout and moves the output crop within it. This maintains constant recorded dimensions and Bayer parity. It requires enough margin to follow the target and uses full-sensor bandwidth. When the target is lost, the output crop holds its last position.
-3. Enter the effective focal length in mm. **Center current field** refines the field already in view. Manual arrow inversion has no effect on GoTo coordinates or visual centering. **Centering tolerance** is in sensor pixels. Corrections are bounded, and an ambiguous frame or a mount error ends visual centering. Use **Abort slew** for an active pointing operation.
+3. Enter the effective focal length in mm. **Center current field** refines the field already in view. Manual arrow inversion has no effect on GoTo coordinates or visual centering. **Centering tolerance** is in sensor pixels. Corrections are bounded, and an ambiguous frame or a mount error ends visual centering. Use **Abort slew** for an active pointing operation. **Lock tracking on the target after centering** (on by default) starts closed-loop mount guiding: AstroApp measures the planetary disk or the lunar/solar limb in the live video and sends guide pulses so the target stays at its locked position. When the disk fills the sensor and no limb is visible, the lock follows the highest-contrast surface detail near the center instead. The lock learns a steady drift (imperfect lunar or solar rate, polar alignment) and cancels it. Use **Lock on target** during any preview or recording and **Release lock** to stop. The lock keeps the mount while active and survives switching from preview to **Record SER**; it waits up to two minutes for video to resume.
 4. Stop preview and choose **Record SER**. Video uses 16-bit raw capture. Set a duration or leave it blank to stop manually. AstroApp records the raw stream and serves a separate JPEG preview. The rate depends on camera settings, driver stream limits, USB, ROI, and storage. The display shows skipped frames when processing cannot keep up.
 5. **Stop video** closes the recording. Download the latest SER from the workspace or retrieve it from `Video/<UTC date>/<target>/` under the configured capture root. A recording continues on the mini PC when the browser disconnects. **Cancel acquisitions** also requests video stop.
-6. If no raw preview appears, check whether the driver exposes INDI video streaming and the requested pixel depth. Video reserves its camera. Use the floating **Mount controls** during preview or video. With video idle, Planetary and Lunar **GoTo and center** first try five-second exposures and a local Astrometry.net solve. When stars cannot be solved, they use visual centering. Solar mode uses visual centering. A workflow that already controls the mount, such as guiding or automated pointing, must finish before manual mount movement. Some cameras cannot stream at native resolution over their current connection. Preview tries full-resolution snapshots and then a smaller stream, reporting the actual dimensions.
+6. If no raw preview appears, check whether the driver exposes INDI video streaming and the requested pixel depth. Video reserves its camera. Use the floating **Mount controls** during preview or video. A workflow that already controls the mount, such as guiding or automated pointing, must finish before manual mount movement. Some cameras cannot stream at native resolution over their current connection. Preview tries full-resolution snapshots and then a smaller stream, reporting the actual dimensions.
+
+### Mount sync, travel limits and centering defaults
+
+In Profile management, choose the observing site's timezone and DST setting. Leave manual local date and time blank to use current time. Open the Mount device's Mount sync card to compare the reported location and UTC with the profile, then press Sync to mount. The mount is also synchronized when connected.
+
+In the EAF device card, enter the maximum travel in steps and save it. A ZWO EAF uses its INDI-reported hardware limit. For drivers without a writable limit, AstroApp enforces the saved local limit for manual and automated focus movements.
+
+Expand GoTo/Center plate-solving defaults to configure broadband and narrowband exposure, gain and retry counts independently. For a manual filter, select narrowband mode when appropriate. With an electronic filter wheel, mark narrowband filters using NB on the EFW device page and save the profile. Individual exposure and gain overrides use the matching defaults when blank. The acquisition queue displays the time to the meridian flip, the elapsed and remaining wait, the active flip, and its successful completion.
+
+For a Fastar-compatible Celestron 8SE/C8, select Starizona HyperStar 8 v4 (C8) under Reducer or Barlow in Profile management. The supplied model uses 390 mm effective focal length (approximately f/1.9). Each HyperStar is specific to its telescope model. For a different HyperStar, add an equipment entry in the HyperStar category and enter the multiplier as effective focal length divided by native focal length. Save the profile to apply the optical multiplier in all focal-length calculations.

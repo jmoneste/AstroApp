@@ -80,7 +80,7 @@ def profiles():
 
 
 SETTING_READS = {
-    "camera": ("gain", "offset", "binx", "biny", "cooleron"),
+    "camera": ("gain", "offset", "binx", "biny", "cooleron", "auto_white_balance", "antidew"),
     "filterwheel": ("names", "position", "focusoffsets"),
     "switch": ("powerstatus",),
     "focuser": ("position",),
@@ -97,7 +97,7 @@ async def capture_profile(profile, existing=None):
                 raise HTTPException(422, "Choose a telescope or lens from Equipment Database")
         if profile.optical_accessory_id is not None:
             accessory = db.execute("SELECT category,properties FROM equipment WHERE id=?", (profile.optical_accessory_id,)).fetchone()
-            if (not accessory or accessory["category"] not in {"Barlow","Reducer","Extender","Accessory"}
+            if (not accessory or accessory["category"] not in {"Barlow","Reducer","Extender","HyperStar","Accessory"}
                     or json.loads(accessory["properties"]).get("multiplier") != profile.optical_multiplier):
                 raise HTTPException(422, "Choose a matching reducer or Barlow from Equipment Database")
         if profile.guide_scope_id is not None:
@@ -197,7 +197,7 @@ async def save_profile(profile, ident=None):
 PREFERENCE_KEYS = {
     "astroapp.focus.settings", "astroapp.refocus.settings", "astroapp.capture.target",
     "astroapp.capture.camera", "astroapp.survey-source", "astroapp.mount.zone",
-    "astroapp.mount.dst", "astroapp.fullMoonAvoidance", "astroapp.moonSeparation",
+    "astroapp.mount.dst", "astroapp.mount.manual", "astroapp.fullMoonAvoidance", "astroapp.moonSeparation",
     "astroapp.target-field-fill", "astroapp.guiding.current-pier", "astroapp.favorite-objects",
     "astroapp.planner.framing", "astroapp.visibility.settings", "astroapp.camera-angle.settings",
     "astroapp.video.settings", "astroapp.framing.settings", "astroapp.goto.settings",
@@ -318,6 +318,11 @@ async def restore_settings(entry, settings):
                 await camera.write(member, **{"Bin" + axis.upper(): settings[member]})
         if "setpoint" in settings and await camera.read("cansetccdtemperature", optional=True):
             camera.save_setpoint(max(-15, settings["setpoint"]))
+        for key in ("auto_white_balance", "antidew"):
+            if isinstance(settings.get(key), bool):
+                current = await camera.read(key, optional=True)
+                if current is not None and current != settings[key]:
+                    await camera.write(key, Enabled=settings[key])
         cooler = settings.get("cooleron")
         if (isinstance(cooler, bool) and await camera.read("canswitchcooler", optional=True)
                 and (not cooler or "setpoint" not in settings)

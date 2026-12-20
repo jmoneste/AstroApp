@@ -40,6 +40,8 @@ class Client(IPyClient):
         self.guide_updates = {}
         self.slew_updates = {}
         self.home_updates = {}
+        self.onstep_status_updates = {}
+        self.home_positions = {}
         self.motion_updates = {}
         self.connection_lock = asyncio.Lock()
         self.serial_sessions = {}
@@ -83,12 +85,14 @@ class Client(IPyClient):
             self.power_updates.clear()
             self.power_alerts.clear()
             self.sensor_temperatures.clear()
+            self.home_positions.clear()
             self.images.clear()
             self.pending.clear()
         if event.eventtype == "Delete" and event.vectorname in (None, "CCD_TEMPERATURE"):
             self.sensor_temperatures.pop(event.devicename, None)
         if event.eventtype == "Set" and event.vectorname == "CONNECTION" and event.get("DISCONNECT") == "On":
             self.sensor_temperatures.pop(event.devicename, None)
+            self.home_positions.pop(event.devicename,None)
         if event.vectorname == "CCD_TEMPERATURE" and event.eventtype in ("Define", "Set"):
             for raw in event.values():
                 with suppress(ValueError, TypeError):
@@ -111,6 +115,8 @@ class Client(IPyClient):
             self.motion_updates[key] = self.motion_updates.get(key, 0) + 1
         if event.eventtype == "Set" and event.vectorname == "TELESCOPE_HOME":
             self.home_updates[event.devicename] = self.home_updates.get(event.devicename, 0) + 1
+        if event.eventtype == "Set" and event.vectorname == "OnStep Status":
+            self.onstep_status_updates[event.devicename] = self.onstep_status_updates.get(event.devicename,0)+1
         if event.eventtype == "SetBLOB" and event.devicename in self.pending and event.vectorname == "CCD1":
             for name, value in event.items():
                 if event.sizeformat[name][1].lower() == ".fits" and len(value) <= 256*1024**2:
@@ -165,13 +171,17 @@ def enabled(device,field,member):
     return value(device,field,member)=="On"
 
 
+def kind_is_powerbox(device):
+    return getattr(device, "devicename", None) in ("TerransPowerBoxGoV2", "WandererBox Pro V3")
+
+
 def kinds(device):
     try:
         flags=int(value(device,"DRIVER_INFO","DRIVER_INTERFACE"))
         supported = [kind for mask,kind in INTERFACES.items() if flags&mask]
     except (ValueError,TypeError):
         supported = [kind for kind,field in PRIMARY.items() if field in device and device[field].enable]
-    if getattr(device, "devicename", None) == WANDERER_PRO_V3 and "switch" not in supported:
+    if kind_is_powerbox(device) and "switch" not in supported:
         supported.append("switch")
     return supported
 
@@ -196,13 +206,22 @@ async def devices(url):
             if not device.enable:
                 continue
             for kind in kinds(device):
+                if kind=="telescope" and device_connected(device) and hasattr(backend,"home_positions") and name not in backend.home_positions:
+                    with suppress(ValueError,KeyError):
+                        if vector(device,"EQUATORIAL_EOD_COORD").state!="Busy":
+                            backend.home_positions[name]=mount_home_position(device)
                 db.execute("INSERT OR IGNORE INTO indi_devices(name,kind) VALUES(?,?)",(name,kind))
                 ident=db.execute("SELECT id FROM indi_devices WHERE name=? AND kind=?",(name,kind)).fetchone()[0]
                 cooling = {}
                 if kind == "camera":
                     cooling = {"CanSetTemperature": can_set_temperature(device),
                                "CanSwitchCooler": can_switch_cooler(device)}
-                found.append({**cooling, "DeviceName":display_name(name), "DSLR": kind == "camera" and dslr.is_dslr(name),"DeviceType":kind,"DeviceNumber":ident,"Connected":device_connected(device),
+                serial = {}
+                with suppress(Unsupported, KeyError, ValueError):
+                    baud = next((key for key,val in vector(device,"DEVICE_BAUD_RATE").items() if val=="On"),None)
+                    if baud is not None:
+                        serial["SerialBaud"] = int(baud.removeprefix("BAUD_"))
+                found.append({**serial, **cooling, "DeviceName":display_name(name), "DSLR": kind == "camera" and dslr.is_dslr(name),"DeviceType":kind,"DeviceNumber":ident,"Connected":device_connected(device),
                               "SerialConfigurable":"DEVICE_PORT" in device and device["DEVICE_PORT"].enable,
                               "UniqueID":str(uuid.uuid5(uuid.NAMESPACE_URL,f"local-indi/{kind}/{name}"))})
     return found
@@ -286,6 +305,7 @@ def serial_device_ports(backend, ports):
     matches = {}
     explicit_models = {
         "LX200 OnStep": ("onstep",),
+        "EQMod Mount": ("skywatcher", "eqmod"),
         "ZWO AM5": ("zwo_systems_zwo_device", "zwo_am5"),
         "MyFocuserPro2": ("myfocuserpro2", "gemini_eaf"),
         "TerransPowerBoxGoV2": ("terrans",),
@@ -388,7 +408,7 @@ async def present_devices(url, *, rescan=False, only=None):
                 if enabled(device, "CONNECTION_MODE", "CONNECTION_TCP"):
                     continue
             real = serial_port(device)
-            if real in ports and matching_serial_session(backend, device, real):
+            if real in ports and (matching_serial_session(backend, device, real) or kind_is_powerbox(device)):
                 continue
             stale.add(name)
             with suppress(ValueError):
@@ -418,6 +438,11 @@ async def present_devices(url, *, rescan=False, only=None):
                     continue
         assigned = matches.get(name, [])
         real = serial_port(device)
+        if entry["Connected"] and real in ports and kind_is_powerbox(device):
+            if name not in backend.serial_sessions or not matching_serial_session(backend,device,real):
+                remember_serial(backend, device, ports)
+            output.append({**entry, "Port": preferred_serial_link(ports[real])})
+            continue
         if entry["Connected"] and (real not in ports or not matching_serial_session(backend, device, real)):
             stale.add(name)
             continue
@@ -544,6 +569,80 @@ def can_switch_cooler(device):
     return not dslr.is_dslr(device.devicename) and {"COOLER_ON", "COOLER_OFF"} <= writable_vector(device, "CCD_COOLER").keys()
 
 
+
+# Vendor SDK camera controls are exposed as INDI switches or numbers.
+def antidew_control(device):
+    aliases = {"antidew", "antidewheater", "antidewheaterpower", "dewheater", "dewheaterpower",
+               "windowheater", "windowheaterpower", "heater", "heaterpower", "dewremoval", "dewremovalpower",
+               "lensheater", "lensheaterpower", "lensheaterpowerperc", "heaterpowerperc",
+               "antidewheaterpowerperc", "dewheaterpowerperc", "windowheaterpowerperc"}
+    def normalized(value):
+        value = "".join(ch for ch in str(value).lower() if ch.isalnum())
+        return value.removeprefix("ccd").removeprefix("poa").removeprefix("asi")
+    for field in device:
+        prop = writable_vector(device, field)
+        if not prop or getattr(prop, "vectortype", "") not in ("NumberVector", "SwitchVector"):
+            continue
+        field_match = normalized(field) in aliases
+        for key in prop:
+            label = getattr(prop.member(key), "label", "") if hasattr(prop, "member") else ""
+            if prop.vectortype == "NumberVector":
+                if normalized(key) not in aliases and normalized(label) not in aliases and not (field_match and len(prop)==1):
+                    continue
+                descriptor = prop.member(key)
+                low, high = getfloat(descriptor.min), getfloat(descriptor.max)
+                if low <= 0 < high:
+                    return field, key, None, high
+            elif field_match:
+                on = next((name for name in prop if normalized(name) in {"on","enabled","enable","heateron","dewheateron","antidewon","antidewheateron","indienabled"}), None)
+                off = next((name for name in prop if normalized(name) in {"off","disabled","disable","heateroff","dewheateroff","antidewoff","antidewheateroff","indidisabled"}), None)
+                if on and off:
+                    return field, on, off, None
+                if len(prop)==1:
+                    return field, key, None, None
+            elif normalized(key) in aliases and len(prop)==1:
+                return field, key, None, None
+    raise Unsupported("Camera driver does not expose a writable anti-dew heater")
+
+
+def antidew_enabled(device):
+    field, key, off, maximum = antidew_control(device)
+    prop = vector(device, field)
+    if prop.state == "Alert":
+        raise ValueError("The camera reports an anti-dew heater error")
+    return getfloat(prop[key]) > 0 if maximum is not None else prop[key] == "On"
+
+
+async def set_antidew(backend, device, enabled, camera_number):
+    field, key, off, maximum = antidew_control(device)
+    if maximum is not None:
+        from .database import connection
+        current = getfloat(vector(device,field)[key])
+        if bool(current>0)==enabled:
+            return
+        meta_key=f"antidew_power:{camera_number}"
+        with connection() as db:
+            if not enabled and current>0:
+                db.execute("INSERT OR REPLACE INTO app_metadata VALUES(?,?)",(meta_key,str(current)))
+            row=db.execute("SELECT value FROM app_metadata WHERE key=?",(meta_key,)).fetchone()
+        descriptor=vector(device,field).member(key)
+        step=max(1.,getfloat(getattr(descriptor,"step",1)))
+        # Preserve the last selected heater level. Use a modest initial
+        # output for a percentage control and the on value for a binary one.
+        power=float(row[0]) if row else max(step,maximum*.1)
+        power=min(maximum,max(step,round(power/step)*step))
+        changes = {key:power if enabled else 0}
+    elif off:
+        changes = {key: "On" if enabled else "Off", off: "Off" if enabled else "On"}
+    else:
+        changes = {key: "On" if enabled else "Off"}
+    await send(backend, device, field, changes, wait=False)
+    for _ in range(50):
+        if antidew_enabled(device) == enabled:
+            return
+        await asyncio.sleep(.1)
+    raise ValueError("The camera did not confirm the anti-dew heater state")
+
 async def get(url,path,**params):
     backend,device,kind,member=selected(url,path)
     tag=PRIMARY[kind]
@@ -557,6 +656,11 @@ async def get(url,path,**params):
     if member=="interfaceversion":return value(device,"DRIVER_INFO","DRIVER_VERSION")
     if kind=="safetymonitor" and member=="issafe":return vector(device,tag).state=="Ok"
     if kind=="camera":
+        if member == "auto_white_balance":
+            from .images import preview_white_balance_enabled
+            return preview_white_balance_enabled(int(path.split("/")[-2]))
+        if member == "antidew":
+            return antidew_enabled(device)
         if member == "isochoices" and not dslr.is_dslr(device.devicename):
             return []
         if dslr.is_dslr(device.devicename):
@@ -620,7 +724,7 @@ async def get(url,path,**params):
             site = vector(device,"GEOGRAPHIC_COORD")
             clock = vector(device,"TIME_UTC")
             return {"latitude":getfloat(site["LAT"]),"longitude":getfloat(site["LONG"]),
-                    "elevation":getfloat(site.get("ELEV","0")),"utc":clock["UTC"],
+                    "elevation":getfloat(site.get("ELEV","0")),"utc":clock["UTC"],"offset":getfloat(clock["OFFSET"]),
                     "sampled_at":clock.timestamp.isoformat() if clock.timestamp else None}
         if member=="motioncontrols":return mount_controls(device)
         coordinates={"rightascension":(tag,"RA"),"declination":(tag,"DEC"),
@@ -661,7 +765,20 @@ async def get(url,path,**params):
             if member=="canstop":return "ABORT" in writable_vector(device, "FOCUS_ABORT_MOTION")
             if member=="absolute":return tag in device and device[tag].enable
             if member in ("maxstep","maxincrement"):
-                if member=="maxstep":return getfloat(vector(device,tag).member(next(iter(vector(device,tag)))).max)
+                if member=="maxstep":
+                    hardware = writable_vector(device,"FOCUS_MAX")
+                    if "FOCUS_MAX_VALUE" in hardware:
+                        if device.devicename.startswith("ZWO EAF"):
+                            # ZWO's readMaxPosition uses EAFGetMaxStep to set the
+                            # ABS_FOCUS_POSITION maximum. FOCUS_MAX's displayed
+                            # value can retain the INDI default until edited.
+                            absolute=vector(device,tag)
+                            return getfloat(absolute.member(next(iter(absolute))).max)
+                        return number(device,"FOCUS_MAX","FOCUS_MAX_VALUE")
+                    ceiling = getfloat(vector(device,tag).member(next(iter(vector(device,tag)))).max)
+                    with connection() as db:
+                        row = db.execute("SELECT value FROM app_metadata WHERE key=?",("focus_limit:"+device.devicename,)).fetchone()
+                    return min(ceiling,float(row[0])) if row else ceiling
                 relative = device.get("REL_FOCUS_POSITION")
                 if relative is not None and relative.enable and "FOCUS_RELATIVE_POSITION" in relative:
                     maximum = getfloat(relative.member("FOCUS_RELATIVE_POSITION").max)
@@ -762,11 +879,17 @@ async def guide_pulse(url, path, pulse, seconds):
     await send(backend,device,field,{positive:milliseconds if seconds>0 else 0,
                                               negative:milliseconds if seconds<0 else 0},wait=False)
     await asyncio.sleep(milliseconds/1000+.12)
-    deadline = time.monotonic()+2
-    while (tag.state=="Busy" or backend.guide_updates.get(key,0)==updates) and time.monotonic()<deadline:
+    deadline = time.monotonic()+3
+    while time.monotonic()<deadline:
+        service(url)
+        current=vector(device,field)
+        if current.state=="Alert":
+            raise ValueError(f"The mount rejected the {field} guide pulse")
+        if backend.guide_updates.get(key,0)!=updates and current.state!="Busy":
+            break
         await asyncio.sleep(.05)
-    if tag.state in ("Alert","Busy") or backend.guide_updates.get(key,0)==updates:
-        raise ValueError("The mount rejected a guide pulse or did not confirm completion")
+    else:
+        raise ValueError(f"The mount did not confirm completion of {field} after {milliseconds} ms")
     return milliseconds if seconds>0 else -milliseconds
 
 
@@ -1071,6 +1194,29 @@ def serial_port(device):
     return None
 
 
+def mount_home_position(device):
+    """Mechanical reference in hour angle and declination, independent of RA drift."""
+    from astropy.time import Time
+    import astropy.units as u
+    ra = number(device, "EQUATORIAL_EOD_COORD", "RA")
+    dec = number(device, "EQUATORIAL_EOD_COORD", "DEC")
+    longitude = number(device, "GEOGRAPHIC_COORD", "LONG")
+    hour_angle = (Time.now().sidereal_time("apparent", longitude=longitude*u.deg).hour-ra+12)%24-12
+    return hour_angle, dec
+
+
+def home_position_matches(start, current):
+    ha = ((current[0]-start[0]+12)%24-12)*15
+    return abs(current[1]-start[1]) <= .15 and abs(ha) <= .15
+
+
+def onstep_at_home(device):
+    try:
+        return "at home" in value(device, "OnStep Status", "Park").casefold()
+    except (Unsupported, KeyError):
+        return False
+
+
 async def change_connection(backend,device,kind,status):
     if status and kind == "camera" and dslr.is_dslr(device.devicename):
         if not await asyncio.to_thread(dslr.supported, device.devicename):
@@ -1154,6 +1300,12 @@ async def sync_connected_mount(backend, device, location=None):
     if location is None:
         location = json.loads(settings.get("observatory_location", settings.get("mount_synced_location", "null")))
     zone_settings = json.loads(settings.get("mount_clock_zone", "null"))
+    with connection() as db:
+        record = db.execute("SELECT configuration FROM rig_profiles WHERE id=(SELECT value FROM app_metadata WHERE key='active_rig_profile')").fetchone()
+    preferences = json.loads(record[0]).get("preferences",{}) if record else {}
+    if preferences.get("astroapp.mount.zone"):
+        zone_settings = {"timezone":preferences["astroapp.mount.zone"],"apply_dst":preferences.get("astroapp.mount.dst","true")!="false"}
+
     warnings = []
     required = {"TIME_UTC", "GEOGRAPHIC_COORD"} if location else {"TIME_UTC"}
 
@@ -1166,9 +1318,16 @@ async def sync_connected_mount(backend, device, location=None):
 
     now = datetime.now(timezone.utc)
     local = now.astimezone(ZoneInfo(zone_settings["timezone"])) if zone_settings else now.astimezone()
+    manual = preferences.get("astroapp.mount.manual")
+    if manual and zone_settings:
+        with suppress(ValueError):
+            local = datetime.fromisoformat(manual).replace(tzinfo=ZoneInfo(zone_settings["timezone"]))
+            now = local.astimezone(timezone.utc)
     offset = local.utcoffset()
     if zone_settings and not zone_settings["apply_dst"] and local.dst():
         offset -= local.dst()
+        if manual:
+            now = local.replace(tzinfo=timezone(offset)).astimezone(timezone.utc)
     clock = writable_vector(device, "TIME_UTC")
     if {"UTC", "OFFSET"} <= clock.keys():
         try:
@@ -1201,11 +1360,26 @@ async def put(url,path,**params):
         return
     if member=="connected":
         async with backend.connection_lock:
+            was_connected = device_connected(device)
             await change_connection(backend,device,kind,params["Connected"])
             if kind == "telescope" and params["Connected"]:
-                return await sync_connected_mount(backend, device, params.get("Location"))
+                warnings = await sync_connected_mount(backend, device, params.get("Location"))
+                if not was_connected or device.devicename not in backend.home_positions:
+                    with suppress(ValueError, Unsupported, KeyError):
+                        backend.home_positions[device.devicename] = mount_home_position(device)
+                return warnings
+            if kind == "telescope" and not params["Connected"]:
+                backend.home_positions.pop(device.devicename, None)
         return
     if kind=="camera":
+        if member == "auto_white_balance":
+            from .images import set_preview_white_balance
+            set_preview_white_balance(int(path.split("/")[-2]),params["Enabled"])
+            return
+        if member == "antidew":
+            await set_antidew(backend,device,params["Enabled"],int(path.split("/")[-2]))
+            return
+
         if member in ("startexposure","prepareexposure"):
             frame_types={"Light":"LIGHT","Dark":"DARK","Flat":"FLAT","Bias":"BIAS","Dark flat":"DARK"}
             frame_type=frame_types[params.get("FrameType","Light" if params["Light"] else "Dark")]
@@ -1325,6 +1499,42 @@ async def put(url,path,**params):
                     raise ValueError(detail)
                 await asyncio.sleep(.1)
             return
+        if member=="synctocoordinates":
+            # INDI sync: select SYNC in ON_COORD_SET, send the coordinates the
+            # telescope is actually pointing at, then restore GoTo-and-track.
+            mode = vector(device,"ON_COORD_SET")
+            if "SYNC" not in writable_vector(device,"ON_COORD_SET"):
+                raise Unsupported("The mount driver does not offer INDI sync")
+            previous = next((key for key in mode if mode.get(key)=="On"),"TRACK")
+
+            async def select(choice):
+                await send(backend,device,"ON_COORD_SET",{key:"On" if key==choice else "Off" for key in mode},wait=False)
+                deadline = asyncio.get_running_loop().time()+3
+                while mode.get(choice)!="On":
+                    if mode.state=="Alert" or asyncio.get_running_loop().time()>=deadline:
+                        raise ValueError("The mount did not confirm the coordinate mode for sync")
+                    await asyncio.sleep(.05)
+            field = "EQUATORIAL_EOD_COORD"
+            coordinates = vector(device,field)
+            try:
+                await select("SYNC")
+                await send(backend,device,field,{"RA":params["RightAscension"],"DEC":params["Declination"]},wait=False)
+                deadline = asyncio.get_running_loop().time()+6
+                while True:
+                    if coordinates.state=="Alert":
+                        raise ValueError("The mount rejected the sync")
+                    separation_ra = abs((getfloat(coordinates["RA"])-params["RightAscension"]+12)%24-12)*15
+                    separation_dec = abs(getfloat(coordinates["DEC"])-params["Declination"])
+                    if coordinates.state!="Busy" and max(separation_ra,separation_dec)<.02:
+                        break
+                    if asyncio.get_running_loop().time()>=deadline:
+                        raise ValueError("The mount did not confirm the synced coordinates")
+                    await asyncio.sleep(.1)
+            finally:
+                if previous!="SYNC":
+                    with suppress(ValueError, Unsupported):
+                        await select(previous if previous in mode else "TRACK")
+            return
         if member=="abortslew":
             await send(backend,device,"TELESCOPE_ABORT_MOTION",{"ABORT":"On"},wait=False)
             return
@@ -1366,6 +1576,8 @@ async def put(url,path,**params):
         if "GO" not in writable_vector(device, field):
             raise Unsupported("The mount does not support GoTo Home")
         revision = backend.home_updates.get(device.devicename, 0)
+        status_revision = backend.onstep_status_updates.get(device.devicename,0)
+        settled_since = None
         await send(backend, device, field, {"GO": "On"}, wait=False)
         deadline = asyncio.get_running_loop().time() + 120
         while asyncio.get_running_loop().time() < deadline:
@@ -1375,7 +1587,23 @@ async def put(url,path,**params):
             current = vector(device, field)
             if params["Stop"].is_set():
                 raise ValueError("GoTo Home aborted")
-            if backend.home_updates.get(device.devicename, 0) > revision:
+            moving = vector(device,"EQUATORIAL_EOD_COORD").state == "Busy"
+            fresh = backend.home_updates.get(device.devicename, 0) > revision
+            if not moving and backend.onstep_status_updates.get(device.devicename,0)>status_revision and onstep_at_home(device):
+                logging.getLogger(__name__).info("%s confirmed home through OnStep Status", device.devicename)
+                return
+            if fresh and not moving and device.devicename in backend.home_positions:
+                with suppress(ValueError, Unsupported, KeyError):
+                    if home_position_matches(backend.home_positions[device.devicename],mount_home_position(device)):
+                        settled_since = settled_since or time.monotonic()
+                        if time.monotonic()-settled_since >= 2 and current.state != "Alert":
+                            logging.getLogger(__name__).info("%s returned to connection position", device.devicename)
+                            return
+                    else:
+                        settled_since = None
+            else:
+                settled_since = None
+            if fresh:
                 if current.state == "Alert":
                     raise ValueError("The mount rejected GoTo Home")
                 if current.state in ("Idle", "Ok") and current.get("GO") != "On":
@@ -1454,11 +1682,40 @@ async def put(url,path,**params):
                 return
             await asyncio.sleep(.05)
         raise ValueError("The INDI driver did not confirm the filter names")
+    if kind == "focuser" and member == "maxstep":
+        limit = params["Limit"]
+        if not device_connected(device) or vector(device,PRIMARY[kind]).state=="Busy":
+            raise ValueError("Connect an idle focuser before changing its travel limit")
+        if limit < number(device,PRIMARY[kind]):
+            raise ValueError("Travel limit cannot be below the current focuser position")
+        hardware = writable_vector(device,"FOCUS_MAX")
+        if "FOCUS_MAX_VALUE" in hardware:
+            item=hardware.member("FOCUS_MAX_VALUE")
+            if not getfloat(item.min)<=limit<=getfloat(item.max):
+                raise ValueError("Limit exceeds the driver's supported range")
+            await send(backend,device,"FOCUS_MAX",{"FOCUS_MAX_VALUE":limit})
+            deadline=time.monotonic()+5
+            while time.monotonic()<deadline:
+                prop=vector(device,"FOCUS_MAX")
+                if prop.state=="Alert":
+                    raise ValueError("The focuser rejected the travel limit")
+                if prop.state in ("Ok","Idle") and getfloat(prop["FOCUS_MAX_VALUE"])==limit:
+                    return
+                await asyncio.sleep(.1)
+            raise ValueError("The focuser did not confirm the travel limit")
+        maximum=getfloat(vector(device,PRIMARY[kind]).member(next(iter(vector(device,PRIMARY[kind])))).max)
+        if limit>maximum:
+            raise ValueError("Limit exceeds the driver's supported travel")
+        with connection() as db:
+            db.execute("INSERT OR REPLACE INTO app_metadata VALUES(?,?)",("focus_limit:"+device.devicename,str(limit)))
+        return
     if kind == "focuser" and member == "halt":
         await send(backend, device, "FOCUS_ABORT_MOTION", {"ABORT": "On"}, wait=False)
         return
     if (kind,member) in (("focuser","move"),("filterwheel","position"),("rotator","move")):
         field=PRIMARY[kind]
+        if kind=="focuser" and not 0<=params["Position"]<=await get(url,path.replace("move","maxstep")):
+            raise ValueError("Focus position exceeds the configured travel limit")
         await send(backend,device,field,{next(iter(vector(device,field))):params["Position"]+(kind=="filterwheel")},wait=False)
         return
     if member=="serialport" and kind in ("telescope","focuser","switch"):

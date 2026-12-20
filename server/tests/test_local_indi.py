@@ -404,3 +404,101 @@ def test_serial_identification_requires_device_specific_replies(monkeypatch, rep
     finally:
         os.close(slave)
         os.close(master)
+
+
+def test_camera_antidew_numeric_and_switch_are_independent(monkeypatch,tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+    from astroapp.database import migrate
+    monkeypatch.setenv("ASTROAPP_DB",str(tmp_path/"heater.sqlite"))
+    migrate()
+
+    class Property(dict):
+        enable=True
+        perm="rw"
+        state="Ok"
+        def member(self,key):
+            return SimpleNamespace(min=0,max=100,step=1,label=key)
+    class Device(dict):
+        devicename="Camera"
+
+    numeric=Property(LensHeaterPowerPerc="10",Gain="125")
+    numeric.vectortype="NumberVector"
+    device=Device(CCD_CONTROLS=numeric)
+    async def set_vector(name,field,members):
+        device[field].update(members)
+    backend=SimpleNamespace(send_newVector=set_vector)
+    monkeypatch.setattr(local_indi,"selected",lambda *_:(backend,device,"camera","antidew"))
+    monkeypatch.setattr(local_indi,"service",lambda *_:backend)
+    assert local_indi.antidew_enabled(device)
+    asyncio.run(local_indi.put(local_indi.URL,"/devices/camera/1/antidew",Enabled=False))
+    assert not local_indi.antidew_enabled(device)
+    asyncio.run(local_indi.put(local_indi.URL,"/devices/camera/1/antidew",Enabled=True))
+    assert float(numeric["LensHeaterPowerPerc"])==10
+    assert local_indi.antidew_enabled(device)
+    assert numeric["Gain"]=="125"
+    asyncio.run(local_indi.put(local_indi.URL,"/devices/camera/1/antidew",Enabled=False))
+    assert not local_indi.antidew_enabled(device)
+    switch=Property(HEATER_ON="Off",HEATER_OFF="On")
+    switch.vectortype="SwitchVector"
+    device.clear()
+    device["CCD_DEW_HEATER"]=switch
+    asyncio.run(local_indi.put(local_indi.URL,"/devices/camera/1/antidew",Enabled=True))
+    assert local_indi.antidew_enabled(device)
+    assert switch["HEATER_OFF"]=="Off"
+
+
+def test_onstep_home_status_and_position_fallback():
+    from astroapp import local_indi
+    class Property(dict):
+        enable = True
+    device = {"OnStep Status": Property(Park="At Home and UnParked")}
+    assert local_indi.onstep_at_home(device)
+    device["OnStep Status"]["Park"] = "UnParked"
+    assert not local_indi.onstep_at_home(device)
+    assert local_indi.home_position_matches((11.999,30),(-11.999,30.01))
+    assert not local_indi.home_position_matches((0,30),(1,30))
+
+
+@pytest.mark.parametrize("baud",[9600,115200])
+def test_eqmod_serial_identification_checks_both_axes_at_the_correct_baud(monkeypatch,baud):
+    import os,pty,re,termios
+    from astroapp import serial_discovery
+
+    master,slave=pty.openpty()
+    replies=[]
+    def query(fd,command,pattern):
+        speed=termios.tcgetattr(fd)[4]
+        if speed == getattr(termios,f"B{baud}") and command in (b":e1\r",b":e2\r"):
+            replies.append(command)
+            return bool(re.search(pattern,b"=032723\r",re.IGNORECASE))
+        return False
+    try:
+        monkeypatch.setattr(serial_discovery,"query",query)
+        monkeypatch.setattr(serial_discovery,"read_reply",lambda *args:False)
+        assert serial_discovery.probe(os.ttyname(slave))==("EQMod Mount",baud)
+        assert replies==[b":e1\r",b":e2\r"]
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
+def test_terrans_identification_retries_initial_missed_response(monkeypatch):
+    import os,pty,re
+    from astroapp import serial_discovery
+
+    master,slave=pty.openpty()
+    attempts=[]
+    def query(fd,command,pattern):
+        if command!=b">VR#":
+            return False
+        attempts.append(command)
+        return len(attempts)>1 and bool(re.search(pattern,b"*TPGNNN#"))
+    try:
+        monkeypatch.setattr(serial_discovery,"query",query)
+        monkeypatch.setattr(serial_discovery,"read_reply",lambda *args:False)
+        assert serial_discovery.probe(os.ttyname(slave))==("TerransPowerBoxGoV2",9600)
+        assert len(attempts)==2
+    finally:
+        os.close(slave)
+        os.close(master)

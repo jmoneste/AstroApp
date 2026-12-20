@@ -19,7 +19,7 @@ export function FocusToolbar({api,server,open,setOpen}:{api:Api;server?:number;o
         const {readings}=await api<{readings:Readings}>(path);
         if(live){setState({path,readings});setError('')}
       } catch(error) {
-        if(live){setState(undefined);setError(String(error))}
+        if(live)setError(String(error))
       }
     };
     void read();

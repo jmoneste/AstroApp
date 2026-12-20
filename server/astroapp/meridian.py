@@ -73,27 +73,29 @@ async def restart_guider(stop, profile=None):
         raise
 
 
-async def wait_for_transit(mount, sky, options, stop, update):
+async def wait_for_transit(mount, sky, options, stop, update, progress=None):
     update("MERIDIAN_FLIP", "Tracking paused until the flip window")
     tracking = await mount.read("tracking")
     if tracking:
         await local_indi.put(mount.url, mount.path+"tracking", Tracking=False)
     while (remaining := options.minutes_after - minutes_from_meridian(sky, mount.location)) > 0:
+        if progress:
+            progress("waiting", time.time()+remaining*60/1.0027379)
         await wait(min(5, remaining * 60 / 1.0027379), stop)
     motion.ensure_not_cancelled(stop)
     if tracking:
         await local_indi.put(mount.url, mount.path+"tracking", Tracking=True)
 
 
-async def wait_before_initial_pointing(mount, pointing, options, stop, update):
+async def wait_before_initial_pointing(mount, pointing, options, stop, update, progress=None):
     if not options.pause_before:
         return
     sky = pointing.sky()
     if -options.pause_before <= minutes_from_meridian(sky, mount.location) < options.minutes_after:
-        await wait_for_transit(mount, sky, options, stop, update)
+        await wait_for_transit(mount, sky, options, stop, update, progress)
 
 
-async def flip_if_due(camera, mount, pointing, seconds, options, stop, update):
+async def flip_if_due(camera, mount, pointing, seconds, options, stop, update, progress=None):
     sky = pointing.sky()
     minutes = minutes_from_meridian(sky, mount.location)
     if not flip_due(minutes, seconds, options):
@@ -109,10 +111,14 @@ async def flip_if_due(camera, mount, pointing, seconds, options, stop, update):
     if not await mount.read("tracking"):
         raise ValueError("The mount is no longer tracking at the meridian flip")
     motion.ensure_not_cancelled(stop)
+    if progress:
+        progress("flipping")
     update("MERIDIAN_FLIP", "Preparing to flip")
     resume_guiding = await stop_guider(stop)
     if minutes_from_meridian(sky, mount.location) < options.minutes_after:
-        await wait_for_transit(mount, sky, options, stop, update)
+        await wait_for_transit(mount, sky, options, stop, update, progress)
+    if progress:
+        progress("flipping")
     update("MERIDIAN_FLIP", "Slewing to the target on the opposite side")
     await mount.slew(sky, stop)
     await wait(options.settle_seconds, stop)

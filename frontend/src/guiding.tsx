@@ -9,19 +9,26 @@ type DitherSettings={dither_enabled?:boolean;dither_pixels?:number;dither_stabil
   dither_timeout?:number;dither_timeout_action?:'continue'|'halt';dither_every?:number;dither_ra_only?:boolean};
 type Profile=DitherSettings&{id?:number;calibration_saved?:boolean;calibration_created?:number|null;name:string;camera:number;mount:number;focal_length:number;exposure:number;binning:number;roi_x?:number;roi_y?:number;roi_width?:number;roi_height?:number;gain?:number;offset?:number;
   max_ra_ms?:number;max_dec_ms?:number;settle_arcsec?:number;restore_calibration?:boolean;use_darks?:boolean;aggressiveness_ra?:number;aggressiveness_dec?:number;
-  measure_backlash?:boolean;multi_star:boolean;auto_exposure:boolean;min_exposure:number;max_exposure:number;snr_target:number;
+  measure_backlash?:boolean;multi_star:boolean;assume_dec_orthogonal?:boolean;reverse_dec_after_flip?:boolean;
+  ra_hysteresis?:number;resist_fast_switch?:boolean;search_radius?:number;auto_exposure:boolean;min_exposure:number;max_exposure:number;snr_target:number;
   ra_algorithm:string;dec_algorithm:string;dec_mode:string;calibration_ms:number;calibration_dec_ms?:number;calibration_steps:number;dec_backlash_ms:number;
   min_move:number;max_pulse:number;period:number;settle_pixels:number;settle_seconds:number;settle_timeout:number;frame_delay:number;timeout:number};
 type Status={tracking_only?:boolean;no_stars_seconds?:number;backlash_ms:number|null;dark:string|null;session:number|null;state:string;profile:number;error:string;profiles:Profile[];calibrated:boolean;scale:number|null;frame_stamp:number;width:number;height:number;
   stars:{x:number;y:number;snr:number;hfd:number;fwhm:number}[];history:{utc:number;ra:number;dec:number;snr:number;ra_ms:number;dec_ms:number;ra_correction?:number;dec_correction?:number}[];
-  calibration_result?:{ra_ms:number;dec_ms:number;steps:number;saved:boolean};
+  calibration_result?:{ra_ms:number;dec_ms:number;steps:number;saved:boolean;ra_steps?:number;dec_steps?:number;
+    ra_rate?:number;dec_rate?:number;ra_angle?:number;dec_angle?:number;orthogonality_error?:number;backlash_ms?:number;
+    warnings?:string[];declination?:number;guide_rate?:number;scale?:number};
+  guide_stars?:{x:number;y:number;primary:boolean;lost:boolean}[];promotions?:number;
   rms:{ra:number|null;dec:number|null};calibration:{axis:number;step:number;x:number;y:number}[]};
 const initial:Profile={name:'',camera:0,mount:0,focal_length:200,exposure:1.5,binning:1,multi_star:true,auto_exposure:false,
   min_exposure:.2,max_exposure:5,snr_target:25,ra_algorithm:'hysteresis',dec_algorithm:'resist',dec_mode:'auto',
-  calibration_ms:600,calibration_steps:8,dec_backlash_ms:0,min_move:.2,max_pulse:900,period:480,
+  calibration_ms:600,calibration_steps:12,dec_backlash_ms:0,min_move:.2,max_pulse:2500,period:480,
+  aggressiveness_ra:.7,aggressiveness_dec:1,ra_hysteresis:.1,resist_fast_switch:true,search_radius:15,
+  assume_dec_orthogonal:false,reverse_dec_after_flip:true,
   settle_pixels:1.5,settle_seconds:6,settle_timeout:60,frame_delay:.1,timeout:20};
 const numeric=[['focal_length','Guide scope focal length (mm)',1,20000],['exposure','Guide exposure (s)',.05,20],
-  ['gain','Gain',0,65535],['max_ra_ms','Max RA correction (ms)',25,2000],['max_dec_ms','Max DEC correction (ms)',25,2000],
+  ['gain','Gain',0,65535],['max_ra_ms','Max RA correction (ms)',25,5000],['max_dec_ms','Max DEC correction (ms)',25,5000],
+  ['search_radius','Search region (px)',5,75],
   ['settle_arcsec','Stability tolerance (arcsec)',.1,30],['settle_seconds','Stability duration (s)',1,30],
   ['settle_timeout','Stability timeout (s)',10,180]] as const;
 export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,guideFocalLength,onSettingsSaved,formId}:{
@@ -59,6 +66,8 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
   const [selection,setSelection]=useState<{x:number;y:number}|null>(null);
   const guide=devices.find(device=>device.DeviceType==='camera'&&!device.DSLR&&device.DeviceNumber===Number(rig.slots.guide));
   const mount=Number(rig.slots.mount);
+  const mountDevice=devices.find(device=>device.DeviceType==='telescope'&&device.DeviceNumber===mount);
+  const onstep=mountDevice?.DeviceName==='LX200 OnStep';
   const available=status?.profiles.filter(p=>p.camera===guide?.DeviceNumber&&p.mount===mount)??[];
   const active=status&& !['Idle','Error'].includes(status.state);
   const refresh=()=>api<Status>('/api/guiding').then(setStatus);
@@ -86,11 +95,11 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
   const draft=profile.camera===guide?.DeviceNumber&&profile.mount===mount?profile:selectedProfile??{...initial};
   const useProfile=guideFocalLength?{...draft,focal_length:guideFocalLength}:draft;
   const stepProfileId=selectedProfile?.id;
-  const [calibrationStep,setCalibrationStep]=useState<{id:number;ra_ms:number;dec_ms:number}>();
+  const [calibrationStep,setCalibrationStep]=useState<{id:number;ra_ms:number;dec_ms:number;scale?:number;guide_rate?:number;declination?:number}>();
   useEffect(()=>{
     if(!visible||!stepProfileId||!guide?.Connected||!ready)return;
     let active=true;
-    const update=()=>void api<{ra_ms:number;dec_ms:number}>(`/api/guiding/calibration/step/${stepProfileId}`)
+    const update=()=>void api<{ra_ms:number;dec_ms:number;scale?:number;guide_rate?:number;declination?:number}>(`/api/guiding/calibration/step/${stepProfileId}`)
       .then(value=>{if(active)setCalibrationStep({...value,id:stepProfileId})})
       .catch(()=>{if(active)setCalibrationStep(undefined)});
     update();
@@ -140,7 +149,10 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
         setSelection(point); void run('select',point);
       }}>
         <img src={'/api/guiding/frame/jpeg?t='+status.frame_stamp} style={{filter:`url(#${filterId})`}} alt="Last guide exposure"/>
-        {status.stars.slice(0,8).map((star,index)=><i key={index} aria-hidden="true" style={{left:100*star.x/status.width+'%',top:100*star.y/status.height+'%'}}/>)}
+        {(status.guide_stars?.length?status.guide_stars:status.stars.slice(0,8).map(star=>({...star,primary:false,lost:false})))
+          .map((star,index)=><i key={index} aria-hidden="true" className={star.primary?'guide-primary':star.lost?'guide-lost':undefined}
+            title={star.primary?'Primary guide star':'Backup guide star'}
+            style={{left:100*star.x/status.width+'%',top:100*star.y/status.height+'%'}}/>)}
         {selection&&<b aria-hidden="true" style={{left:100*selection.x/status.width+'%',top:100*selection.y/status.height+'%'}}>+</b>}
       </div></div><p><a href="/api/guiding/frame/fits">Download guide FITS</a></p></>}
       {rig.guidingDisabled?<p role="status">Guiding is off because the profile’s guide scope is set to None.</p>:
@@ -166,12 +178,19 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
           }
         }}>Slew and calibrate</button>
         <button className="secondary" disabled={disabled||rig.guidingDisabled||!!active||!useProfile.id||!guide?.Connected||!ready} onClick={()=>void run('calibrate',{profile:useProfile.id})}>Calibrate in current position</button>
-        <label>Calibration step
+        <label>Calibration step (calculated as PHD2: 25 px in about 12 steps)
           <input readOnly value={calculatedStep
-            ?calculatedStep.ra_ms===calculatedStep.dec_ms?`${calculatedStep.ra_ms} ms`
-              :`RA ${calculatedStep.ra_ms} ms · Dec ${calculatedStep.dec_ms} ms`
+            ?`${calculatedStep.ra_ms} ms`+(calculatedStep.scale?` · ${calculatedStep.scale.toFixed(2)}″/px`:'')
+              +(calculatedStep.guide_rate?` · guide rate ${calculatedStep.guide_rate}×`:'')
+              +(calculatedStep.declination!==undefined?` · Dec ${calculatedStep.declination.toFixed(0)}°`:'')
             :'Awaiting guide camera and mount rate'}/>
         </label>
+        {status?.calibration_result?.ra_steps!==undefined&&<div role="status">
+          <p>Last calibration · RA {status.calibration_result.ra_steps} steps, {status.calibration_result.ra_rate?.toFixed(2)}″/s at {status.calibration_result.ra_angle}°
+            · Dec {status.calibration_result.dec_steps} steps, {status.calibration_result.dec_rate?.toFixed(2)}″/s at {status.calibration_result.dec_angle}°
+            · orthogonality error {status.calibration_result.orthogonality_error}° · Dec backlash cleared after {status.calibration_result.backlash_ms} ms</p>
+          {status.calibration_result.warnings?.map(warning=><p key={warning} className="warning">Advisory: {warning}</p>)}
+        </div>}
         {selectedProfile?.calibration_saved?<div className="row"><p role="status">Calibration saved to profile</p>
           <button type="button" className="danger" disabled={disabled||!!active} onClick={async()=>{
             if(!confirm('Delete the saved calibration for this guiding profile?'))return;
@@ -179,7 +198,14 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
             catch(e){setError(String(e))}
           }}>Delete calibration</button></div>:<p>No saved calibration for this profile.</p>}
       </section>
-      {status?.scale&&<p>{status.scale.toFixed(2)}″/px · {status.stars.length} stars{status.stars[0]&&` · SNR ${status.stars[0].snr.toFixed(1)} · HFD ${status.stars[0].hfd.toFixed(2)} px · FWHM ${status.stars[0].fwhm.toFixed(2)} px`}</p>}
+      <section className="rig-device"><h3>Meridian flip</h3>
+        <p>After a meridian flip the calibration is flipped automatically, also when the mount flips by itself while guiding. RA always reverses; Dec reverses only when the option below is on (PHD2 “Reverse Dec output after meridian flip”).</p>
+        <label className="check"><input type="checkbox" disabled={disabled||!useProfile.id||onstep}
+          checked={onstep||!!(selectedProfile?.reverse_dec_after_flip??useProfile.reverse_dec_after_flip)}
+          onChange={e=>{if(useProfile.id)void run('meridian',{profile:useProfile.id,reverse_dec_after_flip:e.target.checked})}}/>
+          Auto flip DEC after meridian flip{onstep?' (required for OnStep, always on)':' (optional; enable if Dec runs away after a flip)'}</label>
+      </section>
+      {status?.scale&&<p>{status.scale.toFixed(2)}″/px · {status.stars.length} stars{status.guide_stars?.length?` · locked on 1 primary + ${status.guide_stars.length-1} backup stars${status.promotions?` · ${status.promotions} backup promotions`:''}`:''}{status.stars[0]&&` · SNR ${status.stars[0].snr.toFixed(1)} · HFD ${status.stars[0].hfd.toFixed(2)} px · FWHM ${status.stars[0].fwhm.toFixed(2)} px`}</p>}
       {status&&(history.length>0||status.state==='Guiding'||graphStart>0)&&<section className="guide-graph">
         <h3>Guiding graph</h3>
         <div className="row guide-graph-actions">
@@ -203,12 +229,12 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
         </svg>
         {status.profile===useProfile.id&&['Guiding','Paused'].includes(status.state)&&<form onSubmit={e=>{
           e.preventDefault();void run('tune',{aggressiveness_ra:useProfile.aggressiveness_ra??.7,
-            aggressiveness_dec:useProfile.aggressiveness_dec??.7,dec_mode:useProfile.dec_mode});
+            aggressiveness_dec:useProfile.aggressiveness_dec??1,dec_mode:useProfile.dec_mode});
         }}>
           <div className="guide-settings">
             {([['aggressiveness_ra','RA aggressiveness (%)'],['aggressiveness_dec','DEC aggressiveness (%)']] as const).map(([key,label])=>
               <label key={key}>{label}<NumberInput required min="10" max="100" step="1"
-                value={Math.round((useProfile[key]??.7)*100)} onChange={e=>handle({[key]:+e.target.value/100})}/></label>)}
+                value={Math.round((useProfile[key]??(key==='aggressiveness_dec'?1:.7))*100)} onChange={e=>handle({[key]:+e.target.value/100})}/></label>)}
             <label>DEC mode<select value={useProfile.dec_mode} onChange={e=>handle({dec_mode:e.target.value})}>
               {['auto','north','south','off'].map(mode=><option key={mode}>{mode}</option>)}</select></label>
           </div>
@@ -250,7 +276,7 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
             onChange={e=>handle({[name]:e.target.value===''?undefined:+e.target.value})}/></label>)}</div>
           <div className="guide-settings">
             {([['aggressiveness_ra','RA aggressiveness (%)'],['aggressiveness_dec','DEC aggressiveness (%)']] as const).map(([key,name])=>
-              <label key={key}>{name}<NumberInput min="10" max="100" step="1" value={Math.round((useProfile[key]??.7)*100)}
+              <label key={key}>{name}<NumberInput min="10" max="100" step="1" value={Math.round((useProfile[key]??(key==='aggressiveness_dec'?1:.7))*100)}
                 onChange={e=>handle({[key]:+e.target.value/100})}/></label>)}
             <label>DEC mode<select value={useProfile.dec_mode} onChange={e=>handle({dec_mode:e.target.value})}>
               {['auto','north','south','off'].map(mode=><option key={mode}>{mode}</option>)}</select></label>
@@ -259,6 +285,14 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
           </div>
 
           <label className="check"><input type="checkbox" checked={useProfile.use_darks??true} onChange={e=>handle({use_darks:e.target.checked})}/>Use guide dark library</label>
+          <label className="check"><input type="checkbox" checked={useProfile.multi_star??true} onChange={e=>handle({multi_star:e.target.checked})}/>Multi-star guiding (1 primary star, up to 8 backups ready if it is lost)</label>
+          <div className="guide-settings">
+            <label>RA hysteresis (%)<NumberInput min="0" max="50" step="1" value={Math.round((useProfile.ra_hysteresis??.1)*100)}
+              onChange={e=>handle({ra_hysteresis:+e.target.value/100})}/></label>
+          </div>
+          <label className="check"><input type="checkbox" checked={useProfile.resist_fast_switch??true} onChange={e=>handle({resist_fast_switch:e.target.checked})}/>DEC ResistSwitch: fast switch for large deflections</label>
+          <label className="check"><input type="checkbox" checked={!!useProfile.assume_dec_orthogonal} onChange={e=>handle({assume_dec_orthogonal:e.target.checked})}/>Assume Dec orthogonal to RA during calibration</label>
+          <label className="check"><input type="checkbox" checked={onstep||!!useProfile.reverse_dec_after_flip} disabled={onstep} onChange={e=>handle({reverse_dec_after_flip:e.target.checked})}/>Auto flip DEC after meridian flip{onstep?' (required for OnStep)':''}</label>
           <fieldset className="guide-dither">
             <legend>Dither</legend>
             <label className="check"><input type="checkbox" checked={!!useProfile.dither_enabled}

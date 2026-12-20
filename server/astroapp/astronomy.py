@@ -17,7 +17,6 @@ import numpy as np
 from astropy.coordinates import AltAz, EarthLocation, SkyCoord, get_sun
 from astropy.io import fits
 from astropy.time import Time
-from astropy.utils import iers
 from astropy.wcs import WCS
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, Request
 from pydantic import AwareDatetime, BaseModel, Field
@@ -27,7 +26,6 @@ from . import security
 from .acquisition import roots
 from .database import connection
 
-iers.conf.auto_download = False
 router = APIRouter(prefix="/api", dependencies=[Depends(security.require_session)])
 solver_lock = asyncio.Lock()
 active_solver = None

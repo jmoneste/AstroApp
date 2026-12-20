@@ -93,3 +93,16 @@ def test_group_capture_allows_file_and_directory_management(tmp_path):
     for folder in relative.parents:
         if folder != Path("."):
             assert stat.S_IMODE((root / folder).stat().st_mode) & 0o770 == 0o770
+
+
+def test_auto_white_balance_corrects_green_cast_without_mutating_bayer():
+    pixels = np.empty((180,240),dtype=np.uint16)
+    pixels[0::2,0::2] = 9000
+    pixels[0::2,1::2] = 18000
+    pixels[1::2,0::2] = 18000
+    pixels[1::2,1::2] = 7200
+    original = pixels.copy()
+    before = np.array(Image.open(io.BytesIO(jpeg_preview(pixels,bayer="RGGB",max_adu=65535))))
+    after = np.array(Image.open(io.BytesIO(jpeg_preview(pixels,bayer="RGGB",max_adu=65535,white_balance=True))))
+    assert np.ptp(after.mean(axis=(0,1))) < np.ptp(before.mean(axis=(0,1)))*.15
+    np.testing.assert_array_equal(pixels,original)

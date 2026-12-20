@@ -196,10 +196,10 @@ def test_assisted_calibration_points_east_of_meridian_and_sizes_each_axis():
         same_side = guiding.calibration_target(location,stamp,25,pier).transform_to(TETE(obstime=stamp,location=location))
         assert (same_side.ra-sidereal).wrap_at(180*u.deg).deg == pytest.approx(offset,abs=.002)
         assert same_side.dec.deg == pytest.approx(0,abs=.002)
-    assert guiding.calibration_pulses(4,.5,.25) == (1067, 2133, 13)
-    assert guiding.calibration_pulses(4,.5,.25,(1000,2000)) == (1000, 2000, 14)
-    scale = 206.265 * 5.86 / 450
-    assert guiding.calibration_pulses(scale,.25,.25)[:2] == (1433, 1433)
+    from astroapp.guide_measurements import phd2_calibration_step
+    assert phd2_calibration_step(4,.5)==1150
+    assert phd2_calibration_step(4,.25)==2250
+
 
 
 def test_assisted_calibration_requires_confirmation():
@@ -414,3 +414,85 @@ def test_cloud_home_waits_for_acquisition_and_records_warning(tmp_path, monkeypa
         assert "Mount reached home" in guide.error
         assert not coordinator.cloud_home_pending
     asyncio.run(simulate())
+
+
+@pytest.mark.parametrize("north_works",[True,False])
+def test_oag_dec_calibration_handles_backlash_and_direction_retry(monkeypatch,north_works):
+    guide=guiding.Guider()
+    guide.profile=guiding.GuideProfile(name="OAG",camera=21,mount=3,focal_length=1448.816,
+                                       exposure=.05,calibration_ms=67,calibration_dec_ms=67,assume_dec_orthogonal=True)
+    guide.scale=.25
+    guide.context={"rate":.5,"declination":0}
+    guide.calibration_status={"ra_ms":67,"dec_ms":67,"steps":13,"saved":False}
+    guide.frame=np.zeros((1000,1600),dtype=np.uint16)
+    guide.mode="Calibrating"
+    position=np.zeros(2)
+    origins=np.array([[800.,500.],[650.,430.],[980.,600.]])
+    slack=4.
+    last_direction=1
+    pulses=[]
+    calls=0
+
+    async def pulse(axis,seconds):
+        nonlocal slack,last_direction
+        pulses.append((axis,seconds))
+        if axis==0:
+            position[1]+=25*seconds
+        elif seconds>0 and not north_works:
+            pass
+        else:
+            direction=1 if seconds>0 else -1
+            if direction!=last_direction:
+                slack=2.
+                last_direction=direction
+            travel=max(0.,abs(seconds)-slack)
+            slack=max(0.,slack-abs(seconds))
+            position[0]+=direction*30*travel
+        return round(seconds*1000)
+
+    async def measure():
+        nonlocal calls
+        calls+=1
+        # Modest RA drift during DEC, as seen with an OAG.
+        shift=position+np.array([0.,calls*.12])
+        stars=[{"x":float(x),"y":float(y),"snr":40.} for x,y in origins+shift]
+        return stars
+
+    monkeypatch.setattr(guide,"pulse",pulse)
+    monkeypatch.setattr(guide,"store_matrix",lambda matrix:setattr(guide,"matrix",matrix))
+    asyncio.run(guide.calibrate(measure))
+    assert guide.calibration_status["saved"]
+    assert guide.matrix[0,1]==pytest.approx(30,abs=2)
+    assert abs(guide.matrix[1,1])<1
+    assert max(abs(seconds) for axis,seconds in pulses if axis==1)<.4
+    if not north_works:
+        assert any(axis==1 and seconds<0 for axis,seconds in pulses)
+
+
+def test_dec_flip_profile_setting_is_persistent_and_only_applies_on_other_pier(tmp_path,monkeypatch):
+    import json
+    from astroapp.database import connection,migrate
+    monkeypatch.setenv("ASTROAPP_DB",str(tmp_path/"flip.sqlite"))
+    migrate()
+    settings=guiding.GuideProfile(name="OAG",camera=21,mount=3,focal_length=1448.816)
+    context={"camera":"camera","mount":"mount","focal_length":1448.816,"binning":1,
+             "pier":0,"rate":.5,"declination":0}
+    with connection() as db:
+        db.execute("INSERT INTO guide_profiles VALUES(1,?,?,?,?,?)",
+                   (settings.name,settings.camera,settings.mount,settings.model_dump_json(),0.))
+        db.execute("INSERT INTO guide_calibrations VALUES(1,?,?,0)",
+                   (json.dumps(context),json.dumps([[10,0],[0,20]])))
+    guide=guiding.Guider()
+    guide.ident=1
+    guide.profile=settings
+    guide.context=context
+    assert guide.saved_matrix()==pytest.approx(np.array([[10,0],[0,20]]))
+    guide.context={**context,"pier":1}
+    assert guide.saved_matrix()==pytest.approx(np.array([[-10,0],[0,-20]]))
+    asyncio.run(guiding.meridian_settings(guiding.MeridianSettings(profile=1,reverse_dec_after_flip=False)))
+    with connection() as db:
+        guide.profile=guiding.GuideProfile.model_validate_json(db.execute("SELECT settings FROM guide_profiles WHERE id=1").fetchone()[0])
+    assert not guide.profile.reverse_dec_after_flip
+    assert guide.saved_matrix()==pytest.approx(np.array([[-10,0],[0,20]]))
+    guide.context=context
+    assert guide.saved_matrix()==pytest.approx(np.array([[10,0],[0,20]]))

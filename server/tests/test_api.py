@@ -209,3 +209,30 @@ def test_login_bypass_requires_opt_in_and_revokes_bypass_sessions(tmp_path, monk
         assert admin.get("/api/me").status_code == 200
         assert guest.get("/api/me").status_code == 401
         assert guest.post("/api/login/bypass").status_code == 401
+
+
+def test_hyperstar_upgrade_and_profile_effective_focal_length(tmp_path, monkeypatch):
+    from astroapp.database import connection, migrate
+    from astroapp.inventory_seed import backfill_verified_optics
+    from astroapp.acquisition import telescope_metadata
+
+    monkeypatch.setenv("ASTROAPP_DB", str(tmp_path / "state.sqlite"))
+    migrate()
+    with connection() as db:
+        db.execute("INSERT INTO app_metadata VALUES('initial_inventory_imported','1')")
+        scope = db.execute("INSERT INTO equipment(category,manufacturer,model,properties) VALUES('Telescope','Celestron','8SE',?)",
+                           ('{"aperture_mm":203.2,"focal_length_mm":2032}',)).lastrowid
+    backfill_verified_optics()
+    backfill_verified_optics()
+    with TestClient(app) as client:
+        initialize_admin("test-password-long-enough")
+        client.post("/api/login",json={"password":"test-password-long-enough"})
+        choices=[item for item in client.get("/api/equipment").json() if item["category"]=="HyperStar"]
+        assert len(choices)==1
+        accessory=choices[0]
+        multiplier=accessory["properties"]["multiplier"]
+        result=client.post("/api/profiles",json={"name":"HyperStar rig","slots":{},"telescope_id":scope,
+            "optical_accessory_id":accessory["id"],"optical_multiplier":multiplier,
+            "location":{"latitude":10,"longitude":-84,"elevation":100},"minimum_altitude":20})
+        assert result.status_code==201,result.text
+        assert telescope_metadata(scope,result.json()["optical_multiplier"])["FOCALLEN"]==390

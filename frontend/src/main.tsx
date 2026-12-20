@@ -35,7 +35,7 @@ function OpticalInput({text,...props}:{text:boolean}&React.ComponentPropsWithout
   return text?<input {...props} type="text"/>:<NumberInput {...props}/>;
 }
 type Server = {id:number;name:string;url:string};
-type Device = {DeviceName:string;DeviceType:string;DeviceNumber:number;UniqueID:string;Connected?:boolean;SerialConfigurable?:boolean;Port?:string};
+type Device = {DeviceName:string;DeviceType:string;DeviceNumber:number;UniqueID:string;Connected?:boolean;SerialConfigurable?:boolean;Port?:string;SerialBaud?:number};
 async function api<T>(path:string, init:RequestInit={}):Promise<T> {
   const response=await fetch(path,{...init,headers:{'Content-Type':'application/json',...init.headers},credentials:'same-origin'});
   if(!response.ok){let message=`HTTP ${response.status}`;try{const result=await response.json();if(typeof result.detail==='string')message=result.detail;else if(Array.isArray(result.detail))message=result.detail.map((issue:{msg:string;loc:string[]})=>{const field=issue.loc.slice(1).join(' / ');return (field?field+' — ':'')+issue.msg.replace(/^Value error, /,'')}).join(' · ')||message}catch{}throw new Error(message)}
@@ -98,6 +98,18 @@ function App(){
  },[]);
  useEffect(()=>{if(auth)void refresh()},[auth,refresh]);
  useEffect(()=>{
+   if(!auth||tab!=='Devices'||!driverDetailsOpen||!servers[0]||busy)return;
+   let active=true;
+   const id=servers[0].id;
+   const sync=()=>void api<{devices:Device[]}>(`/api/servers/${id}/devices`).then(result=>{
+     if(active){setDevices(result.devices);setSelectedServer(id)}
+   }).catch(()=>{});
+   const loadPorts=()=>void Promise.all([api<string[]>('/api/local/serial-ports'),api<Device[]>('/api/local/serial-driver-options')])
+      .then(([attached,drivers])=>{if(active){setPorts(attached);setSerialDrivers(drivers)}}).catch(()=>{});
+   sync();loadPorts();const interval=setInterval(sync,3000);
+   return()=>{active=false;clearInterval(interval)};
+ },[auth,tab,driverDetailsOpen,servers[0]?.id,busy]);
+ useEffect(()=>{
   if(!auth||tab!=='Devices'||!driverDetailsOpen||!readingDevice)return;
   let live=true;
   let timer:ReturnType<typeof setTimeout>;
@@ -124,11 +136,11 @@ function App(){
  </div>)}
  </main>{role!=='viewer'&&<div className="hardware-toolbar"><FocusToolbar api={api} server={servers[0]?.id} open={openHardware==='focus'} setOpen={open=>setOpenHardware(open?'focus':null)}/><MountToolbar api={api} server={servers[0]?.id} workspace={tab} open={openHardware==='mount'} setOpen={open=>setOpenHardware(open?'mount':null)}/></div>}</div>
  function renderWorkspace(tab:string,visible:boolean){return <>
+ {visible&&['Framing and Mosaic','GoTo','Session Planner','Polar Alignment','Video Capture','Comet Imaging'].includes(tab)&&<CenteringSettings api={api} canOperate={role!=='viewer'}/>}
  {tab==='Polar Alignment'&&<details className="panel"><summary>Manual Polar Alignment</summary><PolarAlignment api={api} canOperate={role!=='viewer'}/></details>}
  {tab==='Framing and Mosaic'&&<Framing incoming={incomingFraming} api={api} items={items} servers={servers} visible={visible}
    canOperate={role!=='viewer'} onDraft={setFramingDraft} onClear={()=>{saveFraming(null);setIncomingFraming(null)}}
    onPlan={selection=>{saveFraming(selection);setTab('Session Planner')}}/>}
- {visible&&['Plate Solving','Framing and Mosaic','GoTo','Session Planner','Polar Alignment','Video Capture','Comet Imaging','Exposure','Offset'].includes(tab)&&<CenteringSettings api={api} canOperate={role!=='viewer'}/>}
  {['Plate Solving','Target Visibility'].includes(tab)&&<Astronomy key={tab} view={(tab==='Target Visibility'?'Sky Atlas and GoTo':tab) as AstronomyView} api={api} equipment={items} onFraming={target=>{setIncomingFraming({...target});setTab('Framing and Mosaic')}}/>}
  {tab==='Settings'&&<section className="panel"><h2>Display preferences</h2><label className="check"><input type="checkbox" checked={night} onChange={e=>setNight(e.target.checked)}/>Red night mode</label><label>Interface brightness<input type="range" min="30" max="100" value={brightness} onChange={e=>setBrightness(+e.target.value)}/></label>{document.fullscreenEnabled&&<button className="secondary" onClick={()=>void action(async()=>{if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen()})}>Toggle fullscreen</button>}</section>}
  {(tab==='Sampling'||tab==='Guidescope')&&<OpticsCalculator key={tab} mode={tab} items={items} api={api}/>}
@@ -173,7 +185,7 @@ function App(){
      const result=await api<{readings:Record<string,{value:unknown;error:string|null}>}>(path);
      setReading(result.readings);setReadingDevice(path);setSerial('');
    }
-   return <div className="list-row driver-device-row" key={d.UniqueID}><div><b>{d.DeviceName}</b><small>{d.DeviceType} · {d.Connected?"Connected":"Disconnected"}{d.Port&&<> · {d.Port}</>}</small></div>
+   return <div className="list-row driver-device-row" key={d.UniqueID}><div><b>{d.DeviceName}</b><small>{d.DeviceType} · {d.Connected?"Connected":"Disconnected"}{d.Port&&<> · {d.Port}{d.SerialBaud? " · "+d.SerialBaud+" baud":null}</>}</small></div>
    <div className="row"><button className="secondary" disabled={busy} onClick={()=>void action(read)}>Read state</button>
    {[true,false].map(connected=><button key={String(connected)} className="secondary" disabled={busy||role==='viewer'||connected===d.Connected} onClick={()=>void action(async()=>{
      const result=await api<{warnings?:string[]}>(path+'/connection',{method:'PUT',
@@ -201,7 +213,7 @@ function App(){
        <option value="">Select an attached port</option>{ports.map(port=><option key={port}>{port}</option>)}
      </select></label>
      <label>Serial baud rate<select value={serialBaud} onChange={e=>setSerialBaud(e.target.value)}>
-       <option value="">Use driver setting</option>{[9600,19200,38400,57600,115200].map(baud=><option key={baud}>{baud}</option>)}
+       <option value="">Use driver setting</option>{[9600,19200,38400,57600,115200].map(baud=><option key={baud} value={baud}>{baud}{serialDrivers.some(d=>d.DeviceName==="EQMod Mount"&&serialDriver===d.DeviceType+"/"+d.DeviceNumber)?(baud===9600?" · EQMOD cable":baud===115200?" · EQ6-R direct USB":""):""}</option>)}
      </select></label>
      <button disabled={busy||!serialDriver||!serial}>Verify and connect</button>
    </form>
@@ -213,7 +225,7 @@ function App(){
  }}><label>Device USB serial port<select required value={serial} onChange={e=>setSerial(e.target.value)}>
  <option value="">Choose a persistent USB serial port</option>{ports.map(port=><option key={port}>{port}</option>)}
  </select></label><label>Serial baud rate<select value={serialBaud} onChange={e=>setSerialBaud(e.target.value)}>
- <option value="">Use driver setting</option>{[9600,19200,38400,57600,115200].map(baud=><option key={baud}>{baud}</option>)}
+ <option value="">Use driver setting</option>{[9600,19200,38400,57600,115200].map(baud=><option key={baud} value={baud}>{baud}{devices.some(d=>d.DeviceName==="EQMod Mount"&&readingDevice.endsWith("/"+d.DeviceType+"/"+d.DeviceNumber))?(baud===9600?" · EQMOD cable":baud===115200?" · EQ6-R direct USB":""):""}</option>)}
  </select></label><button disabled={!serial||busy}>Set serial port</button></form>}
  {role!=='viewer'&&readingDevice.includes('/telescope/')&&reading.connected?.value===true&&
  <div className="row">{(reading.atpark?.value===true?[['unpark','Unpark']]:[['tracking-on','Start tracking'],['tracking-off','Stop tracking']]).map(([command,label])=>
@@ -229,11 +241,11 @@ function App(){
    key==='ccdtemperature'&&typeof value.value==='number'?`${value.value.toFixed(1)} °C`:value.error?'Unavailable':typeof value.value==='object'?JSON.stringify(value.value):String(value.value)}</b></div>)}
  </>}
  </section></div></details>}
- {tab==='Equipment Database'&&<div className="two"><section className="panel"><h2>{editing?'Edit equipment':'Add equipment'}</h2><form onSubmit={e=>{e.preventDefault();void action(async()=>{const properties={...editing?.properties};for(const key of opticalKeys(category)){delete properties[key];const value=optical[key]?.trim();if(value)properties[key]=key==='driver_model'?value:Number(value);}const body={category,manufacturer,model,properties};await api(editing?`/api/equipment/${editing.id}`:'/api/equipment',editing?{method:'PUT',body:JSON.stringify(body)}:post(body));setEditing(null);setModel('');setManufacturer('');setOptical({});await refresh()})}}><label>Category<select value={category} onChange={e=>setCategory(e.target.value)}>{['Telescope','Camera lens','Main camera','Guide camera','Mount','Guide scope','OAG','Reducer','Barlow','Extender','Focuser','Filter wheel','Filter','Accessory'].map(x=><option key={x}>{x}</option>)}</select></label><label>Manufacturer<input value={manufacturer} onChange={e=>setManufacturer(e.target.value)}/></label><label>Model<input value={model} onChange={e=>setModel(e.target.value)} required/></label>{opticalKeys(category).map(key=><label key={key}>{opticalLabels[key]}<OpticalInput text={key==='driver_model'}
- min={key==='gain'||key==='offset'?0:0.000001} step={key==='gain'||key==='offset'?1:'any'} value={optical[key]??''} onChange={e=>setOptical({...optical,[key]:e.target.value})}/></label>)}<button disabled={busy||role!=='administrator'}>{editing?'Save changes' :'Add to inventory'}</button>{editing&&<button type="button" className="secondary" onClick={()=>{setEditing(null);setModel('');setManufacturer('');setOptical({})}}>Cancel</button>}</form></section><section className="panel"><h2>Inventory</h2><button className="secondary" disabled={busy} onClick={()=>{if(confirm('Import the supplied equipment list and available verified specifications?'))void action(async()=>{await api('/api/equipment/import-initial',post({}));await refresh()})}}>Import supplied inventory</button>{items.length===0&&<p className="muted">No equipment added yet.</p>}{[...new Set(items.map(item=>item.category))].sort().map(section=>
+ {tab==='Equipment Database'&&<div className="two"><section className="panel"><h2>{editing?'Edit equipment':'Add equipment'}</h2><form onSubmit={e=>{e.preventDefault();void action(async()=>{const properties={...editing?.properties};if(['Main camera','Guide camera'].includes(category))properties.antidew=optical.antidew==='true';else delete properties.antidew;for(const key of opticalKeys(category)){delete properties[key];const value=optical[key]?.trim();if(value)properties[key]=key==='driver_model'?value:Number(value);}const body={category,manufacturer,model,properties};await api(editing?`/api/equipment/${editing.id}`:'/api/equipment',editing?{method:'PUT',body:JSON.stringify(body)}:post(body));setEditing(null);setModel('');setManufacturer('');setOptical({});await refresh()})}}><label>Category<select value={category} onChange={e=>setCategory(e.target.value)}>{['Telescope','Camera lens','Main camera','Guide camera','Mount','Guide scope','OAG','Reducer','Barlow','Extender','HyperStar','Focuser','Filter wheel','Filter','Accessory'].map(x=><option key={x}>{x}</option>)}</select></label><label>Manufacturer<input value={manufacturer} onChange={e=>setManufacturer(e.target.value)}/></label><label>Model<input value={model} onChange={e=>setModel(e.target.value)} required/></label>{opticalKeys(category).map(key=><label key={key}>{opticalLabels[key]}<OpticalInput text={key==='driver_model'}
+ min={key==='gain'||key==='offset'?0:0.000001} step={key==='gain'||key==='offset'?1:'any'} value={optical[key]??''} onChange={e=>setOptical({...optical,[key]:e.target.value})}/></label>)}{['Main camera','Guide camera'].includes(category)&&<label className="check"><input type="checkbox" checked={optical.antidew==='true'} onChange={e=>setOptical({...optical,antidew:String(e.target.checked)})}/>Camera has anti-dew heater</label>}<button disabled={busy||role!=='administrator'}>{editing?'Save changes' :'Add to inventory'}</button>{editing&&<button type="button" className="secondary" onClick={()=>{setEditing(null);setModel('');setManufacturer('');setOptical({})}}>Cancel</button>}</form></section><section className="panel"><h2>Inventory</h2><button className="secondary" disabled={busy} onClick={()=>{if(confirm('Import the supplied equipment list and available verified specifications?'))void action(async()=>{await api('/api/equipment/import-initial',post({}));await refresh()})}}>Import supplied inventory</button>{items.length===0&&<p className="muted">No equipment added yet.</p>}{[...new Set(items.map(item=>item.category))].sort().map(section=>
  <details key={section}><summary>{section} · {items.filter(item=>item.category===section).length}</summary>
- {items.filter(item=>item.category===section).map(i=><div className="list-row" key={i.id}><div><b>{i.manufacturer} {i.model}</b><small>{i.category}</small>{i.properties.derived&&typeof i.properties.derived==='object'?<details><summary>Telescope capabilities</summary>
-    {Object.entries(i.properties.derived).map(([key,value])=><div className="result" key={key}><span>{key.replaceAll('_',' ')}</span><b>{typeof value==='number'?value.toFixed(3):String(value)}</b></div>)}</details>:null}</div><div className="row"><button className="secondary" onClick={()=>{setEditing(i);setCategory(i.category);setManufacturer(i.manufacturer);setModel(i.model);setOptical(Object.fromEntries(opticalKeys(i.category).map(key=>[key,String(i.properties[key]??''??'')])))}}>Edit</button><button className="danger" onClick={()=>{if(confirm(`Delete ${i.model}?`))void action(async()=>{await api(`/api/equipment/${i.id}`,{method:'DELETE'});await refresh()})}}>Delete</button></div></div>)}</details>)}</section></div>}
+ {items.filter(item=>item.category===section).map(i=><div className="list-row" key={i.id}><div><b>{i.manufacturer} {i.model}</b><small>{i.category}{i.properties.antidew===true?' · Anti-dew heater':''}</small>{i.properties.derived&&typeof i.properties.derived==='object'?<details><summary>Telescope capabilities</summary>
+    {Object.entries(i.properties.derived).map(([key,value])=><div className="result" key={key}><span>{key.replaceAll('_',' ')}</span><b>{typeof value==='number'?value.toFixed(3):String(value)}</b></div>)}</details>:null}</div><div className="row"><button className="secondary" onClick={()=>{setEditing(i);setCategory(i.category);setManufacturer(i.manufacturer);setModel(i.model);setOptical({...Object.fromEntries(opticalKeys(i.category).map(key=>[key,String(i.properties[key]??'')])),antidew:String(i.properties.antidew===true)})}}>Edit</button><button className="danger" onClick={()=>{if(confirm(`Delete ${i.model}?`))void action(async()=>{await api(`/api/equipment/${i.id}`,{method:'DELETE'});await refresh()})}}>Delete</button></div></div>)}</details>)}</section></div>}
  {tab==='Clear Outside'&&<Forecast api={api}/>}
  {tab==='Exposure'&&<Acquisition view="Exposure" visible={visible} servers={servers} equipment={items} api={api} canOperate={role!=='viewer'}/>}
 </>} 

@@ -95,6 +95,15 @@ export function DeviceControls({api,path,kind,dslr=false,canOperate,openMount,vi
         {typeof reading.coolerpower?.value==='number'&&<progress aria-label="Cooler power" max={100} value={reading.coolerpower.value}/>}
         {canOperate&&(reading.cansetccdtemperature?.value===true||reading.canswitchcooler?.value===true)&&<Cooling api={api} path={path}
           canSet={reading.cansetccdtemperature?.value===true} canSwitch={reading.canswitchcooler?.value===true} setpoint={typeof reading.coolingsetpoint?.value==='number'?reading.coolingsetpoint.value:undefined} onChanged={refresh}/>}</>}
+        <div className="camera-feature-switches">
+          {!dslr&&typeof reading.auto_white_balance?.value==='boolean'&&<label className="check">
+            <input type="checkbox" checked={reading.auto_white_balance.value} disabled={busy||!canOperate}
+              onChange={e=>void send('camera-settings',{auto_white_balance:e.target.checked})}/>Auto white balance (JPEG preview)</label>}
+          {typeof reading.antidew?.value==='boolean'&&<label className="check">
+            <input type="checkbox" checked={reading.antidew.value} disabled={busy||!canOperate}
+              onChange={e=>void send('camera-settings',{antidew:e.target.checked})}/>Enable anti-dew heater</label>}
+        </div>
+        {!dslr&&<small>White balance affects displayed previews only. The original FITS and SER pixels are preserved.</small>}
         {canOperate&&(typeof reading.gain?.value==='number'||typeof reading.offset?.value==='number'||
           (dslr&&Array.isArray(reading.isochoices?.value)&&reading.isochoices.value.length>0))&&<form onSubmit={e=>{
           e.preventDefault();void send('camera-settings',{gain:gain===''?null:+gain,offset:offset===''?null:+offset});

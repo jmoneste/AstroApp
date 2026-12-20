@@ -1,5 +1,5 @@
 import {NumberInput} from './number-input';
-import {MountSite} from './mount-site';
+import {MountSite,ProfileClock} from './mount-site';
 import {MountPointing,mountDefaults,type FilterCentering} from './mount-plan';
 import {AccessorySelect} from "./equipment-optics";
 import type {Equipment} from './equipment-optics';
@@ -87,6 +87,7 @@ export function RigDevices({api,server,canOperate,openMount,equipment,visible=tr
       <section className="rig-device"><h3>Current location</h3>{activeSite?
         <p>{activeSite.latitude}°, {activeSite.longitude}°<br/>{activeSite.elevation} m · minimum altitude {activeSite.minimum_altitude}°</p>:<p>Select or save a profile.</p>}</section>
     </div>
+    <ProfileClock api={api} canOperate={canOperate}/>
     <label>Telescope or lens<select value={rig.telescope??''} disabled={!canOperate}
       onChange={event=>save({...rig,telescope:event.target.value?+event.target.value:null})}>
       <option value="">Select from Equipment Database</option>
@@ -158,7 +159,7 @@ export function RigDevices({api,server,canOperate,openMount,equipment,visible=tr
             <p className="muted">Blank fields use the GoTo/Center defaults from Plate Solving.</p>
             {filterNames.map((name,slot)=>{
               const settings=centering.filters?.[slot]??{exposure:'',gain:''};
-              return <div key={slot} className="rig-device"><strong>{name||`Slot ${slot+1}`}</strong>
+              return <div key={slot} className="rig-device"><strong>{name||`Slot ${slot+1}`}</strong><label className="check"><input type="checkbox" checked={settings.narrowband===true} onChange={e=>save({...rig,centering:{...centering,filters:{...centering.filters,[slot]:{...settings,narrowband:e.target.checked}}}})}/>NB</label>
                 <div className="row">{(['exposure','gain'] as const).map(field=><label key={field}>
                   {field==='exposure'?'Exposure (s)':'Gain'}<NumberInput min={field==='exposure'?'.001':'0'}
                     max={field==='exposure'?'120':'1000000'} step={field==='exposure'?'any':'1'} value={settings[field]??''}

@@ -3,7 +3,7 @@ import {profileFields,profileSite} from './profiles';
 import {loadRig} from './rig';
 import {siteAngle} from './coordinates';
 
-export type FilterCentering=Record<string,{exposure:string|number|null;gain:string|number|null}>;
+export type FilterCentering=Record<string,{exposure:string|number|null;gain:string|number|null;narrowband?:boolean}>;
 
 export type MountValues={server:string;number:string;latitude:string;longitude:string;elevation:string;
   probe:string;tolerance:string;degrees:string;direction:string};
@@ -35,6 +35,7 @@ export function mountRequest(values:MountValues) {
     solve_filterwheel:Number(loadRig().slots.efw)||null,
     solve_filters:Object.fromEntries(Object.entries(loadRig().centering?.filters??{}).map(([slot,item])=>[slot,{
       exposure:item.exposure===''||item.exposure==null?null:Number(item.exposure),
+      narrowband:item.narrowband===true,
       gain:item.gain===''||item.gain==null?null:Number(item.gain),
     }])),
     solve_exposure:+values.probe,pointing_tolerance_arcsec:+values.tolerance};

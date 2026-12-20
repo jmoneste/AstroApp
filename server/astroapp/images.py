@@ -74,7 +74,42 @@ def debayer(pixels, pattern):
     return np.stack(channels, axis=-1)
 
 
-def jpeg_preview(pixels: np.ndarray, max_width=1920, max_height=1080, quality=85, bayer=None, max_adu=None):
+def preview_white_balance_enabled(camera_number):
+    from .database import connection
+    with connection() as db:
+        row = db.execute("SELECT value FROM app_metadata WHERE key=?",
+                         (f"preview_white_balance:{camera_number}",)).fetchone()
+    return row is not None and row[0] == "1"
+
+
+def set_preview_white_balance(camera_number, enabled):
+    from .database import connection
+    with connection() as db:
+        db.execute("INSERT OR REPLACE INTO app_metadata VALUES(?,?)",
+                   (f"preview_white_balance:{camera_number}", str(int(enabled))))
+
+
+def preview_white_balance(rgb, max_adu=None):
+    """Estimate channel gains from robust linear signal levels for display only."""
+    data = np.asarray(rgb, dtype=np.float32)
+    sample = data[::max(1, data.shape[0]//256), ::max(1, data.shape[1]//256)].reshape(-1, 3)
+    valid = np.all(np.isfinite(sample), axis=1)
+    if max_adu is not None:
+        valid &= np.all(sample < .98*max_adu, axis=1)
+    sample = sample[valid]
+    if len(sample) < 50:
+        return data
+    floor, median, upper = np.percentile(sample, [5, 50, 95], axis=0)
+    signal = np.maximum(upper-floor, median)
+    if np.any(signal <= 0):
+        return data
+    reference = float(np.median(signal))
+    gains = np.clip(reference/signal, .25, 4.)
+    return data*gains
+
+
+def jpeg_preview(pixels: np.ndarray, max_width=1920, max_height=1080, quality=85, bayer=None, max_adu=None,
+                 white_balance=False):
     if max_width <= 0 or max_height <= 0 or not 1 <= quality <= 95:
         raise ValueError("Invalid JPEG settings")
     if max_adu is None and np.issubdtype(pixels.dtype, np.unsignedinteger):
@@ -87,7 +122,7 @@ def jpeg_preview(pixels: np.ndarray, max_width=1920, max_height=1080, quality=85
     if pixels.ndim == 2:
         data = pixels.astype(np.float64)
     elif pixels.ndim == 3 and pixels.shape[-1] == 3:
-        data = pixels.astype(np.float64)
+        data = (preview_white_balance(pixels, max_adu) if white_balance else pixels).astype(np.float64)
     else:
         raise ValueError("Expected monochrome or RGB image")
     finite = data[np.isfinite(data)]

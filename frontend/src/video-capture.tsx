@@ -14,7 +14,11 @@ const planets=['Mercury','Venus','Mars','Jupiter','Saturn','Uranus','Neptune'];
 export const solarTargets=[...planets,'Moon','Sun'];
 type Camera={name:string;width:number;height:number;pitch:number;streaming:boolean;gain:number|null;alignment:number[];full_depth:boolean};
 type Status={state:string;exposure_ms?:number|null;preview_note?:string;error:string;tracking:string;frames:number;dropped:number;fps:number|null;version:number;last_file:string|null;
-  mode:string|null;crop:[number,number,number,number]|null;position:[number,number]|null};
+  mode:string|null;crop:[number,number,number,number]|null;position:[number,number]|null;
+  lock?:{state:string;method:string;corrections:number;error_px:number|null;active:boolean}|null};
+type PointResult={ra_hours:number;dec_degrees:number;centering_error_pixels?:number;centering_method?:string;estimated_center?:boolean;
+  preview_warning?:string;pointing_error_arcmin?:number;mount_sync?:string;search_fields?:number;pointing_correction?:string;
+  lock?:{state:string};lock_warning?:string};
 type Point={x:number;y:number};
 const resolutions=[['1080p',1920,1080],['960p',1280,960],['720p',1280,720],['640p',640,480]] as const;
 const post=(body:unknown):RequestInit=>({method:'POST',body:JSON.stringify(body)});
@@ -24,7 +28,8 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
   const {rig,mount,ready,cameras}=useRigDevices(api,server,visible);
   const [saved]=useState(()=>readPreference('astroapp.video.settings',{
     mode:'Planetary' as Mode,target:'Jupiter',method:'planet',camera:0,preset:'Native',roi:{width:'',height:''},
-    cropOrigin:undefined as Point|undefined,track:false,exposure:'10',gain:'',duration:'60',tolerance:'10'
+    cropOrigin:undefined as Point|undefined,track:false,exposure:'10',gain:'',duration:'60',tolerance:'10',
+    searchRadius:'2',lockAfter:true
   }));
   const [mode,setMode]=useState<Mode>(saved.mode==='Solar'?'Planetary':saved.mode);
   const [target,setTarget]=useState(saved.mode==='Solar'?'Jupiter':saved.target);
@@ -47,6 +52,8 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
   const [duration,setDuration]=useState(saved.duration);
   const [override,setOverride]=useState<string>();
   const [tolerance,setTolerance]=useState(saved.tolerance);
+  const [searchRadius,setSearchRadius]=useState(String(saved.searchRadius??'2'));
+  const [lockAfter,setLockAfter]=useState(saved.lockAfter??true);
   const [status,setStatus]=useState<Status>();
   const [feature,setFeature]=useState<Point>();
   const [selectionTool,setSelectionTool]=useState('crop');
@@ -127,8 +134,8 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
   useEffect(()=>{
     if(!visible||!camera||!number||initializedCamera.current!==`${server}:${number}`||!roi.width||!roi.height)return;
     writePreference('astroapp.video.settings',JSON.stringify({mode,target,method,camera:number,preset,roi,cropOrigin,
-      track,exposure,gain,duration,tolerance}));
-  },[visible,camera,number,server,mode,target,method,preset,roi,cropOrigin,track,exposure,gain,duration,tolerance]);
+      track,exposure,gain,duration,tolerance,searchRadius,lockAfter}));
+  },[visible,camera,number,server,mode,target,method,preset,roi,cropOrigin,track,exposure,gain,duration,tolerance,searchRadius,lockAfter]);
   const lastRate=useRef('');
   useEffect(()=>{
     if(!visible){lastRate.current='';return}
@@ -211,17 +218,50 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
     const data=config();
     setStatus(await api<Status>('/api/video/start/'+kind,post({...data,seconds:kind==='record'&&duration!==''?numeric(duration,'duration'):null})));
   });
+  function describe(result:PointResult){
+    const parts=[result.centering_error_pixels===undefined?
+      `GoTo confirmed · RA ${result.ra_hours.toFixed(4)} h · Dec ${result.dec_degrees.toFixed(4)}°`:
+      `${result.estimated_center?'Estimated center from the limb':'Centering confirmed'} · ${result.centering_error_pixels.toFixed(1)} px from center · ${result.centering_method??'visual verification'}`];
+    if(result.search_fields)parts.push(`found after searching ${result.search_fields} field${result.search_fields===1?'':'s'}`);
+    if(result.pointing_error_arcmin!==undefined)parts.push(`mount pointing error ${result.pointing_error_arcmin.toFixed(1)} arcmin`);
+    if(result.pointing_correction)parts.push(result.pointing_correction);
+    if(result.mount_sync)parts.push(result.mount_sync.startsWith('not synced')?result.mount_sync:`corrected by ${result.mount_sync}`);
+    if(result.lock)parts.push(`lock: ${result.lock.state}`);
+    if(result.lock_warning)parts.push(`lock not started: ${result.lock_warning}`);
+    if(result.preview_warning)parts.push('Preview: '+result.preview_warning);
+    return parts.join(' · ');
+  }
   function point(center:boolean, useFeature=false,slewFirst=true){
     void action(async()=>{
       const data=config();
       if(!data.mount)throw new Error('Set the observing location in Profile management.');
-      if(!confirm(slewFirst?`Move the mount toward ${target}${center?' and make visual centering corrections':''}?`:'Make short mount moves to center the current camera field?'))return;
-      setPointing('');
-      const result=await api<{ra_hours:number;dec_degrees:number;centering_error_pixels?:number}>('/api/video/point',post({...data,
-        center,slew_first:slewFirst,tolerance:numeric(tolerance,'centering tolerance'),feature_x:useFeature?feature?.x:null,feature_y:useFeature?feature?.y:null}));
-      setPointing(result.centering_error_pixels===undefined?
-        `GoTo confirmed · RA ${result.ra_hours.toFixed(4)} h · Dec ${result.dec_degrees.toFixed(4)}°`:
-        `Visual centering confirmed · ${result.centering_error_pixels.toFixed(1)} px from center`);
+      if(!confirm(slewFirst?`Move the mount toward ${target}${center?', search for it if needed and center it':''}?`:'Make short mount moves to center the current camera field?'))return;
+      setPointing(slewFirst?`Slewing to ${target}…`:'Centering…');
+      const result=await api<PointResult>('/api/video/point',post({...data,
+        center,slew_first:slewFirst,method:slewFirst&&mode!=='Planetary'?'disk':data.method,
+        tolerance:numeric(tolerance,'centering tolerance'),search_radius:numeric(searchRadius,'search radius'),
+        lock:center&&lockAfter&&!useFeature,
+        feature_x:useFeature?feature?.x:null,feature_y:useFeature?feature?.y:null}));
+      setPointing(describe(result));
+    });
+  }
+  function lockTarget(enabled:boolean){
+    void action(async()=>{
+      const data=config();
+      if(!data.mount)throw new Error('Set the observing location in Profile management.');
+      if(data.focal_length===null)throw new Error('Enter the effective focal length.');
+      await api('/api/video/lock',post({server:data.server,camera:data.camera,mount:data.mount,mode:data.mode,target:data.target,
+        method:data.method,focal_length:data.focal_length,solar_permit:data.solar_permit,enabled}));
+    });
+  }
+  function syncMount(){
+    void action(async()=>{
+      const data=config();
+      if(!data.mount)throw new Error('Set the observing location in Profile management.');
+      if(!confirm(`Is ${target} centered in the camera right now? The mount will be synced so it knows it points at ${target}.`))return;
+      const result=await api<{pointing_error_arcmin:number;mount_sync:string}>('/api/video/sync',post({
+        mode:data.mode,target:data.target,mount:data.mount,solar_permit:data.solar_permit}));
+      setPointing(`Mount synced on ${target} · it was ${result.pointing_error_arcmin.toFixed(1)} arcmin off · ${result.mount_sync}`);
     });
   }
   function pointer(e:PointerEvent<HTMLImageElement>){
@@ -318,6 +358,7 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
       {status?.preview_note&&<p>{status.preview_note}</p>}
       {status?.crop&&<p>Camera preview · {status.crop[2]} × {status.crop[3]}</p>}
       {status?.tracking&&<p>{status.tracking}</p>}
+      {status?.lock&&<p role="status">Target lock · {status.lock.state}{status.lock.active&&status.lock.corrections?` · ${status.lock.corrections} corrections`:''}</p>}
       {status?.crop&&<><label>Preview selection<select value={selectionTool} onChange={e=>setSelectionTool(e.target.value)}>
         <option value="crop">Draw custom ROI for next start</option><option value="feature">Select tracking feature</option></select></label>
         <div className="video-preview"><img src={'/api/video/preview?v='+status.version} alt="Latest camera stream frame"
@@ -329,15 +370,22 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
       {feature&&<p>Selected feature at {feature.x.toFixed(0)}, {feature.y.toFixed(0)} sensor pixels.</p>}
       {status?.last_file&&<p><a href="/api/video/recording">Download latest SER</a> · {status.last_file}</p>}
     </section></div>
-    <section className="panel"><h2>GoTo and visual centering</h2>
-      <p role="status">{pointing||'Visual centering measures camera orientation from short mount movements.'}</p>
+    <section className="panel video-centering"><h2>GoTo and visual centering</h2>
+      <p role="status">{(busy&&status?.tracking)||pointing||'GoTo looks for the target in the camera. If the mount missed, it plate-solves the field (wide fields at night) or searches around the target, centers it on the disk or limb, and syncs the mount so the next GoTo lands close.'}</p>
       <fieldset disabled={!canOperate||busy||!ready||mode==='Solar'&&!permit}><div className="guide-settings">
         <label>Effective focal length (mm)<NumberInput min="1" step="any" value={focal} onChange={e=>setOverride(e.target.value)}/></label>
         <label>Centering tolerance (pixels)<NumberInput min="2" max="100" step="any" value={tolerance} onChange={e=>setTolerance(e.target.value)}/></label>
-      </div><div className="row">
-        <button type="button" disabled={!camera?.streaming||!focal||method==='feature'} onClick={()=>point(true)}>GoTo and center</button>
+        <label>Search radius (°)<NumberInput min="0" max="15" step="any" value={searchRadius} onChange={e=>setSearchRadius(e.target.value)}/></label>
+      </div>
+      <label className="check"><input type="checkbox" checked={lockAfter} onChange={e=>setLockAfter(e.target.checked)}/>Lock tracking on the target after centering (mount guiding on the disk, limb or surface)</label>
+      <div className="row">
+        <button type="button" disabled={!camera?.streaming||!focal||status?.state==='Recording'} onClick={()=>point(true)}>GoTo and center</button>
         <button type="button" disabled={!camera?.streaming||!focal||!feature} onClick={()=>point(true,true,false)}>Center selected feature</button>
-        <button type="button" disabled={!camera?.streaming||!focal||method==='feature'} onClick={()=>point(true,false,false)}>Center current field</button>
+        <button type="button" disabled={!camera?.streaming||!focal||method==='feature'||mode==='Planetary'&&status?.state==='Recording'} onClick={()=>point(true,false,false)}>Center current field</button>
+        <button type="button" className="secondary" onClick={syncMount}>Sync mount on target</button>
+      </div><div className="row">
+        <button type="button" disabled={!active||!focal||!!status?.lock?.active} onClick={()=>lockTarget(true)}>Lock on target</button>
+        <button type="button" className="secondary" disabled={!status?.lock?.active} onClick={()=>lockTarget(false)}>Release lock</button>
       </div></fieldset>
       <button type="button" className="danger" disabled={!canOperate||!busy} onClick={()=>{void api('/api/acquisition/mount/abort',post({})).catch(e=>setError(e.message))}}>Abort slew</button>
     </section>

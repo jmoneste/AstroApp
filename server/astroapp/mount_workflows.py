@@ -24,6 +24,7 @@ class Pointing(BaseModel):
 
 
 class SolveFilter(BaseModel):
+    narrowband: bool = False
     exposure: float | None = Field(default=None, gt=0, le=120)
     gain: int | None = Field(default=None, ge=0, le=1000000)
 
@@ -33,6 +34,8 @@ class SolveDefaults(SolveFilter):
     narrowband: bool = False
     narrowband_exposure: float = Field(default=20, gt=0, le=120)
     narrowband_gain: int | None = Field(default=None, ge=0, le=1000000)
+    retries: int = Field(default=3, ge=1, le=20)
+    narrowband_retries: int = Field(default=6, ge=1, le=20)
 
 
 def solve_defaults():
@@ -195,6 +198,7 @@ class Mount:
             deadline = sent_at+120
             tolerance = min(30,self.config.pointing_tolerance_arcsec/2)
             expected = self.from_driver(ra,dec,stamp)
+            settled_since = None
             while True:
                 ensure_not_cancelled(stop)
                 if expected_pier is not None:
@@ -203,8 +207,23 @@ class Mount:
                         raise ValueError("The mount reported the opposite pier side during the calibration slew. Slew aborted.")
                 actual_ra, actual_dec = await self.current()
                 actual = self.from_driver(actual_ra,actual_dec,stamp)
-                if time.monotonic()-sent_at >= .6 and not await self.read("slewing") and actual.separation(expected).arcsec <= tolerance:
+                separation = actual.separation(expected).arcsec
+                moving = await self.read("slewing")
+                elapsed = time.monotonic()-sent_at
+                if elapsed >= .6 and not moving and separation <= tolerance:
                     break
+                # Some drivers report positions coarsely (low-precision LX200,
+                # backlash approach). Accept a stationary mount that is close,
+                # and fail quickly instead of waiting for the deadline otherwise.
+                settled_since = None if moving or elapsed < .6 else settled_since or time.monotonic()
+                if settled_since is not None and time.monotonic()-settled_since >= 3:
+                    if separation <= 360:
+                        import logging
+                        logging.getLogger(__name__).warning(
+                            "Mount stopped %.0f arcsec from the commanded position; accepting coarse driver report",separation)
+                        break
+                    raise ValueError(f"The mount stopped {separation/60:.1f} arcmin away from the commanded position. "
+                                     "Check the mount limits, park state and driver messages.")
                 if time.monotonic()>deadline:
                     raise ValueError("Mount did not reach the requested pointing before the slew deadline")
                 await asyncio.sleep(.3)
@@ -223,6 +242,47 @@ class Mount:
         position = self.to_driver(target,Time.now())
         await self.slew_driver(position.ra.hour,position.dec.deg,stop,correction_deg=correction_deg,expected_pier=expected_pier)
 
+    def key(self):
+        return self.url, self.config.number
+
+    async def belief(self):
+        """Where the mount reports it is pointing, as an ICRS direction."""
+        position = self.from_driver(*await self.current(), Time.now())
+        return SkyCoord(position.ra, position.dec, frame="icrs")
+
+    async def sync(self, actual):
+        """Tell the mount that it is really pointing at ``actual``.
+
+        Uses INDI sync so the driver's own pointing model improves. When the
+        driver has no sync, the measured error is kept as an app-side offset
+        applied to later solar-system GoTos. Returns the method used."""
+        believed = await self.belief()
+        east, north = believed.spherical_offsets_to(actual)
+        try:
+            position = self.to_driver(actual, Time.now())
+            await local_indi.put(self.url, self.path+"synctocoordinates",
+                                 RightAscension=position.ra.hour, Declination=position.dec.deg)
+            POINTING_OFFSETS.pop(self.key(), None)
+            return "mount sync"
+        except local_indi.Unsupported:
+            # The belief is the mount's raw report, so this is the full error,
+            # not a residual on top of an earlier offset.
+            POINTING_OFFSETS[self.key()] = (east.arcsec, north.arcsec, time.monotonic())
+            return "app pointing offset (driver has no sync)"
+
+    def corrected(self, target):
+        """Apply an app-side pointing offset learned when the driver cannot sync."""
+        offset = POINTING_OFFSETS.get(self.key())
+        if not offset or time.monotonic()-offset[2] > 8*3600:
+            return target
+        # The mount lands at commanded+offset, so command target-offset.
+        return target.spherical_offsets_by(-offset[0]*u.arcsec, -offset[1]*u.arcsec)
+
+
+# Measured (east, north) arcsec between where an unsyncable mount reports and
+# where it really points, keyed by (server URL, mount number).
+POINTING_OFFSETS = {}
+
 async def narrowband_settings(camera, defaults, seconds, gain):
     if not defaults.narrowband:
         return seconds, gain
@@ -235,11 +295,36 @@ async def narrowband_settings(camera, defaults, seconds, gain):
         preferred = defaults.narrowband_gain
         if preferred is None:
             preferred = round(low + .75 * (high - low))
-        gain = round(min(high, max(low, current, gain or low, preferred)))
+        gain = round(min(high, max(low, gain if gain is not None else max(current,preferred))))
     return seconds, gain
 
 
-async def probe(camera, mount, seconds, stop, update, *, use_filter=False, solve_options=None, exposure_multiplier=1):
+async def active_solve_configuration(url):
+    from .profiles import active_profile
+    from types import SimpleNamespace
+    profile=active_profile() or {}
+    slot=profile.get("slots",{}).get("efw")
+    filters={int(key):SolveFilter.model_validate(value) for key,value in profile.get("centering",{}).get("filters",{}).items()}
+    return await solve_configuration(SimpleNamespace(url=url),SimpleNamespace(config=SimpleNamespace(solve_filterwheel=slot,solve_filters=filters)))
+
+
+async def solve_configuration(camera, mount, use_filter=True):
+    defaults = solve_defaults()
+    preset = None
+    if use_filter and mount.config.solve_filterwheel:
+        path = f"/devices/filterwheel/{mount.config.solve_filterwheel}/"
+        if await local_indi.get(camera.url, path+"connected"):
+            deadline = time.monotonic()+30
+            while (slot := await local_indi.get(camera.url,path+"position")) < 0:
+                if time.monotonic() >= deadline:
+                    raise ValueError("The filter wheel did not reach a slot before centering")
+                await asyncio.sleep(.2)
+            preset = mount.config.solve_filters.get(slot, SolveFilter())
+            defaults = defaults.model_copy(update={"narrowband":preset.narrowband})
+    return defaults, preset
+
+
+async def probe(camera, mount, seconds, stop, update, *, use_filter=False, solve_options=None, exposure_multiplier=1, minimum_stars=0):
     import tempfile
     from pathlib import Path
 
@@ -248,33 +333,17 @@ async def probe(camera, mount, seconds, stop, update, *, use_filter=False, solve
 
     ensure_not_cancelled(stop)
     original_seconds = seconds
+    defaults, preset = await solve_configuration(camera, mount)
     gain = None
-    if use_filter:
-        defaults = solve_defaults()
+    if use_filter or preset is not None:
         seconds, gain = defaults.exposure, defaults.gain
-    if use_filter and mount.config.solve_filterwheel and mount.config.solve_filters:
-        path = f"/devices/filterwheel/{mount.config.solve_filterwheel}/"
-        try:
-            connected = await local_indi.get(camera.url, path + "connected")
-        except ValueError:
-            connected = False
-        if connected:
-            deadline = time.monotonic() + 30
-            while True:
-                ensure_not_cancelled(stop)
-                slot = await local_indi.get(camera.url, path + "position")
-                if slot >= 0:
-                    break
-                if time.monotonic() >= deadline:
-                    raise ValueError("The filter wheel did not reach a slot before centering")
-                await asyncio.sleep(.2)
-            preset = mount.config.solve_filters.get(slot)
-            if preset:
-                seconds = preset.exposure or seconds
-                gain = preset.gain if preset.gain is not None else gain
-    defaults = defaults if use_filter else solve_defaults()
     if defaults.narrowband:
+        seconds = defaults.narrowband_exposure
+        gain = defaults.narrowband_gain
         seconds, gain = await narrowband_settings(camera, defaults, seconds, gain)
+    if preset:
+        seconds = preset.exposure if preset.exposure is not None else seconds
+        gain = preset.gain if preset.gain is not None else gain
     minimum, maximum = await camera.read("exposuremin"), await camera.read("exposuremax")
     if exposure_multiplier != 1:
         seconds = min(maximum, 120, seconds * exposure_multiplier)
@@ -325,6 +394,14 @@ async def probe(camera, mount, seconds, stop, update, *, use_filter=False, solve
         frame = Path(directory)/"probe.fits"
         if pixels.ndim == 3:
             pixels = pixels.astype("float32").mean(axis=-1)
+        if minimum_stars:
+            from .guide_measurements import guide_stars
+            # A moving planet cannot supply a catalog quad. Catch genuinely
+            # star-poor fields before spending the full solver timeout.
+            stars = await asyncio.to_thread(guide_stars,pixels,max_adu,snr_min=4,
+                                            hfd_min=.7,hfd_max=18,aperture=9,limit=30)
+            if len(stars)<minimum_stars:
+                raise HTTPException(422,f"Only {len(stars)} usable star-like sources detected in the {seconds:g}s plate-solve exposure")
         await asyncio.to_thread(write_fits_atomic,frame,pixels,{})
         update("PLATE_SOLVING")
         options = dict(solve_options or {})
@@ -366,29 +443,27 @@ async def center(camera, mount, target, stop, update, *, already_pointed=False):
         options["downsample"] = 1
     correction = pointing
     correction_deg = None
-    for attempt in range(3):
-        if attempt or not already_pointed:
+    defaults, _ = await solve_configuration(camera, mount)
+    retries = defaults.narrowband_retries if defaults.narrowband else defaults.retries
+    needs_slew = not already_pointed
+    for attempt in range(retries+1):
+        if needs_slew:
             update("SLEWING")
-            if correction_deg is None:
-                await mount.slew(correction,stop)
-            else:
-                await mount.slew(correction,stop,correction_deg=correction_deg)
+            await mount.slew(correction,stop,**({"correction_deg":correction_deg} if correction_deg is not None else {}))
         try:
             solved, _ = await probe(camera, mount, mount.config.solve_exposure, stop, update,
-                                    use_filter=True, solve_options=options)
+                                    use_filter=True, solve_options=options if attempt==0 else {**options,"downsample":1,"timeout":85,"radius":min(180,8+attempt*12)},
+                                    exposure_multiplier=1 if attempt==0 else min(3,1+attempt*.5))
         except HTTPException as exc:
-            if exc.status_code not in (422, 504):
+            if exc.status_code not in (422,504):
                 raise
             ensure_not_cancelled(stop)
-            update("PREPARING", "Retrying plate solving with a longer exposure and full-resolution star detection")
-            try:
-                solved, _ = await probe(camera, mount, mount.config.solve_exposure, stop, update, use_filter=True,
-                                        exposure_multiplier=2, solve_options={"downsample": 1, "timeout": 85})
-            except HTTPException as retry:
-                if retry.status_code not in (422, 504):
-                    raise
-                raise ValueError("Could not solve the centering exposures. Verify focus, filter, exposure, gain, "
-                                 "and installed indexes for this field of view.") from retry
+            if attempt==retries:
+                raise ValueError("Could not solve the centering exposures. Verify filter, gain, exposure, focus and installed indexes.") from exc
+            needs_slew = False
+            update("PREPARING",f"Retrying plate solving ({attempt+1}/{retries})")
+            continue
+        needs_slew = True
         measured = Coordinates(ra=solved["ra_icrs_deg"],dec=solved["dec_icrs_deg"]).sky()
         if measured.separation(pointing).arcsec <= mount.config.pointing_tolerance_arcsec:
             return
@@ -396,7 +471,7 @@ async def center(camera, mount, target, stop, update, *, already_pointed=False):
         distance = measured.separation(pointing)
         correction_deg = distance.deg
         correction = correction.directional_offset_by(angle,distance)
-    raise ValueError("Centering failed to reach the configured pointing tolerance after three solves")
+    raise ValueError("Centering failed to reach the configured pointing tolerance within the configured retry limit")
 
 
 async def polar(camera, mount, options, stop, update):

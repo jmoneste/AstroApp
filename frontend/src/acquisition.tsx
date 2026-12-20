@@ -15,7 +15,20 @@ import {mountRequest} from './mount-plan';
 import type {FramingSelection} from './framing';
 import {BackgroundEstimate} from './background';
 
-type Job = {camera:number;server_id:number;parallel?:boolean; mode?:string; workspace?:"planner"|"autorun"|null; id: string; target: string; state: string; detail: string | null; completed: number; total: number; exposure_ends: number | null};
+type MeridianStatus={phase:"countdown"|"waiting"|"flipping"|"completed";due?:number|null;started_at?:number;completed_at?:number|null};
+type Job = {meridian?:MeridianStatus|null;camera:number;server_id:number;parallel?:boolean; mode?:string; workspace?:"planner"|"autorun"|null; id: string; target: string; state: string; detail: string | null; completed: number; total: number; exposure_ends: number | null};
+function meridianStatus(status:MeridianStatus|undefined|null,now:number){
+  if(!status)return null;
+  const duration=(seconds:number)=>{
+    const value=Math.max(0,Math.ceil(seconds));
+    return [Math.floor(value/3600),Math.floor(value%3600/60),value%60].map(n=>String(n).padStart(2,'0')).join(':');
+  };
+  if(status.phase==='countdown')return 'Time to meridian flip · '+duration((status.due??now/1000)-now/1000);
+  if(status.phase==='waiting')return 'Waiting to flip · '+duration(now/1000-(status.started_at??now/1000))+' elapsed · '+duration((status.due??now/1000)-now/1000)+' remaining';
+  if(status.phase==='flipping')return 'Meridian flip in progress';
+  return 'Meridian flip completed successfully'+(status.completed_at?' · '+new Date(status.completed_at*1000).toLocaleTimeString():'');
+}
+
 type ImageRef={job_id:string;sequence:number};
 const imageKey=(item:ImageRef)=>item.job_id+'/'+item.sequence;
 type Image = {camera:number; server_id:number;job_id: string; sequence: number; metadata: Record<string, string | number>; created_at: number; preview_ready: boolean; quality: Record<string,number|null> | null};
@@ -593,7 +606,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
             <option key={item.job_id+'/'+item.sequence} value={item.job_id+'/'+item.sequence}>{item.metadata.OBJECT} · {item.metadata.IMAGETYP} · {item.metadata.EXPTIME} s · {item.metadata['DATE-OBS']}</option>)}</select></label>}
           {grouped&&<GroupTable groups={groups} update={updateGroups} lightOnly={lightOnly} iso={tethered?iso:undefined} canSetTemperature={canSetTemperature} calibration={view==='Calibration Frames'} reference={reference} filters={filters}
             template={{...newGroup(view==='Calibration Frames'?'Dark':'Light'),gain:defaultGain,offset:defaultOffset,binning:defaultBinning,temperature:defaultTemperature}}/>}
-          {hasLegacyFrames&&<p role="status">AutoRun captures Light frames only. Edit or delete saved calibration groups before starting.</p>}
+          {hasLegacyFrames&&<p role="status">Quick Run captures Light frames only. Edit or delete saved calibration groups before starting.</p>}
           {!polar&&!['Exposure','Offset','Imaging'].includes(view)&&<label>Optional start time (browser local time)<input type="datetime-local" value={start} onChange={e => setStart(e.target.value)}/></label>}
           {start && view!=='Imaging' && !planning && <label className="check"><input type="checkbox" required checked={unmonitored} onChange={e=>setUnmonitored(e.target.checked)}/>I understand this scheduled acquisition has no automatic weather protection.</label>}
           {(planning||view==='AutoRun')&&<fieldset className="rig-device completion-tasks planner-card" disabled={pending||!canOperate}>
@@ -700,7 +713,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
       {queueJobs.map(job => <div className="list-row" key={job.id}>
         <div><b>{job.target}</b><small>{job.state.toLowerCase()} · {job.completed} / {job.total} exposures
           {job.exposure_ends && ` · ${Math.max(0, Math.ceil(job.exposure_ends-now/1000))} s`}</small>
-          <progress max={job.total} value={job.completed}/>{job.detail && job.mode==='polar'&&job.state==='COMPLETED'?<PolarResult detail={job.detail}/>:job.detail&&<small>{job.detail}</small>}</div>
+          <progress max={job.total} value={job.completed}/>{job.meridian&&<small className="meridian-queue-status" role="status">{meridianStatus(job.meridian,now)}</small>}{job.detail && job.mode==='polar'&&job.state==='COMPLETED'?<PolarResult detail={job.detail}/>:job.detail&&<small>{job.detail}</small>}</div>
         {job.mode!=='polar'&&job.mode!=='preview'&&<><a href={`/api/acquisition/${job.id}/report?format=csv`}>CSV</a><a href={`/api/acquisition/${job.id}/report`}>JSON</a></>}
         {canOperate&&removable.includes(job.state)&&<button className="danger" onClick={()=>{if(confirm('Remove this activity? Saved FITS files are kept.'))void act(()=>api('/api/acquisition/'+job.id,{method:'DELETE'}))}}>Delete</button>}
         {canOperate && !terminal.includes(job.state) && <div className="row"><button disabled={pending} className="secondary" hidden={job.mode==='polar'||job.mode==='preview'||job.parallel||job.state==='FINISHING'||job.state==='MERIDIAN_FLIP'} onClick={() =>

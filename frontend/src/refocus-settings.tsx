@@ -43,7 +43,7 @@ export function RefocusSettings({canOperate}:{canOperate:boolean}){
     {(['sequence','preview'] as const).map(mode=>{
       const value=settings[mode];
       const change=(update:Partial<TriggerSettings>)=>setSettings({...settings,[mode]:{...value,...update}});
-      return <fieldset key={mode}><legend>{mode==='sequence'?'AutoRun and Session Planner':'Live preview'}</legend>
+      return <fieldset key={mode}><legend>{mode==='sequence'?'Quick Run and Session Planner':'Live preview'}</legend>
         <label className="check"><input type="checkbox" checked={value.start} onChange={e=>change({start:e.target.checked})}/>
           {mode==='sequence'?'Before each target starts':'Before first preview in this browser tab'}</label>
         {mode==='sequence'&&<>

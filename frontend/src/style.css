@@ -280,3 +280,25 @@ label.power-outlet input[type="checkbox"] { width: 24px; height: 24px; flex: 0 0
 .exposure-ruler-scroll button[aria-pressed=true]{font-weight:750}
 
 .focus-toolbar .danger{margin-inline-start:.5rem}
+
+/* Keep sign-out above the floating hardware buttons on desktop. */
+@media(min-width:1181px){.shell .sidefoot{padding-bottom:5rem}}
+.camera-feature-switches{display:grid;gap:.7rem;margin:.8rem 0}
+.focus-motion-button{touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+.accessory-status{height:2.8em;overflow:auto;margin:0;color:#adbfba}
+
+.guide-frame i.guide-primary{color:#7cf08a;border-width:2px;width:1.4rem;height:1.4rem}
+.guide-frame i.guide-lost{opacity:.35}
+.warning{color:#f2c15b}
+.centering-defaults{width:50%;min-width:min(100%,420px);box-sizing:border-box}
+.solve-default-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:.65rem}
+.solve-default-grid fieldset{min-width:0}
+.solve-default-grid input{width:100%;min-width:0}
+@media(max-width:700px){.centering-defaults{width:100%}}
+
+.video-centering fieldset{display:grid;gap:1rem}
+.video-centering .row{gap:.8rem}
+.video-centering .row button,.video-centering>button{min-height:44px;padding:.7rem 1rem}
+.video-centering>button{margin-top:.75rem}
+
+.meridian-queue-status{font-variant-numeric:tabular-nums;color:#abc9be;margin:.35rem 0 0;font-size:.85rem}

@@ -31,12 +31,13 @@ def test_center_waits_for_first_successful_solve(monkeypatch):
         async def read(self, member):
             return 1920 if member == "numx" else 1080
 
-    async def fake_probe(camera, mount, seconds, stop, update, *, use_filter, solve_options):
+    async def fake_probe(camera, mount, seconds, stop, update, *, use_filter, solve_options, exposure_multiplier=1):
         assert use_filter
         actions.append(("solve",seconds))
         return {"ra_icrs_deg":119 if len(actions)==2 else 120,"dec_icrs_deg":45}, datetime.now(timezone.utc)
 
     monkeypatch.setattr(motion,"probe",fake_probe)
+    monkeypatch.setattr(motion,"solve_defaults",motion.SolveDefaults)
     asyncio.run(motion.center(Camera(),MountFixture(),motion.Pointing(ra=120,dec=45),asyncio.Event(),lambda *_:None))
     assert [action[0] for action in actions]==["slew","solve","slew","solve"]
     assert actions[0][1] == 120
@@ -177,12 +178,14 @@ def test_narrow_center_uses_pixel_scale_and_retries_with_longer_exposure(monkeyp
         return {"ra_icrs_deg": 120, "dec_icrs_deg": 45}, datetime.now(timezone.utc)
 
     monkeypatch.setattr(motion, "probe", probe)
+    monkeypatch.setattr(motion,"solve_defaults",motion.SolveDefaults)
     asyncio.run(motion.center(Camera(), MountFixture(), motion.Pointing(ra=120, dec=45),
                               asyncio.Event(), lambda *args: None))
     assert options[0]["solve_options"]["scale"] == pytest.approx(.2545, rel=.001)
     assert options[0]["solve_options"]["downsample"] == 1
-    assert options[1]["exposure_multiplier"] == 2
-    assert options[1]["solve_options"] == {"downsample": 1, "timeout": 85}
+    assert options[1]["exposure_multiplier"] == 1.5
+    assert options[1]["solve_options"]["downsample"] == 1
+    assert options[1]["solve_options"]["timeout"] == 85
 
 
 def test_narrowband_settings_increase_exposure_and_gain_within_driver_limits():
@@ -194,3 +197,19 @@ def test_narrowband_settings_increase_exposure_and_gain_within_driver_limits():
     assert asyncio.run(motion.narrowband_settings(Camera(), enabled, 3, None)) == (30, 450)
     disabled = motion.SolveDefaults()
     assert asyncio.run(motion.narrowband_settings(Camera(), disabled, 3, None)) == (3, None)
+
+
+def test_filter_mode_selects_independent_retry_defaults(monkeypatch):
+    from types import SimpleNamespace
+    defaults=motion.SolveDefaults(narrowband=True,retries=3,narrowband_retries=7)
+    monkeypatch.setattr(motion,"solve_defaults",lambda:defaults)
+    async def get(url,path):
+        return True if path.endswith("connected") else 2
+    monkeypatch.setattr(motion.local_indi,"get",get)
+    mount=SimpleNamespace(config=config(solve_filterwheel=7,solve_filters={2:motion.SolveFilter(narrowband=False)}))
+    selected,preset=asyncio.run(motion.solve_configuration(SimpleNamespace(url="indi"),mount))
+    assert not selected.narrowband and selected.retries==3
+    mount.config.solve_filters[2]=motion.SolveFilter(narrowband=True,exposure=19,gain=123)
+    selected,preset=asyncio.run(motion.solve_configuration(SimpleNamespace(url="indi"),mount))
+    assert selected.narrowband and selected.narrowband_retries==7
+    assert preset.exposure==19 and preset.gain==123

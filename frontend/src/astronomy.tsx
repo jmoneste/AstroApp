@@ -79,6 +79,11 @@ export function Astronomy({view, api, equipment=[],onFraming}: {view: AstronomyV
   const [cameraId,setCameraId]=useState(()=>String(initialCamera?.id??''));
   useEffect(()=>{if(initialCamera)setCameraId(String(initialCamera.id))},[initialCamera]);
   const [multiplier,setMultiplier]=useState(loadRig().opticalMultiplier??1);
+  useEffect(()=>{
+    const update=()=>{const rig=loadRig();setOpticsId(String(rig.telescope??''));setMultiplier(rig.opticalMultiplier??1)};
+    window.addEventListener('astro-rig',update);
+    return()=>window.removeEventListener('astro-rig',update);
+  },[]);
   const [visibleRequest,setVisibleRequest]=useState<Record<string,unknown>|null>(null);
   const [now,setNow]=useState(Date.now);
   const pageSize=20;

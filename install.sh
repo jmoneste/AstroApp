@@ -94,7 +94,7 @@ create_astroapp_venv "$stage"
 if [[ -s frontend/dist/index.html && -d frontend/dist/assets ]]; then
     rsync -a frontend/dist/ "$stage/frontend/dist/"
 else
-    if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 18)'; then
+    if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 18 ? 1 : 0)'; then
         echo "Building from source needs Node.js 18 or newer. Use the archive with the built frontend on this Ubuntu release." >&2
         exit 1
     fi

@@ -1,8 +1,9 @@
 import {useEffect,useRef,useState} from 'react';
 import {useRigDevices} from './rig-state';
+import {confirmUnpark} from './mount-plan';
 
 type Api=<T>(path:string,init?:RequestInit)=>Promise<T>;
-type Controls={slew_rates:{id:string;label:string;selected:boolean}[];directions:string[]};
+type Controls={can_go_home?:boolean;slew_rates:{id:string;label:string;selected:boolean}[];directions:string[]};
 type Readings=Record<string,{value:unknown}>;
 type Hold={id?:string;timer?:ReturnType<typeof setTimeout>;stopped:boolean};
 
@@ -10,6 +11,7 @@ export function MountToolbar({api,server,workspace,open,setOpen}:{api:Api;server
   const {rig,mount,ready}=useRigDevices(api,server,open);
   const [state,setState]=useState<Readings>();
   const [holding,setHolding]=useState(false);
+  const [busy,setBusy]=useState(false);
   const [rate,setRate]=useState('');
   const [error,setError]=useState('');
   const hold=useRef<Hold|null>(null);
@@ -31,6 +33,17 @@ export function MountToolbar({api,server,workspace,open,setOpen}:{api:Api;server
   const selectedRate=controls?.slew_rates.find(item=>item.id===(rate||savedRate))?.id||
     controls?.slew_rates.find(item=>item.label.replace('×','x')==='60x')?.id||
     controls?.slew_rates[0]?.id||'';
+  async function command(action:string){
+    setBusy(true);setError('');
+    try{
+      if(action==='home'){
+        if(!await confirmUnpark(api,mount))return;
+        await api('/api/acquisition/mount/home/'+mount.server+'/'+mount.number,{method:'PUT'});
+      }else await api(path+'/state',{method:'PUT',body:JSON.stringify({action})});
+      setState((await api<{readings:Readings}>(path)).readings);
+    }catch(error){setError(String(error))}
+    finally{setBusy(false)}
+  }
   function finishHold(session=hold.current) {
     if(!session||session.stopped)return;
     session.stopped=true;clearTimeout(session.timer);
@@ -74,6 +87,11 @@ export function MountToolbar({api,server,workspace,open,setOpen}:{api:Api;server
       <div className="row"><strong>Mount controls</strong>
       <button className="secondary" type="button" aria-label="Close mount controls" onClick={()=>{finishHold();setOpen(false)}}>Close</button></div>
       <p role="status">{!connected?'Connect and assign a mount':parked?'Mount parked':moving&&!holding?'Mount slewing':'Mount connected'}</p>
+      <div className="row">
+        <button className="secondary" disabled={!connected||parked||moving||holding||busy} onClick={()=>void command(state?.tracking?.value===true?'tracking-off':'tracking-on')}>{state?.tracking?.value===true?'Tracking off':'Tracking on'}</button>
+        <button className="secondary" disabled={!connected||moving||holding||busy||!controls?.can_go_home} onClick={()=>void command('home')}>Home</button>
+        <button className="secondary" disabled={!connected||moving||holding||busy||state?.canpark?.value!==true} onClick={()=>void command(parked?'unpark':'park')}>{parked?'Unpark':'Park'}</button>
+      </div>
       <section aria-label="Manual mount control">
         {!!controls?.slew_rates.length&&<label>Manual slew speed<select value={selectedRate} disabled={holding||moving}
           onChange={e=>setRate(e.target.value)}>

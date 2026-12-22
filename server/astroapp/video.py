@@ -143,6 +143,9 @@ class CameraRequest(Selection):
 
 class RecordingRequest(CameraRequest):
     seconds: int | None = Field(default=None, ge=1, le=3600)
+    count: int = Field(default=1, ge=1, le=1000)
+    interval_seconds: float = Field(default=0, ge=0, le=86400)
+
 
 
 class CenterRequest(CameraRequest):
@@ -311,7 +314,7 @@ class CameraROIController:
             )
         await self.update("STREAMING_EXPOSURE", stream_settings)
 
-    async def start(self, settings):
+    async def start(self, settings, *, tracking_window=None):
         if not self.capable:
             raise ValueError("This driver does not expose INDI video streaming")
         if indi.vector(self.device, "CCD_EXPOSURE").state == "Busy" or indi.enabled(
@@ -319,7 +322,7 @@ class CameraROIController:
         ):
             raise ValueError("The camera is already exposing or streaming")
         roi = self.validate_roi(settings.roi or self.sensor)
-        self.window = self.sensor if settings.track_roi else roi
+        self.window = (tracking_window or self.sensor) if settings.track_roi else roi
         if settings.track_roi and (not settings.roi or roi == self.sensor):
             raise ValueError("Enable ROI tracking with a custom crop smaller than the sensor")
         format_field = "CCD_VIDEO_FORMAT" if indi.writable_vector(self.device, "CCD_VIDEO_FORMAT") else "CCD_CAPTURE_FORMAT"
@@ -358,6 +361,8 @@ class CameraROIController:
             cap = min(120, budget, int(float(limits.member("LIMITS_PREVIEW_FPS").max)))
             if cap:
                 await self.update("LIMITS", {"LIMITS_PREVIEW_FPS": cap})
+        while not self.queue.empty():
+            self.queue.get_nowait()
         self.transport = VideoTransport(self.name,self.receive)
         await self.transport.start(self.backend.indihost,self.backend.indiport)
         self.started = True
@@ -439,13 +444,43 @@ class CameraROIController:
         raise ValueError("No full-resolution preview exposure was received")
 
     async def first_frame(self, settings, *, allow_snapshot):
-        roi = await self.start(settings)
-        try:
-            return roi, await self.frame(settings.bit_depth,timeout=6 if allow_snapshot else 12)
-        except ValueError as exc:
-            if not allow_snapshot or self.window != self.sensor or not str(exc).startswith("No video frames"):
-                raise
-            logging.getLogger(__name__).warning("%s native stream unavailable: %s",self.name,exc)
+        if settings.track_roi:
+            roi = self.validate_roi(settings.roi or self.sensor)
+            if roi == self.sensor:
+                raise ValueError("Enable ROI tracking with a custom crop smaller than the sensor")
+            align_x, align_y, step_x, step_y = self.alignment()
+            tried = set()
+            for factor in (2, 1.5, 1.2, 1.1):
+                width = min(self.width, max(roi.width, int(roi.width*factor)//step_x*step_x))
+                height = min(self.height, max(roi.height, int(roi.height*factor)//step_y*step_y))
+                # If a dimension reaches the native edge, retain a legal CCD_FRAME size.
+                if (width,height) != (self.width,self.height):
+                    width, height = width//step_x*step_x, height//step_y*step_y
+                x = max(0,min(self.width-width,roi.x+(roi.width-width)//2))//align_x*align_x
+                y = max(0,min(self.height-height,roi.y+(roi.height-height)//2))//align_y*align_y
+                window = ROI(x=x,y=y,width=width,height=height)
+                key = (x,y,width,height)
+                if key in tried or (width,height)==(roi.width,roi.height):
+                    continue
+                tried.add(key)
+                await self.stop()
+                try:
+                    await self.start(settings,tracking_window=window)
+                    frame = await self.frame(settings.bit_depth,timeout=8)
+                    self.preview_note = f"Tracking within {width} × {height} live sensor window."
+                    return roi, frame
+                except ValueError as err:
+                    logging.getLogger(__name__).warning("ROI tracking window failed: %s",err)
+            if not allow_snapshot:
+                raise ValueError("The camera could not stream a tracking window for the selected ROI")
+        else:
+            roi = await self.start(settings)
+            try:
+                return roi, await self.frame(settings.bit_depth,timeout=6 if allow_snapshot else 12)
+            except ValueError as exc:
+                if not allow_snapshot or self.window != self.sensor or not str(exc).startswith("No video frames"):
+                    raise
+                logging.getLogger(__name__).warning("%s native stream unavailable: %s",self.name,exc)
         await self.stop()
         await self.start_snapshots(settings)
         try:
@@ -632,6 +667,9 @@ class VideoRun:
     crop: tuple[int, int, int, int] | None = None
     mode: Mode | None = None
     recording: bool = False
+    completed_videos: int = 0
+    total_videos: int = 1
+    pause_until: float | None = None
     exposure_ms: float | None = None
     preview_note: str = ""
     started: float = 0
@@ -643,7 +681,7 @@ class VideoRun:
 
     def status(self):
         result = {name:getattr(self,name) for name in
-                  ("state","error","tracking","frames","dropped","fps","version","last_file","crop","position","mode","recording","preview_note","exposure_ms")}
+                  ("state","error","tracking","frames","dropped","fps","version","last_file","crop","position","mode","recording","preview_note","exposure_ms","completed_videos","total_videos","pause_until")}
         result["lock"] = self.lock.status() if self.lock else None
         return result
 
@@ -696,9 +734,11 @@ async def acquire(settings, record, ready):
                 run.preview_note = camera.preview_note
                 ready.set_result(None)
                 begin = time.monotonic()
+                segment_start = begin
+                record_after = begin
                 last_preview = last_disk_check = begin-2
                 position = None
-                while not run.stop.is_set() and (settings.seconds is None or time.monotonic()-begin < settings.seconds):
+                while not run.stop.is_set() and (record or settings.seconds is None or time.monotonic()-begin < settings.seconds):
                     frame, stamp = first if first is not None else await camera.frame(settings.bit_depth)
                     first = None
                     run.raw = frame, stamp
@@ -713,21 +753,45 @@ async def acquire(settings, record, ready):
                             return tracker.measure(image, settings.method, radius)
                         try:
                             position = await asyncio.to_thread(track)
-                            run.position = position
-                            run.tracking = f"Locked at {position[0]:.1f}, {position[1]:.1f} px"
+                            run.position = (position[0]+camera.window.x,position[1]+camera.window.y)
+                            run.tracking = f"Locked at {run.position[0]:.1f}, {run.position[1]:.1f} px"
                         except TargetLost as exc:
                             run.position = None
                             run.tracking = str(exc)
                     if settings.track_roi:
-                        cropped, x, y = crop_at(roi, frame, position)
+                        local_roi = roi.model_copy(update={"x":max(0,roi.x-camera.window.x),"y":max(0,roi.y-camera.window.y)})
+                        cropped, x, y = crop_at(local_roi, frame, position)
+                        x += camera.window.x
+                        y += camera.window.y
                     else:
                         cropped, x, y = frame, camera.window.x, camera.window.y
-                    if record:
+                    if record and now >= record_after:
+                        if writer is not None and settings.seconds is not None and now-segment_start >= settings.seconds:
+                            if await asyncio.to_thread(writer.close):
+                                run.last_root, run.last_file = root, relative
+                                run.completed_videos += 1
+                            writer = None
+                            stack.close()
+                            if run.completed_videos >= settings.count:
+                                break
+                            # Start the full pause after the SER has been finalized.
+                            record_after = time.monotonic() + settings.interval_seconds
+                            run.pause_until = time.time() + settings.interval_seconds if settings.interval_seconds else None
+                            if settings.interval_seconds:
+                                run.state = "Waiting between videos"
+                            path = None
+                            continue
+                        if path is None:
+                            path, root, relative = record_path(settings.target, stack)
+                            storage_space(path.parent)
                         if now-last_disk_check >= 1:
                             acq.check_storage_mount()
                             storage_space(path.parent)
                             last_disk_check = now
                         if writer is None:
+                            run.pause_until = None
+                            run.state = "Recording"
+                            segment_start = time.monotonic()
                             color = "RGB" if cropped.ndim == 3 else camera.bayer
                             writer = await asyncio.to_thread(SerWriter, path, roi.width, roi.height,
                                                              settings.bit_depth, color, camera.name)
@@ -752,6 +816,7 @@ async def acquire(settings, record, ready):
                         saved = await asyncio.to_thread(writer.close)
                         if saved:
                             run.last_root, run.last_file = root, relative
+                            run.completed_videos += 1
         run.state = "Completed"
     except Exception as exc:
         logging.getLogger(__name__).exception("Video acquisition failed")
@@ -761,6 +826,7 @@ async def acquire(settings, record, ready):
             ready.set_exception(exc)
     finally:
         run.endpoint = run.source = run.raw = None
+        run.pause_until = None
         stack.close()
 
 
@@ -787,6 +853,8 @@ def preview():
 async def begin_capture(kind, settings):
     if run.task and not run.task.done():
         raise ValueError("Stop the active video session first")
+    if kind == "record" and settings.count > 1 and settings.seconds is None:
+        raise ValueError("Set a duration for each video in the sequence")
     run.stop = asyncio.Event()
     run.state, run.error, run.tracking, run.mode = "Starting", "", "", settings.mode
     run.preview_note = ""
@@ -795,6 +863,8 @@ async def begin_capture(kind, settings):
     run.position = run.crop = run.preview = run.fps = None
     run.feature = ((settings.feature_x, settings.feature_y)
                    if settings.feature_x is not None and settings.feature_y is not None else None)
+    run.completed_videos, run.total_videos = 0, settings.count
+    run.pause_until = None
     run.recording = kind == "record"
     run.settings = settings
     ready = asyncio.get_running_loop().create_future()
@@ -843,7 +913,7 @@ class Feature(BaseModel):
 
 @router.post("/feature")
 async def feature(body: Feature):
-    if run.state not in {"Preview","Snapshot Preview","Recording"}:
+    if run.state not in {"Preview","Snapshot Preview","Recording","Waiting between videos"}:
         raise HTTPException(409, "Start video preview first")
     run.feature = body.x, body.y
     return {"queued": True}

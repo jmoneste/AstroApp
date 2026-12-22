@@ -63,7 +63,8 @@ export function Astronomy({view, api, equipment=[],onFraming}: {view: AstronomyV
   const [avoidMoon,setAvoidMoon]=useState(()=>localStorage.getItem('astroapp.fullMoonAvoidance')==='true');
   const [moonSeparation,setMoonSeparation]=useState(()=>localStorage.getItem('astroapp.moonSeparation')||'60');
   useEffect(()=>{writePreference('astroapp.fullMoonAvoidance',String(avoidMoon));writePreference('astroapp.moonSeparation',moonSeparation)},[avoidMoon,moonSeparation]);
-  const [visibilitySettings]=useState(()=>readPreference('astroapp.visibility.settings',{targetFilter:'',objectType:'all',minSize:'',maxSize:'',order:'popularity',filterField:false}));
+  const [visibilitySettings]=useState(()=>readPreference('astroapp.visibility.settings',{targetFilter:'',objectType:'all',minSize:'',maxSize:'',order:'popularity',filterField:false,minimumHours:'0'}));
+  const [minimumHours,setMinimumHours]=useState(visibilitySettings.minimumHours??'0');
   const [targetFilter,setTargetFilter]=useState(visibilitySettings.targetFilter);
   const [resultPage,setResultPage]=useState(0);
   const [objectType,setObjectType]=useState(visibilitySettings.objectType);
@@ -71,7 +72,7 @@ export function Astronomy({view, api, equipment=[],onFraming}: {view: AstronomyV
   const [maxSize,setMaxSize]=useState(visibilitySettings.maxSize);
   const [order,setOrder]=useState(visibilitySettings.order);
   const [filterField,setFilterField]=useState(visibilitySettings.filterField);
-  useEffect(()=>{if(view==='Sky Atlas and GoTo')writePreference('astroapp.visibility.settings',JSON.stringify({targetFilter,objectType,minSize,maxSize,order,filterField}))},[view,targetFilter,objectType,minSize,maxSize,order,filterField]);
+  useEffect(()=>{if(view==='Sky Atlas and GoTo')writePreference('astroapp.visibility.settings',JSON.stringify({targetFilter,objectType,minSize,maxSize,order,filterField,minimumHours}))},[view,targetFilter,objectType,minSize,maxSize,order,filterField,minimumHours]);
   const [opticsId,setOpticsId]=useState(()=>String(loadRig().telescope??''));
   const [fieldFill,setFieldFill]=useState(()=>localStorage.getItem('astroapp.target-field-fill')||'50');
   useEffect(()=>{if(+fieldFill>=1&&+fieldFill<=100)writePreference('astroapp.target-field-fill',fieldFill)},[fieldFill]);
@@ -104,17 +105,15 @@ export function Astronomy({view, api, equipment=[],onFraming}: {view: AstronomyV
     setError('');
     setPending(true);
     try {
-      const windowStart=new Date();
-      if(!start){
-        const current=new Date(windowStart);
-        windowStart.setHours(12,0,0,0);
-        if(windowStart>current)windowStart.setDate(windowStart.getDate()-1);
-      }
+      const selectedTime=start?new Date(start):new Date();
+      const windowStart=new Date(selectedTime);
+      windowStart.setHours(12,0,0,0);
+      if(windowStart>selectedTime)windowStart.setDate(windowStart.getDate()-1);
       if(!reuse&&filterField&&!field)throw new Error('Choose a camera and telescope with sensor dimensions and focal length.');
       const valuesToSend=reuse&&visibleRequest?visibleRequest:{
         latitude:siteAngle(site.latitude,true),longitude:siteAngle(site.longitude,false),
         elevation:Number(site.elevation),name:targetFilter.trim(),min_altitude:Number(values.min_altitude),
-        start:start?new Date(start).toISOString():windowStart.toISOString(),avoid_full_moon:avoidMoon,
+        start:windowStart.toISOString(),at:selectedTime.toISOString(),minimum_hours:Number(minimumHours),avoid_full_moon:avoidMoon,
         moon_separation:Number(moonSeparation),object_type:objectType,order,
         min_size_arcmin:minSize===''?null:+minSize,max_size_arcmin:maxSize===''?null:+maxSize,
         field:filterField?field:null,minimum_field_fill:+fieldFill,limit:pageSize,
@@ -233,6 +232,8 @@ export function Astronomy({view, api, equipment=[],onFraming}: {view: AstronomyV
           <div className="visible-target-filter-grid">
             <label>Minimum altitude (°)<NumberInput required min="0" max="90" step="any" value={values.min_altitude}
               onChange={e=>setValues(current=>({...current,min_altitude:e.target.value}))}/></label>
+            <label>Visibility time (local, blank = now)<input type="datetime-local" value={start} onChange={e=>setStart(e.target.value)}/></label>
+            <label>Hours above minimum altitude<NumberInput min="0" max="24" step="0.5" value={minimumHours} onChange={e=>setMinimumHours(e.target.value)}/></label>
             <label>Object type<select value={objectType} onChange={e=>setObjectType(e.target.value)}>
               <option value="all">All types</option><option value="nebula">Nebula</option>
               <option value="galaxy">Galaxy</option><option value="cluster">Cluster</option>

@@ -1,5 +1,5 @@
 import {useEffect,useState} from 'react';
-import {mountRequest} from './mount-plan';
+import {mountRequest,confirmUnpark} from './mount-plan';
 import {cameraName,useRigDevices} from './rig-state';
 
 type Api=<T>(path:string,init?:RequestInit)=>Promise<T>;
@@ -14,6 +14,14 @@ export function FramingPointing({api,servers,target,canOperate,visible,reset,foc
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
   const [status,setStatus]=useState('');
+  const [progress,setProgress]=useState('');
+  useEffect(()=>{
+    if(!busy)return;
+    let live=true;
+    const poll=()=>void api<{mount?:{state:string;detail?:string;ends?:number};solver?:{detail?:string;started_at:number;timeout:number}}>('/api/acquisition/mount/progress')
+      .then(value=>{if(live)setProgress([value.mount?.state.replaceAll('_',' '),value.mount?.detail,value.mount?.ends?Math.max(0,Math.ceil(value.mount.ends-Date.now()/1000))+'s remaining':'',value.solver?.detail].filter(Boolean).join(' · '))}).catch(()=>{});
+    poll();const timer=setInterval(poll,1000);return()=>{live=false;clearInterval(timer)};
+  },[api,busy]);
   const server=servers[0]?.id;
 
   const {rig,mount,ready,cameras}=useRigDevices(api,server,visible);
@@ -30,6 +38,7 @@ export function FramingPointing({api,servers,target,canOperate,visible,reset,foc
     try{
       const config=mountRequest(mount);
       setBusy(true);
+      if(!await confirmUnpark(api,mount))return;
       await api('/api/acquisition/mount/center-frame',{method:'PUT',body:JSON.stringify({
         mount:{...config,solve_focal_mm:focalLength},target:{ra:target.ra,dec:target.dec},camera_server:server,camera:currentCamera.DeviceNumber,
       })});
@@ -55,6 +64,7 @@ export function FramingPointing({api,servers,target,canOperate,visible,reset,foc
           .then(()=>setStatus('Abort requested.')).catch(e=>setError(e.message))}>Abort centering</button>}
       </div>
     </form>
+    {busy&&progress&&<p role="status">{progress}</p>}
     {status&&!moved&&<p role="status">{status}</p>}
     {error&&<p className="error-box" role="alert">{error}</p>}
   </section>;

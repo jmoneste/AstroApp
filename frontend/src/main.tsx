@@ -18,7 +18,7 @@ import {LocationPermission} from "./location";
 import {RigDevices} from "./rig";
 import {GoTo} from "./goto";
 import {StorageSettings} from "./storage";
-import React, {lazy,Suspense,useCallback, useEffect, useState} from 'react';
+import React, {lazy,Suspense,useCallback, useEffect, useState, useRef} from 'react';
 import {createRoot} from 'react-dom/client';
 import './style.css';
 import {Acquisition} from './acquisition';
@@ -43,23 +43,67 @@ async function api<T>(path:string, init:RequestInit={}):Promise<T> {
   return response.json() as Promise<T>;
 }
 const post=(body:unknown):RequestInit=>({method:'POST',body:JSON.stringify(body)});
+type MotionProgress={mount:{state:string;detail?:string;ends?:number;updated_at:number}|null;solver:{started_at:number;timeout:number;narrowband:boolean;downsample:number;detail?:string}|null};
+function MotionStatus(){
+ const [value,setValue]=useState<MotionProgress|null>(null);
+ const [now,setNow]=useState(Date.now()/1000);
+ useEffect(()=>{
+   let open=true;
+   const refresh=()=>{void api<MotionProgress>('/api/acquisition/mount/progress').then(data=>{if(open){setValue(data);setNow(Date.now()/1000)}}).catch(()=>{});};
+   refresh();const timer=setInterval(refresh,1000);return()=>{open=false;clearInterval(timer)};
+ },[]);
+ if(!value?.mount&&!value?.solver)return null;
+ return <div className="panel" role="status" aria-live="polite">
+   {value.mount&&<div><b>{value.mount.state.replaceAll('_',' ').toLowerCase()}</b>{value.mount.detail&&<> · {value.mount.detail}</>}{value.mount.ends&&<> · {Math.max(0,Math.ceil(value.mount.ends-now))}s remaining</>}</div>}
+   {value.solver&&<div>Plate solving · {value.solver.narrowband?'Narrowband':'Broadband'} · {Math.max(0,Math.floor(now-value.solver.started_at))}s / {value.solver.timeout}s{value.solver.detail&&<> · {value.solver.detail}</>}</div>}
+ </div>;
+}
 function App(){
  const [profileEpoch,setProfileEpoch]=useState(0);
- useEffect(()=>{const loaded=()=>{setProfileEpoch(n=>n+1);setFraming(savedFraming());setFramingDraft(null);setIncomingFraming(null)};const failed=(e:Event)=>setError((e as CustomEvent<string>).detail);window.addEventListener('astro-profile-loaded',loaded);window.addEventListener('astro-preference-error',failed);return()=>{window.removeEventListener('astro-profile-loaded',loaded);window.removeEventListener('astro-preference-error',failed)}},[]);
+ useEffect(()=>{const loaded=()=>{setProfileEpoch(n=>n+1);setFraming(savedFraming());setFramingDraft(null);setIncomingFraming(null);setQuickTarget('')};const failed=(e:Event)=>setError((e as CustomEvent<string>).detail);window.addEventListener('astro-profile-loaded',loaded);window.addEventListener('astro-preference-error',failed);return()=>{window.removeEventListener('astro-profile-loaded',loaded);window.removeEventListener('astro-preference-error',failed)}},[]);
  const [version,setVersion]=useState('');
  const [username,setUsername]=useState('admin'),[role,setRole]=useState('viewer');
  const [auth,setAuth]=useState<boolean|null>(null),[configured,setConfigured]=useState(true),[password,setPassword]=useState(''),[error,setError]=useState('');
  const [openHardware,setOpenHardware]=useState<'mount'|'focus'|null>(null);
  const [night,setNight]=useState(()=>localStorage.getItem('astro-night')==='true');
+ const [previewBrightness,setPreviewBrightness]=useState(()=>Number(localStorage.getItem('astro-preview-brightness')||'100'));
+ useEffect(()=>localStorage.setItem('astro-preview-brightness',String(previewBrightness)),[previewBrightness]);
  const [brightness,setBrightness]=useState(()=>Number(localStorage.getItem('astro-brightness')||'100'));
  useEffect(()=>{localStorage.setItem('astro-night',String(night));localStorage.setItem('astro-brightness',String(brightness))},[night,brightness]);
  const [tab,setTab]=useState('Dashboard'),[items,setItems]=useState<Equipment[]>([]),[servers,setServers]=useState<Server[]>([]),[devices,setDevices]=useState<Device[]>([]);
+ const [quickTarget,setQuickTarget]=useState('');
  const [videoTarget,setVideoTarget]=useState<{target:string;sequence:number}>();
  const [incomingFraming,setIncomingFraming]=useState<FramingTarget|null>(null);
  const [framing,setFraming]=useState<FramingSelection|null>(null);
  function savedFraming():FramingSelection|null{try{return JSON.parse(localStorage.getItem('astroapp.planner.framing')||'null')}catch{return null}}
  function saveFraming(value:FramingSelection|null){setFraming(value);writePreference('astroapp.planner.framing',JSON.stringify(value))}
  const [framingDraft,setFramingDraft]=useState<FramingSelection|null>(null);
+ const [plannerRevision,setPlannerRevision]=useState(0);
+ const replacingPlanner=useRef(false);
+ async function replacePlanner(value:FramingSelection){
+   if(replacingPlanner.current)return;
+   replacingPlanner.current=true;
+   try{
+     const previous=(await api<{id:string;state:string;workspace?:string;mode?:string}[]>('/api/acquisition')).filter(job=>job.workspace==='planner'||!job.workspace&&job.mode==='pointing');
+     const removable=['SCHEDULED','PAUSED','COMPLETED','FAILED','ABORTED'];
+     if(previous.some(job=>!removable.includes(job.state))){
+       if(!confirm('Stop the current Session Planner acquisition and replace it with the new framing? Saved images will be kept.'))return;
+       for(const job of previous.filter(job=>!removable.includes(job.state)))await api('/api/acquisition/'+job.id+'/cancel',post({}));
+       for(let attempt=0;attempt<60;attempt++){
+         const current=await api<typeof previous>('/api/acquisition');
+         if(!current.some(job=>previous.some(old=>old.id===job.id)&&!removable.includes(job.state)))break;
+         if(attempt===59)throw new Error('The previous session is still stopping. Try importing the framing again.');
+         await new Promise(resolve=>setTimeout(resolve,1000));
+       }
+     }
+     for(const job of previous)await api('/api/acquisition/'+job.id,{method:'DELETE'});
+     saveFraming(value);
+     setPlannerRevision(n=>n+1);
+     setTab('Session Planner');
+   }catch(error){alert(error instanceof Error?error.message:String(error))}
+   finally{replacingPlanner.current=false}
+ }
+
  const [visited,setVisited]=useState<string[]>([]);
  useEffect(()=>{
    if(!auth){setVisited([]);return}
@@ -129,18 +173,18 @@ function App(){
  const action=async(fn:()=>Promise<void>)=>{setError('');setBusy(true);try{await fn()}catch(e){setError(e instanceof Error?e.message:String(e))}finally{setBusy(false)}};
  if(auth===null)return <main className="center">Connecting…</main>;
  if(!auth)return <main className="login"><section className="login-card"><div className="mark">✦</div><p className="eyebrow">LOCAL OBSERVATORY</p><h1>AstroApp</h1><p>Sign in to your observatory server.</p>{!configured&&<p className="notice">Administrator setup is required on the server. Run the setup command in the project documentation.</p>}<form onSubmit={e=>{e.preventDefault();void action(async()=>{await api('/api/login',post({username,password}));const account=await api<{role:string}>('/api/me');await restoreActiveProfile(api,account.role!=='viewer');setFraming(savedFraming());setRole(account.role);setPassword('');setAuth(true)})}}><label>Username<input required autoComplete="username" value={username} onChange={e=>setUsername(e.target.value)}/></label><label>Password<input type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)}/></label><button disabled={busy||!configured}>Sign in</button></form>{error&&<p className="error">{error}</p>}</section></main>;
- return <div className={'shell'+(night?' night':'')} style={{opacity:brightness/100}}><aside><div className="brand"><span className="mark">✦</span><span>AstroApp<small>OBSERVATORY</small>{version&&<span className="brand-version">Version: {version}</span>}</span></div><Navigation tab={tab} select={name=>{setTab(name);setError('')}}/><div className="sidefoot"><span className="dot"/> Local server<br/><button className="text-button" onClick={()=>void action(async()=>{await flushPreferences();await api('/api/logout',post({}));setAuth(false)})}>Sign out</button></div></aside><main className="content"><header><div><p className="eyebrow">YOUR OBSERVATORY / {(names[tab]||tab).toUpperCase()}</p><h1>{names[tab]||tab}</h1>{tab==='Dashboard'&&diag&&<p className="muted">{(diag.disk_free/1073741824).toFixed(1)} GiB free · {diag.status}</p>}</div><div className="row"><button className="secondary" onClick={()=>void refresh()}>Refresh</button><button className="danger" disabled={role==='viewer'} onClick={()=>{if(confirm('Cancel all running and scheduled camera acquisitions?'))void action(async()=>{await api('/api/acquisition/cancel-all',post({}))})}}>Cancel acquisitions</button><button className="danger" disabled={role==='viewer'} onClick={()=>void action(async()=>{await api('/api/astronomy/abort-solve',post({}))})}>Abort plate solve</button></div></header>{error&&<div className="error-box" role="alert">{error}</div>}
+ return <div className={'shell'+(night?' night':'')} style={{opacity:brightness/100,'--preview-brightness':previewBrightness/100} as React.CSSProperties}><aside><div className="brand"><span className="mark">✦</span><span>AstroApp<small>OBSERVATORY</small>{version&&<span className="brand-version">Version: {version}</span>}</span></div><Navigation tab={tab} select={name=>{setTab(name);setError('')}}/><div className="sidefoot"><span className="dot"/> Local server<br/><button className="text-button" onClick={()=>void action(async()=>{await flushPreferences();await api('/api/logout',post({}));setAuth(false)})}>Sign out</button></div></aside><main className="content"><header><div><p className="eyebrow">YOUR OBSERVATORY / {(names[tab]||tab).toUpperCase()}</p><h1>{names[tab]||tab}</h1>{tab==='Dashboard'&&diag&&<p className="muted">{(diag.disk_free/1073741824).toFixed(1)} GiB free · {diag.status}</p>}</div><div className="row"><button className="secondary" onClick={()=>void refresh()}>Refresh</button><button className="danger" disabled={role==='viewer'} onClick={()=>{if(confirm('Cancel all running and scheduled camera acquisitions?'))void action(async()=>{await api('/api/acquisition/cancel-all',post({}))})}}>Cancel acquisitions</button><button className="danger" disabled={role==='viewer'} onClick={()=>void action(async()=>{await api('/api/astronomy/abort-solve',post({}))})}>Abort plate solve</button></div></header>{['Imaging','AutoRun','Session Planner','Calibration Frames','Image Gallery','Video Capture','Focus','Guiding','Polar Alignment','Offset','Exposure','Dashboard'].includes(tab)&&<label className="preview-brightness">Preview brightness {previewBrightness}%<input type="range" min="50" max="250" step="5" value={previewBrightness} onChange={e=>setPreviewBrightness(+e.target.value)}/></label>}<MotionStatus/>{error&&<div className="error-box" role="alert">{error}</div>}
  <StorageSettings api={api} server={servers[0]?.id} administrator={role==='administrator'} show={tab==='Settings'}/>
  {[...new Set([...visited,tab])].map(view=><div key={view==='Devices'?view:view+':'+profileEpoch} hidden={tab!==view}>
  {renderWorkspace(view,tab===view)}
  </div>)}
  </main>{role!=='viewer'&&<div className="hardware-toolbar"><FocusToolbar api={api} server={servers[0]?.id} open={openHardware==='focus'} setOpen={open=>setOpenHardware(open?'focus':null)}/><MountToolbar api={api} server={servers[0]?.id} workspace={tab} open={openHardware==='mount'} setOpen={open=>setOpenHardware(open?'mount':null)}/></div>}</div>
  function renderWorkspace(tab:string,visible:boolean){return <>
- {visible&&['Framing and Mosaic','GoTo','Session Planner','Polar Alignment','Video Capture','Comet Imaging'].includes(tab)&&<CenteringSettings api={api} canOperate={role!=='viewer'}/>}
+ {visible&&['Framing and Mosaic','AutoRun','Session Planner','Polar Alignment','Video Capture','Comet Imaging'].includes(tab)&&<CenteringSettings api={api} canOperate={role!=='viewer'}/>}
  {tab==='Polar Alignment'&&<details className="panel"><summary>Manual Polar Alignment</summary><PolarAlignment api={api} canOperate={role!=='viewer'}/></details>}
  {tab==='Framing and Mosaic'&&<Framing incoming={incomingFraming} api={api} items={items} servers={servers} visible={visible}
    canOperate={role!=='viewer'} onDraft={setFramingDraft} onClear={()=>{saveFraming(null);setIncomingFraming(null)}}
-   onPlan={selection=>{saveFraming(selection);setTab('Session Planner')}}/>}
+   onPlan={selection=>void replacePlanner(selection)}/>}
  {['Plate Solving','Target Visibility'].includes(tab)&&<Astronomy key={tab} view={(tab==='Target Visibility'?'Sky Atlas and GoTo':tab) as AstronomyView} api={api} equipment={items} onFraming={target=>{setIncomingFraming({...target});setTab('Framing and Mosaic')}}/>}
  {tab==='Settings'&&<section className="panel"><h2>Display preferences</h2><label className="check"><input type="checkbox" checked={night} onChange={e=>setNight(e.target.checked)}/>Red night mode</label><label>Interface brightness<input type="range" min="30" max="100" value={brightness} onChange={e=>setBrightness(+e.target.value)}/></label>{document.fullscreenEnabled&&<button className="secondary" onClick={()=>void action(async()=>{if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen()})}>Toggle fullscreen</button>}</section>}
  {(tab==='Sampling'||tab==='Guidescope')&&<OpticsCalculator key={tab} mode={tab} items={items} api={api}/>}
@@ -150,19 +194,17 @@ function App(){
  {tab==='System Diagnostics'&&role==='administrator'&&<DiagnosticTrace api={api}/>}
  {tab==='System Diagnostics'&&<Requirements api={api}/>}
  {tab==='Help'&&<Suspense fallback={<p role="status">Loading the manual…</p>}><Help open={setTab} api={api}/></Suspense>}
+ {tab==='AutoRun'&&<GoTo visible={visible} api={api} servers={servers} canOperate={role!=='viewer'} onTarget={setQuickTarget}/>}
  {['Dashboard','Imaging','AutoRun','Calibration Frames','Offset','Image Gallery','Session Planner','Polar Alignment'].includes(tab)&&<Acquisition onOffsetSaved={(id,offset)=>setItems(current=>current.map(item=>item.id===id
-   ?{...item,properties:{...item.properties,offset}}:item))} key={tab} view={tab} visible={visible} api={api} servers={servers} equipment={items} framing={tab==='Session Planner'?framing:null} onPlanLoaded={saveFraming} canShutdown={role==='administrator'} importFraming={()=>{if(framingDraft)saveFraming(framingDraft);else setTab('Framing and Mosaic')}} canOperate={role!=='viewer'}/>}
+   ?{...item,properties:{...item.properties,offset}}:item))} key={tab==='Session Planner'?tab+plannerRevision:tab} view={tab} visible={visible} quickTarget={quickTarget} api={api} servers={servers} equipment={items} framing={tab==='Session Planner'?framing:null} onPlanLoaded={saveFraming} onCorrectPlan={()=>setTab('Framing and Mosaic')} canShutdown={role==='administrator'} importFraming={()=>{if(framingDraft)void replacePlanner(framingDraft);else setTab('Framing and Mosaic')}} canOperate={role!=='viewer'}/>}
 
- {tab==='GoTo'&&<GoTo visible={visible} api={api} servers={servers} canOperate={role!=='viewer'} onSolarSystem={target=>{
-   setVideoTarget(current=>({target,sequence:(current?.sequence??0)+1}));setTab('Video Capture');
- }}/>}
  {tab==='Video Capture'&&<VideoCapture visible={visible} api={api} server={servers[0]?.id} equipment={items}
    requested={videoTarget} canOperate={role!=='viewer'}/>}
  {tab==='Guiding'&&<Guiding visible={visible} api={api} server={servers[0]?.id} canOperate={role!=='viewer'}/>}
  {tab==='Comet Imaging'&&<CometImaging visible={visible} api={api} server={servers[0]?.id} canOperate={role!=='viewer'}/>}
  {(tab==='Focus'||tab==='EAF Backlash Calculator')&&<Focus backlashOnly={tab==='EAF Backlash Calculator'} visible={visible} api={api} server={servers[0]?.id} canOperate={role!=='viewer'}/>}
  {(tab==='Devices'||tab.startsWith('device-'))&&<RigDevices menu={tab.startsWith('device-')?tab.slice(7) as DeviceMenu:undefined}
-   visible={visible} api={api} equipment={items} server={servers[0]?.id} canOperate={role!=='viewer'} openMount={()=>setTab('GoTo')}/>}
+   visible={visible} api={api} equipment={items} server={servers[0]?.id} canOperate={role!=='viewer'} openMount={()=>setTab('AutoRun')}/>}
  {tab==='Devices'&&<details className="panel" open={driverDetailsOpen} onToggle={event=>setDriverDetailsOpen(event.currentTarget.open)}><summary>Driver connection and diagnostics</summary><div className="driver-diagnostics"><section className="panel"><h2>Local INDI devices</h2>
  <p className="muted">Only hardware detected during the latest scan appears here.</p>
  <button className="secondary" disabled={busy||!servers.length} onClick={()=>void action(async()=>{

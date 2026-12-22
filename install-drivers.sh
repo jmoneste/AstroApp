@@ -29,7 +29,7 @@ check_drivers() {
 }
 if ! check_drivers; then
     if [[ "$suite" != resolute || ( "$arch" != amd64 && "$arch" != arm64 ) ]]; then
-        echo "The current automatic INDI package path targets Ubuntu 26.04 amd64 and arm64. For this system, install the full driver list in README.md first." >&2
+        echo "The current automatic INDI package path targets Ubuntu 26.04 amd64 and arm64. For this system, install the full driver list in DEVICE_SUPPORT.md first." >&2
         exit 1
     fi
     apt-get update

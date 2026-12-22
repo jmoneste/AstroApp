@@ -213,3 +213,42 @@ def test_filter_mode_selects_independent_retry_defaults(monkeypatch):
     selected,preset=asyncio.run(motion.solve_configuration(SimpleNamespace(url="indi"),mount))
     assert selected.narrowband and selected.narrowband_retries==7
     assert preset.exposure==19 and preset.gain==123
+
+
+def test_verified_center_overrides_raw_mount_position_only_at_same_pointing(monkeypatch):
+    import astropy.units as u
+    from astropy.coordinates import SkyCoord
+    mount = motion.Mount("test", config())
+    reported = SkyCoord(85*u.deg, -4*u.deg)
+    measured = SkyCoord(83.8*u.deg, -5.4*u.deg)
+    async def belief():
+        return reported
+    monkeypatch.setattr(mount, "belief", belief)
+    monkeypatch.setitem(motion.VERIFIED_POINTINGS, mount.config.identity,
+                        (reported, measured, motion.time.monotonic()))
+    assert asyncio.run(mount.verified_belief()).separation(measured).arcsec < 0.01
+    reported = SkyCoord(90*u.deg, -4*u.deg)
+    assert asyncio.run(mount.verified_belief()).separation(reported).arcsec < 0.01
+
+
+def test_center_selects_and_restores_filter_on_failure(monkeypatch):
+    from astroapp import acquisition
+    from types import SimpleNamespace
+    actions=[]
+    current=2
+    async def prepare(url,wheel,slot,stop):
+        nonlocal current
+        original=current
+        if slot is not None:
+            current=slot
+            actions.append(slot)
+        return current,"filter",original
+    async def center(*args,**kwargs):
+        assert current==1
+        raise ValueError("solver failed")
+    monkeypatch.setattr(acquisition,"prepare_filter",prepare)
+    monkeypatch.setattr(motion,"center_with_filter",center)
+    mount=SimpleNamespace(config=config(solve_filterwheel=7,solve_filter_slot=1))
+    with pytest.raises(ValueError,match="solver failed"):
+        asyncio.run(motion.center(SimpleNamespace(url="indi"),mount,motion.Pointing(ra=1,dec=1),asyncio.Event(),lambda *_:None))
+    assert actions==[1,2]

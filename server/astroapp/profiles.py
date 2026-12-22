@@ -38,6 +38,7 @@ class Rig(BaseModel):
 class Centering(BaseModel):
     probe: float = Field(default=3, gt=0, le=120)
     tolerance: float = Field(default=30, gt=0, le=1800)
+    solve_slot: int | None = Field(default=None, ge=0, le=63)
     filters: dict[int, acquisition.motion.SolveFilter] = Field(default_factory=dict)
 
 

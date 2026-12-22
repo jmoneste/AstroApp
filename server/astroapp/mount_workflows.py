@@ -56,6 +56,7 @@ class MountConfig(BaseModel):
     solve_focal_mm: float | None = Field(default=None, gt=0, le=50000)
     solve_exposure: float = Field(default=3, gt=0, le=120)
     solve_filterwheel: int | None = Field(default=None, ge=1)
+    solve_filter_slot: int | None = Field(default=None, ge=0, le=63)
     solve_filters: dict[int, SolveFilter] = Field(default_factory=dict)
     pointing_tolerance_arcsec: float = Field(default=30, gt=0, le=1800)
     identity: str = ""
@@ -250,6 +251,17 @@ class Mount:
         position = self.from_driver(*await self.current(), Time.now())
         return SkyCoord(position.ra, position.dec, frame="icrs")
 
+    async def verified_belief(self):
+        believed = await self.belief()
+        verified = VERIFIED_POINTINGS.get(self.config.identity)
+        if verified and time.monotonic()-verified[2] < 8*3600:
+            reported, measured, _ = verified
+            # Reuse an optical measurement only while the mount still reports
+            # the same field. A later slew requires a fresh verification.
+            if reported.separation(believed).arcsec < 60:
+                return measured
+        return believed
+
     async def sync(self, actual):
         """Tell the mount that it is really pointing at ``actual``.
 
@@ -282,6 +294,7 @@ class Mount:
 # Measured (east, north) arcsec between where an unsyncable mount reports and
 # where it really points, keyed by (server URL, mount number).
 POINTING_OFFSETS = {}
+VERIFIED_POINTINGS = {}
 
 async def narrowband_settings(camera, defaults, seconds, gain):
     if not defaults.narrowband:
@@ -357,7 +370,7 @@ async def probe(camera, mount, seconds, stop, update, *, use_filter=False, solve
         raise ValueError("Camera is busy before the solve exposure")
     can_abort = await camera.read("canabortexposure",optional=True) is True
     captured_at = Time.now().utc.to_datetime(timezone=timezone.utc)
-    update("EXPOSING",ends=time.time()+seconds)
+    update("EXPOSING",f"{'Narrowband' if defaults.narrowband else 'Broadband'} solve exposure: {seconds:g}s, gain {gain if gain is not None else 'current'}",ends=time.time()+seconds)
     previous_gain = await camera.read("gain") if gain is not None else None
     if gain is not None and previous_gain is None:
         raise ValueError("The camera did not report its current gain for centering")
@@ -402,13 +415,18 @@ async def probe(camera, mount, seconds, stop, update, *, use_filter=False, solve
                                             hfd_min=.7,hfd_max=18,aperture=9,limit=30)
             if len(stars)<minimum_stars:
                 raise HTTPException(422,f"Only {len(stars)} usable star-like sources detected in the {seconds:g}s plate-solve exposure")
-        await asyncio.to_thread(write_fits_atomic,frame,pixels,{})
-        update("PLATE_SOLVING")
+        metadata = {}
+        if defaults.narrowband and await camera.read("binx", optional=True) == 1 and await camera.read("biny", optional=True) == 1:
+            pattern = await camera.read("cfapattern", optional=True)
+            if pattern:
+                metadata["BAYERPAT"] = pattern
+        await asyncio.to_thread(write_fits_atomic,frame,pixels,metadata)
+        update("PLATE_SOLVING", "Searching local star indexes")
         options = dict(solve_options or {})
         if defaults.narrowband:
             options["narrowband"] = True
-            options["downsample"] = 2 if min(width, height) >= 800 else 1
-            options["timeout"] = max(90, options.get("timeout", 90))
+            options["downsample"] = 1
+            options["timeout"] = options.get("timeout", 60)
         solving = asyncio.create_task(solve_path(frame,Solve(job="probe",sequence=1,**options)))
         try:
             while not solving.done():
@@ -423,6 +441,25 @@ async def probe(camera, mount, seconds, stop, update, *, use_filter=False, solve
 
 
 async def center(camera, mount, target, stop, update, *, already_pointed=False):
+    from .acquisition import prepare_filter
+    wheel, slot = mount.config.solve_filterwheel, mount.config.solve_filter_slot
+    original = None
+    try:
+        if wheel is not None and slot is not None:
+            original, _, _ = await prepare_filter(camera.url, wheel, None, stop)
+            if original != slot:
+                update("PREPARING", f"Selecting plate-solving filter slot {slot+1}")
+                await prepare_filter(camera.url, wheel, slot, stop)
+        return await center_with_filter(camera, mount, target, stop, update, already_pointed=already_pointed)
+    finally:
+        if original is not None and original != slot:
+            update("PREPARING", f"Restoring imaging filter slot {original+1}")
+            restore_stop = asyncio.Event()
+            await prepare_filter(camera.url, wheel, None, restore_stop)
+            await prepare_filter(camera.url, wheel, original, restore_stop)
+
+
+async def center_with_filter(camera, mount, target, stop, update, *, already_pointed=False):
     from .acquisition import telescope_metadata
     from .astronomy import Coordinates
 
@@ -447,12 +484,13 @@ async def center(camera, mount, target, stop, update, *, already_pointed=False):
     retries = defaults.narrowband_retries if defaults.narrowband else defaults.retries
     needs_slew = not already_pointed
     for attempt in range(retries+1):
+        update("PREPARING", f"Centering attempt {attempt+1}/{retries+1}")
         if needs_slew:
             update("SLEWING")
             await mount.slew(correction,stop,**({"correction_deg":correction_deg} if correction_deg is not None else {}))
         try:
             solved, _ = await probe(camera, mount, mount.config.solve_exposure, stop, update,
-                                    use_filter=True, solve_options=options if attempt==0 else {**options,"downsample":1,"timeout":85,"radius":min(180,8+attempt*12)},
+                                    use_filter=True, solve_options=options if attempt==0 else {**options,"downsample":1,"timeout":60 if defaults.narrowband else 85,"radius":min(90,8+attempt*12)},
                                     exposure_multiplier=1 if attempt==0 else min(3,1+attempt*.5))
         except HTTPException as exc:
             if exc.status_code not in (422,504):
@@ -465,7 +503,11 @@ async def center(camera, mount, target, stop, update, *, already_pointed=False):
             continue
         needs_slew = True
         measured = Coordinates(ra=solved["ra_icrs_deg"],dec=solved["dec_icrs_deg"]).sky()
-        if measured.separation(pointing).arcsec <= mount.config.pointing_tolerance_arcsec:
+        error = measured.separation(pointing).arcsec
+        update("PREPARING", f"Plate solved. Pointing error: {error:.1f} arcseconds")
+        if error <= mount.config.pointing_tolerance_arcsec:
+            if isinstance(mount, Mount):
+                VERIFIED_POINTINGS[mount.config.identity] = (await mount.belief(), measured, time.monotonic())
             return
         angle = measured.position_angle(pointing)
         distance = measured.separation(pointing)

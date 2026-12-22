@@ -10,7 +10,7 @@ import {deviceMenus,type DeviceMenu} from './navigation';
 import {useEffect,useState} from 'react';
 type Api=<T>(path:string,init?:RequestInit)=>Promise<T>;
 export type Rig={side:boolean; cameraCount?:number; slots:Record<string,string>;labels?:Record<string,string>;telescope?:number|null;opticalMultiplier?:number;opticalAccessory?:number|null;guideScope?:number|null;guidingDisabled?:boolean;guidingProfile?:number|null;
-  centering?:{probe:string;tolerance:string;filters?:FilterCentering};deviceSettings?:Record<string,Record<string,unknown>>;planner?:Record<string,unknown>;guideRate?:number};
+  centering?:{probe:string;tolerance:string;filters?:FilterCentering;solve_slot?:number|null};deviceSettings?:Record<string,Record<string,unknown>>;planner?:Record<string,unknown>;guideRate?:number};
 const opticalSlots=['main','second','third'];
 export function imagingSlots(rig:Rig){
   return opticalSlots.slice(0,rig.side?(rig.cameraCount??3):1);
@@ -58,6 +58,11 @@ export function RigDevices({api,server,canOperate,openMount,equipment,visible=tr
   const countValid=countDraft===null||/^[23]$/.test(countDraft);
   const centering=rig.centering||{...mountDefaults(),filters:{} as FilterCentering};
   const [filterNames,setFilterNames]=useState<string[]>([]);
+  useEffect(()=>{
+    const refresh=()=>setRefreshKey(n=>n+1);
+    window.addEventListener('astro-filter-names-changed',refresh);
+    return()=>window.removeEventListener('astro-filter-names-changed',refresh);
+  },[]);
   const wheel=devices.find(item=>item.DeviceType==='filterwheel'&&item.Connected&&String(item.DeviceNumber)===rig.slots.efw);
   useEffect(()=>{
     if(menu!=='efw'||!visible||!server||!wheel){setFilterNames([]);return}
@@ -139,7 +144,7 @@ export function RigDevices({api,server,canOperate,openMount,equipment,visible=tr
           onChange={e=>save({...rig,labels:{...rig.labels,[key]:e.target.value.slice(0,10)}})}/></label>}
         <select aria-label={label} disabled={!canOperate||!list.length} value={selected?rig.slots[key]:''}
           onChange={e=>save({...rig,slots:{...rig.slots,[key]:e.target.value},
-            ...(key==='efw'?{centering:{...centering,filters:{}}}:{})})}>
+            ...(key==='efw'?{centering:{...centering,filters:{},solve_slot:null}}:{})})}>
           <option value="">Select {label.toLowerCase()}</option>{list.map(d=><option key={d.DeviceNumber} value={d.DeviceNumber}>
             {d.DeviceName}{d.Connected?"":" · disconnected"}
           </option>)}
@@ -168,6 +173,9 @@ export function RigDevices({api,server,canOperate,openMount,equipment,visible=tr
               </div>;
             })}
           </>}
+          {filterNames.length>0&&<label>Slew and center filter<select value={centering.solve_slot??''} onChange={e=>save({...rig,centering:{...centering,solve_slot:e.target.value===''?null:Number(e.target.value)}})}>
+            <option value="">Keep current filter</option>{filterNames.map((name,slot)=><option key={slot} value={slot}>{name||'Slot '+(slot+1)}</option>)}
+          </select></label>}
           {!filterNames.length&&<p className="muted">Connect the assigned filter wheel to read its slots.</p>}
         </fieldset>}
       </section>;

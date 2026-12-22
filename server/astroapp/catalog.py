@@ -14,12 +14,12 @@ router = APIRouter(prefix="/api/catalog", dependencies=[Depends(security.require
 CATALOG = Path(__file__).resolve().parents[2] / "catalogs" / "OpenNGC"
 
 
-IDENTIFIER = re.compile(r"(?<!\w)(MESSIER|M|NGC|IC|CALDWELL|C)[\s-]*0*(\d+)([A-Z]?)(?!\w)",re.I)
+IDENTIFIER = re.compile(r"(?<!\w)(SH[\s-]*2|SHARPLESS|MESSIER|M|NGC|IC|CALDWELL|C)[\s-]*0*(\d+)([A-Z]?)(?!\w)",re.I)
 
 
 def designation(match):
     prefix, number, suffix = match.groups()
-    prefix = {"MESSIER":"M","CALDWELL":"C"}.get(prefix.upper(),prefix.upper())
+    prefix = {"MESSIER":"M","CALDWELL":"C","SHARPLESS":"SH2"}.get(prefix.upper(),re.sub(r"[\s-]","",prefix.upper()))
     return (prefix,int(number),suffix.upper())
 
 
@@ -85,6 +85,20 @@ def openngc():
                 optional_number(item["V-Mag"]),optional_number(item["SurfBr"]),
                 optional_number(item["MajAx"]),optional_number(item["MinAx"]),
                 item["Common names"].split(",")[0].strip() or None))
+
+
+def sharpless():
+    source = "NASA HEASARC heasarc_hiiregion, Sharpless 1959 (J2000)"
+    with connection() as db:
+        db.execute("INSERT OR IGNORE INTO celestial_catalogs(name,source) VALUES('Sharpless',?)", (source,))
+        ident = db.execute("SELECT id FROM celestial_catalogs WHERE name='Sharpless'").fetchone()[0]
+        with (CATALOG.parent/"Sharpless"/"sh2.csv").open(newline="") as file:
+            db.executemany("""INSERT INTO celestial_objects(catalog_id,name,aliases,object_type,ra,dec,major_arcmin)
+                VALUES(?,?,?,?,?,?,?) ON CONFLICT(catalog_id,name) DO UPDATE SET ra=excluded.ra,
+                dec=excluded.dec,major_arcmin=excluded.major_arcmin""",
+                [(ident, f"Sh2-{row['number']}", f"Sharpless {row['number']}", "HII",
+                  float(row["ra_deg"]), float(row["dec_deg"]), float(row["diameter_arcmin"]))
+                 for row in csv.DictReader(file)])
 
 
 @router.get("/coverage")

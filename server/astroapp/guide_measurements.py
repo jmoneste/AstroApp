@@ -316,32 +316,49 @@ class GuideStarSet:
                 continue
             matched[index] = found[detection]-[reference["x"], reference["y"]]
             used.add(detection)
+        if not matched:
+            for star in self.stars:
+                star["lost"] += 1
+            self.last_used = 0
+            return None, None
+
+        # Use the field consensus before weighting by brightness. A bright
+        # primary can be misidentified while several backups agree, and must
+        # not pull the lock away from the measured translation.
+        offsets = np.array(list(matched.values()))
+        anchor = np.median(offsets, axis=0)
+        deviation = np.linalg.norm(offsets-anchor, axis=1)
+        widths = [self.stars[index]["hfd"] for index in matched]
+        limit = max(1.5, min(3., .6*float(np.median(widths))))
+        tolerance = max(.75, min(limit, 3*float(np.median(deviation))))
+        agree = deviation <= tolerance
+        if len(offsets) == 2 and np.linalg.norm(offsets[0]-offsets[1]) > 2*limit:
+            distances = np.linalg.norm(offsets-prediction, axis=1)
+            nearest = int(np.argmin(distances))
+            agree[:] = False
+            if distances[nearest] <= limit:
+                agree[nearest] = True
+        if not agree.any() or (len(offsets)>=3 and agree.sum() <= len(offsets)//2):
+            self.last_used = 0
+            return None, None
+        matched = {index:offset for (index,offset),accepted in zip(matched.items(),agree) if accepted}
+        weights = np.array([self.stars[index]["snr"] for index in matched])
+        weights = np.minimum(weights, 3*float(np.median(weights)))
+        shift = np.average(np.array(list(matched.values())),axis=0,weights=weights)
         for index, star in enumerate(self.stars):
             star["lost"] = 0 if index in matched else star["lost"]+1
         event = None
         if 0 in matched:
             self.primary_lost = 0
-            anchor = matched[0]
         else:
             self.primary_lost += 1
-            backups = [index for index in matched if index]
-            if not backups:
-                return None, None
-            anchor = np.median([matched[index] for index in backups], axis=0)
             if self.primary_lost >= self.PROMOTE_AFTER:
-                best = max(backups, key=lambda index: self.stars[index]["snr"])
+                best = max(matched,key=lambda index:self.stars[index]["snr"])
                 self.stars[0], self.stars[best] = self.stars[best], self.stars[0]
-                matched = {(0 if key == best else best if key == 0 else key): value for key, value in matched.items()}
                 self.primary_lost = 0
                 self.promotions += 1
-                event = "Primary guide star lost; promoted a backup star"
-        offsets = np.array(list(matched.values()))
-        weights = np.array([self.stars[index]["snr"] for index in matched])
-        deviation = np.linalg.norm(offsets-anchor, axis=1)
-        tolerance = max(1., 3*float(np.median(deviation))) if len(offsets) > 2 else 1.
-        agree = deviation <= tolerance
-        shift = (offsets[agree]*weights[agree, None]).sum(axis=0)/weights[agree].sum()
-        self.last_used = int(agree.sum())
+                event = "Primary guide star lost or disagreed with the field; promoted a backup star"
+        self.last_used = len(matched)
         self._maintain(detections, used, shift)
         return shift, event
 

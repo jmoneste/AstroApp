@@ -3,7 +3,7 @@ import {ExposureRuler} from './exposure-ruler';
 import {useEffect,useRef,useState,type PointerEvent} from 'react';
 import {NumberInput} from './number-input';
 import {cameraName,useRigDevices} from './rig-state';
-import {mountRequest} from './mount-plan';
+import {mountRequest,confirmUnpark} from './mount-plan';
 import type {Equipment} from './equipment-optics';
 
 type Api=<T>(path:string,init?:RequestInit)=>Promise<T>;
@@ -13,7 +13,7 @@ type Mode=typeof videoModes[number];
 const planets=['Mercury','Venus','Mars','Jupiter','Saturn','Uranus','Neptune'];
 export const solarTargets=[...planets,'Moon','Sun'];
 type Camera={name:string;width:number;height:number;pitch:number;streaming:boolean;gain:number|null;alignment:number[];full_depth:boolean};
-type Status={state:string;exposure_ms?:number|null;preview_note?:string;error:string;tracking:string;frames:number;dropped:number;fps:number|null;version:number;last_file:string|null;
+type Status={pause_until?:number|null;recording?:boolean;completed_videos?:number;total_videos?:number;state:string;exposure_ms?:number|null;preview_note?:string;error:string;tracking:string;frames:number;dropped:number;fps:number|null;version:number;last_file:string|null;
   mode:string|null;crop:[number,number,number,number]|null;position:[number,number]|null;
   lock?:{state:string;method:string;corrections:number;error_px:number|null;active:boolean}|null};
 type PointResult={ra_hours:number;dec_degrees:number;centering_error_pixels?:number;centering_method?:string;estimated_center?:boolean;
@@ -28,7 +28,7 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
   const {rig,mount,ready,cameras}=useRigDevices(api,server,visible);
   const [saved]=useState(()=>readPreference('astroapp.video.settings',{
     mode:'Planetary' as Mode,target:'Jupiter',method:'planet',camera:0,preset:'Native',roi:{width:'',height:''},
-    cropOrigin:undefined as Point|undefined,track:false,exposure:'10',gain:'',duration:'60',tolerance:'10',
+    cropOrigin:undefined as Point|undefined,track:false,exposure:'10',gain:'',duration:'60',count:'1',interval:'0',tolerance:'10',
     searchRadius:'2',lockAfter:true
   }));
   const [mode,setMode]=useState<Mode>(saved.mode==='Solar'?'Planetary':saved.mode);
@@ -50,6 +50,8 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
   const [gain,setGain]=useState('');
   const initializedCamera=useRef('');
   const [duration,setDuration]=useState(saved.duration);
+  const [count,setCount]=useState(saved.count??"1");
+  const [interval,setIntervalSeconds]=useState(saved.interval??"0");
   const [override,setOverride]=useState<string>();
   const [tolerance,setTolerance]=useState(saved.tolerance);
   const [searchRadius,setSearchRadius]=useState(String(saved.searchRadius??'2'));
@@ -63,7 +65,7 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
   const reenterSolar=useRef(false);
   const previousMode=useRef({mode:'Planetary' as Mode,target:'Jupiter',method:'planet'});
   const dialog=useRef<HTMLDialogElement>(null);
-  const active=['Starting','Preview','Snapshot Preview','Recording'].includes(status?.state??'');
+  const active=['Starting','Preview','Snapshot Preview','Recording','Waiting between videos'].includes(status?.state??'');
   const previewing=status?.state==='Preview'||status?.state==='Snapshot Preview';
   const exposureUpdate=useRef(false);
   const cameraOptions=cameras.filter(item=>!item.DSLR);
@@ -134,8 +136,8 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
   useEffect(()=>{
     if(!visible||!camera||!number||initializedCamera.current!==`${server}:${number}`||!roi.width||!roi.height)return;
     writePreference('astroapp.video.settings',JSON.stringify({mode,target,method,camera:number,preset,roi,cropOrigin,
-      track,exposure,gain,duration,tolerance,searchRadius,lockAfter}));
-  },[visible,camera,number,server,mode,target,method,preset,roi,cropOrigin,track,exposure,gain,duration,tolerance,searchRadius,lockAfter]);
+      track,exposure,gain,duration,count,interval,tolerance,searchRadius,lockAfter}));
+  },[visible,camera,number,server,mode,target,method,preset,roi,cropOrigin,track,exposure,gain,duration,count,interval,tolerance,searchRadius,lockAfter]);
   const lastRate=useRef('');
   useEffect(()=>{
     if(!visible){lastRate.current='';return}
@@ -216,7 +218,7 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
   }
   const start=(kind:'preview'|'record')=>void action(async()=>{
     const data=config();
-    setStatus(await api<Status>('/api/video/start/'+kind,post({...data,seconds:kind==='record'&&duration!==''?numeric(duration,'duration'):null})));
+    setStatus(await api<Status>('/api/video/start/'+kind,post({...data,seconds:kind==='record'&&duration!==''?numeric(duration,'duration'):null,count:kind==='record'?numeric(count,'video count'):1,interval_seconds:kind==='record'&&+count>1?numeric(interval,'pause between videos'):0})));
   });
   function describe(result:PointResult){
     const parts=[result.centering_error_pixels===undefined?
@@ -236,6 +238,7 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
       const data=config();
       if(!data.mount)throw new Error('Set the observing location in Profile management.');
       if(!confirm(slewFirst?`Move the mount toward ${target}${center?', search for it if needed and center it':''}?`:'Make short mount moves to center the current camera field?'))return;
+      if(!await confirmUnpark(api,mount))return;
       setPointing(slewFirst?`Slewing to ${target}…`:'Centering…');
       const result=await api<PointResult>('/api/video/point',post({...data,
         center,slew_first:slewFirst,method:slewFirst&&mode!=='Planetary'?'disk':data.method,
@@ -337,9 +340,15 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
         <div className="guide-settings">
           <label>Gain<NumberInput min="0" step="1" placeholder="Current driver gain" value={gain} onChange={e=>setGain(e.target.value)}/></label>
           <p className="muted">16-bit raw video</p>
-          <label>Recording duration (s)<NumberInput min="1" max="3600" step="1" value={duration} placeholder="Until stopped" onChange={e=>setDuration(e.target.value)}/></label>
         </div>
+        <fieldset className="video-sequence-settings"><legend>Video sequence</legend>
+          <label>Number of videos<NumberInput min="1" max="1000" step="1" value={count} onChange={e=>setCount(e.target.value)}/></label>
+          <label>Pause between videos (s)<NumberInput min="0" max="86400" step="any" value={interval} disabled={+count<=1} onChange={e=>setIntervalSeconds(e.target.value)}/></label>
+          <label>Recording duration (s)<NumberInput min="1" max="3600" step="1" value={duration} placeholder="Until stopped" onChange={e=>setDuration(e.target.value)}/></label>
+          <p className="muted">Each video is saved before the pause begins. The next video starts automatically when the pause ends.</p>
+        </fieldset>
       </fieldset>
+      <div className="video-exposure-control">
       <ExposureRuler value={Number(exposure)}
         disabled={!(allow||canOperate&&previewing&&(mode!=='Solar'||!!permit))}
         onChange={milliseconds=>{
@@ -348,7 +357,8 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
           setExposure(String(milliseconds));
         }}/>
       {previewing&&status?.exposure_ms!=null&&<p className="muted">Preview exposure · {status.exposure_ms} ms</p>}
-      <div className="row"><button type="button" disabled={!allow||!camera?.streaming} onClick={()=>start('preview')}>Start video preview</button>
+      </div>
+      <div className="row video-record-actions"><button type="button" disabled={!allow||!camera?.streaming} onClick={()=>start('preview')}>Start video preview</button>
         <button type="button" disabled={!allow||!camera?.streaming} onClick={()=>start('record')}>Record SER</button>
         <button type="button" className="danger" disabled={!canOperate||!active} onClick={()=>void action(async()=>{await api('/api/video/stop',post({}))})}>Stop video</button></div>
     </section>
@@ -368,6 +378,8 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
           {box&&selectionTool==='crop'&&<span className="video-roi" style={{left:100*Math.min(box.start.x,box.end.x)+'%',top:100*Math.min(box.start.y,box.end.y)+'%',
             width:100*Math.abs(box.start.x-box.end.x)+'%',height:100*Math.abs(box.start.y-box.end.y)+'%'}}/>}</div></>}
       {feature&&<p>Selected feature at {feature.x.toFixed(0)}, {feature.y.toFixed(0)} sensor pixels.</p>}
+      {status?.recording&&<p>Videos completed: {status.completed_videos??0} / {status.total_videos??1}</p>}
+      {status?.state==='Waiting between videos'&&status.pause_until!=null&&<p role="status">Next video in {Math.max(0,Math.ceil(status.pause_until-Date.now()/1000))} seconds</p>}
       {status?.last_file&&<p><a href="/api/video/recording">Download latest SER</a> · {status.last_file}</p>}
     </section></div>
     <section className="panel video-centering"><h2>GoTo and visual centering</h2>
@@ -379,9 +391,9 @@ export function VideoCapture({api,server,canOperate,visible,equipment,requested}
       </div>
       <label className="check"><input type="checkbox" checked={lockAfter} onChange={e=>setLockAfter(e.target.checked)}/>Lock tracking on the target after centering (mount guiding on the disk, limb or surface)</label>
       <div className="row">
-        <button type="button" disabled={!camera?.streaming||!focal||status?.state==='Recording'} onClick={()=>point(true)}>GoTo and center</button>
+        <button type="button" disabled={!camera?.streaming||!focal||(active&&status?.recording===true)} onClick={()=>point(true)}>GoTo and center</button>
         <button type="button" disabled={!camera?.streaming||!focal||!feature} onClick={()=>point(true,true,false)}>Center selected feature</button>
-        <button type="button" disabled={!camera?.streaming||!focal||method==='feature'||mode==='Planetary'&&status?.state==='Recording'} onClick={()=>point(true,false,false)}>Center current field</button>
+        <button type="button" disabled={!camera?.streaming||!focal||method==='feature'||mode==='Planetary'&&(active&&status?.recording===true)} onClick={()=>point(true,false,false)}>Center current field</button>
         <button type="button" className="secondary" onClick={syncMount}>Sync mount on target</button>
       </div><div className="row">
         <button type="button" disabled={!active||!focal||!!status?.lock?.active} onClick={()=>lockTarget(true)}>Lock on target</button>

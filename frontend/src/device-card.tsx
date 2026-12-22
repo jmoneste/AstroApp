@@ -146,6 +146,7 @@ export function DeviceControls({api,path,kind,dslr=false,canOperate,openMount,vi
             ?reading.names.value[reading.position.value]??'Moving'
             :value('position',kind==='rotator'?'°':'')
         }</dd></div>{kind==='focuser'&&<div><dt>Temperature</dt><dd>{value('temperature',' °C')}</dd></div>}</dl>
+        {kind==='filterwheel'&&<button type="button" className="secondary" onClick={()=>void refresh().then(()=>window.dispatchEvent(new Event("astro-filter-names-changed")))}>Refresh filter names</button>}
         {canOperate&&<AccessoryControls api={api} path={path} position={typeof savedSettings?.position==='number'?savedSettings.position:undefined} reading={reading} onChanged={refresh}/>}
       </>}
     </>}

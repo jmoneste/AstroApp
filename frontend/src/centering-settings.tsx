@@ -17,7 +17,7 @@ export function CenteringSettings({api,canOperate}:{api:Api;canOperate:boolean})
         <div className="solve-default-grid">{[false,true].map(narrow=><fieldset key={String(narrow)}><legend>{narrow?'Narrowband':'Broadband'}</legend>
           {(['exposure','gain','retries'] as const).map(name=>{const key=(narrow?'narrowband_':'')+name;return <label key={key}>{name==='exposure'?'Exposure (s)':name==='gain'?'Gain':'Retries'}<NumberInput required={name!=='gain'} min={name==='exposure'?'.001':name==='gain'?0:1} max={name==='exposure'?120:name==='gain'?1000000:20} step={name==='exposure'?'any':1} value={draft[key]??''} onChange={e=>setDraft(old=>({...old,[key]:e.target.value}))}/></label>})}
         </fieldset>)}</div>
-        <small>An attached filter wheel selects broadband or narrowband using its NB checkbox. Blank filter overrides use these defaults.</small>
+        <small className="field-help">An attached filter wheel selects broadband or narrowband using its NB checkbox. Blank filter overrides use these defaults.</small>
         <button>Save defaults</button>
       </fieldset>
     </form>{message&&<p role="status">{message}</p>}

@@ -88,3 +88,41 @@ def test_waiting_reports_remaining_time_before_slew(monkeypatch):
                                           lambda phase,due:phases.append((phase,due))))
     assert phases==[("waiting",pytest.approx(1000+240/1.0027379)),
                     ("waiting",pytest.approx(1000+120/1.0027379))]
+
+
+def test_manual_imaging_rejects_a_plan_for_a_different_field(monkeypatch):
+    import astropy.units as u
+    from astropy.coordinates import EarthLocation, SkyCoord, TETE
+    from astropy.time import Time
+
+    location=EarthLocation.from_geodetic(-84.0706,9.9346,1230)
+    stamp=Time("2026-12-21T00:56:17",scale="utc")
+    monkeypatch.setattr(meridian.Time,"now",classmethod(lambda cls:stamp))
+    actual=SkyCoord(1.1425806756946635*u.hourangle,3.9942578125*u.deg,
+                    frame=TETE(obstime=stamp,location=location)).icrs
+    planned=Pointing(ra=83.63320833333333,dec=22.014472222222224)
+    class Mount:
+        from types import SimpleNamespace
+        config=SimpleNamespace(pointing_tolerance_arcsec=30)
+        async def belief(self):
+            return actual
+    with pytest.raises(meridian.PointingMismatch,match="Update the plan"):
+        asyncio.run(meridian.imaging_pointing(Mount(),planned,False))
+    assert asyncio.run(meridian.imaging_pointing(Mount(),planned,False,acknowledged=True))==planned
+    matching=Pointing(ra=actual.ra.deg,dec=actual.dec.deg)
+    assert asyncio.run(meridian.imaging_pointing(Mount(),matching,False))==matching
+    assert asyncio.run(meridian.imaging_pointing(Mount(),planned,True))==planned
+    assert abs(meridian.minutes_from_meridian(matching.sky(),location))<15
+    assert meridian.minutes_from_meridian(planned.sky(),location)<-240
+
+
+def test_already_flipped_mount_does_not_slew_with_time_only_policy(monkeypatch):
+    from astroapp.mount_workflows import Pointing
+    monkeypatch.setattr(meridian, "minutes_from_meridian", lambda *_: 30)
+    class Mount:
+        location = None
+        async def read(self, field):
+            assert field == "sideofpier"
+            return 0
+    assert asyncio.run(meridian.flip_if_due(None, Mount(), Pointing(ra=85,dec=-2), 10,
+                       meridian.MeridianFlip(use_pier_side=False), asyncio.Event(), lambda *_: None)) is False

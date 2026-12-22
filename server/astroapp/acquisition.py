@@ -29,7 +29,7 @@ from .camera_defaults import camera_equipment, camera_key
 from .refocus import RefocusPolicy, RefocusProgress
 from .images import adu_histogram, bayer_at_origin, jpeg_preview, preview_white_balance_enabled, set_preview_white_balance, write_fits_atomic
 from . import mount_workflows as motion
-from .meridian import MeridianFlip, flip_if_due, restart_guider, stop_guider, wait_before_initial_pointing
+from .meridian import MeridianFlip, PointingMismatch, flip_if_due, imaging_pointing, restart_guider, stop_guider, wait_before_initial_pointing
 
 router = APIRouter(prefix="/api", dependencies=[Depends(security.require_session)])
 ACTIVE = ("PREPARING", "EXPOSING", "DOWNLOADING")
@@ -42,7 +42,56 @@ def flat_adu_window(model, sensor, max_adu):
     if imx294:
         target = 24000
         return target, target * .85, min(max_adu, target * 1.15)
-    return max_adu * .5, max_adu * .35, max_adu * .65
+    return max_adu * .5, max_adu * .40, max_adu * .60
+
+
+def flat_measurement(pixels, max_adu, bayer=None):
+    import numpy as np
+    data = np.asarray(pixels)
+    if data.ndim == 2 and bayer in {"RGGB", "BGGR", "GRBG", "GBRG"}:
+        channels = {}
+        for index, color in enumerate(bayer):
+            # Sample each CFA phase independently, including both green planes.
+            channels.setdefault(color, []).append(data[index//2::8, index%2::8].reshape(-1))
+        samples = {color: np.concatenate(planes) for color, planes in channels.items()}
+    elif data.ndim == 3 and data.shape[-1] == 3:
+        samples = {color: data[::5, ::5, index].reshape(-1) for index, color in enumerate("RGB")}
+    else:
+        samples = {"Mono": data[::5, ::5].reshape(-1)}
+    medians = {color: float(np.median(values)) for color, values in samples.items()}
+    clipped = max(float(np.mean(values >= .98*max_adu)) for values in samples.values())
+    return medians, clipped
+
+
+def flat_exposure_factor(medians, clipped, target, lower, upper, max_adu=None):
+    """Aim the strongest channel at half scale, protecting every CFA channel.
+
+    Color response depends on the panel spectrum, filter and sensor sensitivity.
+    Matching channel medians is unnecessary for linear flat-field calibration.
+    Retain a minimum useful signal in weaker channels and reject saturation.
+    """
+    minimum, maximum = min(medians.values()), max(medians.values())
+    if clipped > .001:
+        return min(.8, target/max(maximum, 1))
+
+    # The 15% recommendation is a preference, not an exposure constraint.
+    # A weaker channel can still carry substantial signal. Reserve rejection
+    # for extremely weak exposures (below 5% of the native ADU range).
+    minimum_signal = .05*(max_adu if max_adu is not None else 2*target)
+    if maximum > upper:
+        return max(.25, target/max(maximum, 1))
+    if lower <= maximum <= upper and minimum >= minimum_signal:
+        return None
+
+    # If the weak channel needs additional exposure, allow it up to the
+    # brightest-channel headroom rather than requiring equal RGB medians.
+    required = minimum_signal/max(minimum, 1)
+    available = upper/max(maximum, 1)
+    if required > available:
+        raise ValueError("Flat illumination leaves too little signal in a color channel: " +
+                         ", ".join(f"{color}={value:.0f} ADU" for color,value in medians.items()) +
+                         ". Increase illumination of the weak channel or use a more suitable light source.")
+    return min(4, max(.25, min(available, max(required, target/max(maximum, 1)))))
 
 
 class Group(BaseModel):
@@ -94,6 +143,7 @@ class Plan(BaseModel):
     groups: list[Group] = Field(min_length=1, max_length=32)
     start: AwareDatetime | None = None
     acknowledge_unmonitored_schedule: bool = False
+    acknowledge_manual_pointing: bool = False
     mount: motion.MountConfig | None = None
     pointings: list[motion.Pointing] = Field(default_factory=list, max_length=225)
     polar: motion.PolarConfig | None = None
@@ -737,7 +787,7 @@ def repair_capture_permissions():
     return result
 
 
-def store_preview(relative, pixels, bayer, max_adu, white_balance=False):
+def store_preview(relative, pixels, bayer, max_adu, white_balance=False, frame_type="Light"):
     _, preview_root = roots()
     path = preview_root / relative
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -746,7 +796,7 @@ def store_preview(relative, pixels, bayer, max_adu, white_balance=False):
         temp.write_bytes(jpeg_preview(
             pixels, max_width=int(os.getenv("ASTROAPP_JPEG_WIDTH","1920")),
             max_height=int(os.getenv("ASTROAPP_JPEG_HEIGHT","1080")),
-            quality=int(os.getenv("ASTROAPP_JPEG_QUALITY","85")), bayer=bayer, max_adu=max_adu, white_balance=white_balance
+            quality=int(os.getenv("ASTROAPP_JPEG_QUALITY","85")), bayer=bayer, max_adu=max_adu, white_balance=white_balance, flat=frame_type=="Flat"
         ))
         temp.replace(path)
     finally:
@@ -1051,6 +1101,8 @@ class Coordinator:
                 state(ident,name,detail,ends)
             if mount:
                 await mount.preflight()
+                if plan.pointings and not plan.pre_tasks.center and not plan.comet:
+                    await imaging_pointing(mount,plan.pointings[0],False, acknowledged=plan.acknowledge_manual_pointing)
             if plan.polar:
                 def polar_update(name, detail=None, ends=None):
                     if name == "PLATE_SOLVING":
@@ -1169,8 +1221,8 @@ class Coordinator:
                         if stop.is_set():
                             raise Cancelled("Acquisition cancelled")
                         if pointing and plan.meridian_flip and not flipped:
-                            from .meridian import minutes_from_meridian
-                            if not plan.meridian_flip.use_pier_side or await mount.read("sideofpier") == 1:
+                            from .meridian import minutes_from_meridian, meridian_pier_side
+                            if await meridian_pier_side(mount,plan.meridian_flip) != 0:
                                 flip_progress("countdown",time.time()+max(0,(plan.meridian_flip.minutes_after-minutes_from_meridian(pointing.sky(),mount.location))*60/1.0027379))
                             else:
                                 meridian_progress.pop(ident,None)
@@ -1282,6 +1334,7 @@ class Coordinator:
                             if max_adu < target_adu:
                                 raise ValueError(f"Automatic flats need a capture format that can represent {target_adu:g} ADU")
                             seconds = group.seconds
+                            flat_bayer = sensor_pattern if not tethered and await camera.read("binx", optional=True)==1 and await camera.read("biny", optional=True)==1 else None
                             for _probe in range(8):
                                 issued = True
                                 state(ident, "EXPOSING", "Measuring flat illumination", ends=time.time()+seconds)
@@ -1294,12 +1347,13 @@ class Coordinator:
                                     await asyncio.sleep(.25)
                                 probe = await local_indi.camera_image(camera.url, camera.base+"imagearray", width, height, max_adu)
                                 issued = False
-                                median = float(np.median(probe[::4, ::4]))
-                                if lower <= median <= upper:
+                                medians, clipped = flat_measurement(probe, max_adu, flat_bayer)
+                                factor = flat_exposure_factor(medians, clipped, target_adu, lower, upper, max_adu)
+                                if factor is None:
                                     group = group.model_copy(update={"seconds": seconds})
                                     flat_tuned = True
                                     break
-                                next_seconds = min(high, max(low, seconds*min(4, max(.25, target_adu/max(median, 1)))))
+                                next_seconds = min(high, max(low, seconds*factor))
                                 if abs(next_seconds-seconds) < .000001:
                                     break
                                 seconds = next_seconds
@@ -1385,12 +1439,24 @@ class Coordinator:
                             metadata["MAXADU"] = max_adu
                         pixels = await local_indi.camera_image(camera.url, camera.base + "imagearray", width, height, max_adu)
                         issued = False
+                        if group.auto_flat and group.frame == "Flat":
+                            medians, clipped = flat_measurement(pixels, max_adu, metadata.get("BAYERPAT"))
+                            if flat_exposure_factor(medians, clipped, target_adu, lower, upper, max_adu) is not None:
+                                raise ValueError("Automatic flat illumination changed before capture: " +
+                                                 ", ".join(f"{color}={value:.0f} ADU" for color,value in medians.items()) +
+                                                 ". Adjust illumination and restart the flat group.")
+                            metadata.update({"FLATCLIP":round(clipped*100,5),
+                                             "FLATLOW":round(100*min(medians.values())/max_adu,2)})
+                            for color, value in medians.items():
+                                metadata["FLATMED"+("M" if color=="Mono" else color)] = value
+                            logging.getLogger(__name__).info("Validated flat %.4fs: %s, clipped %.4f%%",
+                                                            group.seconds, medians, clipped*100)
                         frame_overhead = max(2, time.monotonic() - exposure_started - group.seconds)
                         if plan.preview:
                             jpeg = await asyncio.to_thread(jpeg_preview,pixels,max_width=1920,max_height=1080,
                                                            bayer=metadata.get("BAYERPAT"), max_adu=max_adu,
-                                                           white_balance=preview_white_balance_enabled(plan.camera))
-                            stride=max(1,int((pixels.shape[0]*pixels.shape[1]/8_000_000)**.5+.99))
+                                                           white_balance=preview_white_balance_enabled(plan.camera),flat=group.frame=="Flat")
+                            stride=1 if plan.solve_preview else max(1,int((pixels.shape[0]*pixels.shape[1]/8_000_000)**.5+.99))
                             sample=pixels[::stride,::stride].copy()
                             key=(job["server_id"],job["camera"])
                             histogram = await asyncio.to_thread(adu_histogram, pixels)
@@ -1536,7 +1602,7 @@ class Coordinator:
 
     async def preview(self, job, sequence, path, pixels, frame_type, max_adu, bayer, white_balance=False):
         try:
-            await asyncio.to_thread(store_preview, path, pixels, bayer, max_adu, white_balance)
+            await asyncio.to_thread(store_preview, path, pixels, bayer, max_adu, white_balance, frame_type)
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning("Preview failed for job %s: %s", job, exc)
@@ -1657,6 +1723,13 @@ async def prepare_plan(plan):
             if not shutil.which("solve-field"):
                 raise HTTPException(503, "Mount workflows require Astrometry.net")
             plan.mount.identity = await motion.identity(server_url(plan.mount.server_id),"telescope",plan.mount.number)
+            if (plan.pointings and not plan.pre_tasks.center and not plan.comet
+                    and (plan.start is None or plan.start.timestamp() <= time.time())):
+                mount = motion.Mount(server_url(plan.mount.server_id),plan.mount)
+                await mount.preflight()
+                await imaging_pointing(mount,plan.pointings[0],False, acknowledged=plan.acknowledge_manual_pointing)
+    except PointingMismatch as exc:
+        raise HTTPException(409,str(exc)) from exc
     except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
         raise HTTPException(502, str(exc)) from exc
     return identity
@@ -1892,16 +1965,29 @@ def image_histogram(job: str, sequence: int):
         raise HTTPException(422, "The linear image histogram is unavailable") from exc
 
 
+@lru_cache(maxsize=8)
+def flat_inspection_preview(path, modified, size):
+    from astropy.io import fits
+    pixels, header = fits.getdata(path, header=True, memmap=False)
+    return jpeg_preview(pixels, max_width=int(os.getenv("ASTROAPP_JPEG_WIDTH","1920")),
+                        max_height=int(os.getenv("ASTROAPP_JPEG_HEIGHT","1080")),
+                        quality=int(os.getenv("ASTROAPP_JPEG_QUALITY","85")),
+                        bayer=header.get("BAYERPAT"), max_adu=header.get("MAXADU"), flat=True)
+
+
 @router.get("/images/{job}/{sequence}/{kind}")
 def image_file(job: str, sequence: int, kind: Literal["fits", "jpeg"]):
     path = saved_fits(job, sequence)
     if kind == "fits":
         return FileResponse(path, media_type="application/fits", filename=path.name)
     with connection() as db:
-        row = db.execute("SELECT preview_path FROM exposure_records WHERE job_id=? AND sequence=?",
+        row = db.execute("SELECT preview_path,metadata FROM exposure_records WHERE job_id=? AND sequence=?",
                          (job, sequence)).fetchone()
     if row is None:
         raise HTTPException(404, "Image not found")
+    if json.loads(row["metadata"]).get("IMAGETYP") == "Flat":
+        stat = path.stat()
+        return Response(flat_inspection_preview(path, stat.st_mtime_ns, stat.st_size),media_type="image/jpeg")
     root = roots()[1]
     path = (root / row[0]).resolve()
     if not path.is_relative_to(root) or not path.is_file():
@@ -2593,7 +2679,7 @@ async def center_frame(body: CenterFrame):
     async def center(mount, stop):
         if await camera.read("connected") is not True or await camera.read("camerastate") != 0:
             raise ValueError("Connect an idle main camera for centering")
-        await motion.center(camera,mount,body.target,stop,lambda *args,**kwargs:None)
+        await motion.center(camera,mount,body.target,stop,manual_motion_update)
 
     return await run_manual_motion(body.mount,lambda mount:body.target.sky(),center=center,check_altitude=True)
 
@@ -2616,6 +2702,21 @@ async def nudge_mount(body: Nudge):
     return await run_manual_motion(body.mount,target)
 
 
+manual_motion_status = {}
+
+def manual_motion_update(name, detail=None, ends=None):
+    manual_motion_status.update(state=name, detail=detail, ends=ends, updated_at=time.time())
+    import logging
+    logging.getLogger(__name__).info("Manual mount operation: %s %s", name, detail or "")
+
+
+@router.get("/acquisition/mount/progress")
+def mount_progress():
+    from .astronomy import solver_progress
+    return {"mount": manual_motion_status if coordinator.manual_slew else None,
+            "solver": solver_progress()}
+
+
 async def run_manual_motion(config,target,*,center=None,check_altitude=False):
     url = server_url(config.server_id)
     stop = asyncio.Event()
@@ -2624,6 +2725,7 @@ async def run_manual_motion(config,target,*,center=None,check_altitude=False):
             raise HTTPException(409, "Another operation is using the mount")
         coordinator.mount_job = "manual-goto"
         coordinator.manual_slew = (config.server_id, config.number, stop)
+        manual_motion_update("PREPARING", "Checking mount and camera")
     try:
         config.identity = await motion.identity(url, "telescope", config.number)
         mount = motion.Mount(url, config)
@@ -2636,6 +2738,7 @@ async def run_manual_motion(config,target,*,center=None,check_altitude=False):
         if center:
             await center(mount,stop)
         else:
+            manual_motion_update("SLEWING", "Moving to target")
             await mount.slew(destination,stop)
         ra, dec = await mount.current()
         return {"ra_hours": ra, "dec_degrees": dec}
@@ -2646,6 +2749,7 @@ async def run_manual_motion(config,target,*,center=None,check_altitude=False):
     finally:
         coordinator.manual_slew = None
         coordinator.mount_job = None
+        manual_motion_status.clear()
 
 
 @router.post("/acquisition/mount/abort")
@@ -2689,12 +2793,15 @@ def quick_histogram(job: str):
 async def solve_quick_preview(job: str, target: motion.Pointing):
     import tempfile
     from .astronomy import Solve, solve_path
-    pixels=quick_frame(job)[2]
+    metadata, _, pixels, _ = quick_frame(job)
     with tempfile.TemporaryDirectory(prefix="astroapp-preview-solve-") as temporary:
         path=Path(temporary)/"preview.fits"
         image=pixels if pixels.ndim==2 else pixels.mean(axis=-1)
-        await asyncio.to_thread(write_fits_atomic,path,image,{})
-        return await solve_path(path,Solve(job=job,sequence=1,coordinates=target.model_dump(),radius=12,narrowband=(await motion.active_solve_configuration(local_indi.URL))[0].narrowband))
+        frame_metadata = metadata["metadata"]
+        await asyncio.to_thread(write_fits_atomic,path,image,frame_metadata)
+        focal, pitch, binning = (frame_metadata.get(key) for key in ("FOCALLEN","XPIXSZ","XBINNING"))
+        scale = 206.265*pitch*binning/focal if focal and pitch and binning else None
+        return await solve_path(path,Solve(job=job,sequence=1,coordinates=target.model_dump(),radius=12,scale=scale,narrowband=(await motion.active_solve_configuration(local_indi.URL))[0].narrowband))
 
 
 class CoolingRequest(BaseModel):

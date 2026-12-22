@@ -159,15 +159,75 @@ async def solve(data: Solve):
 @router.post("/astronomy/abort-solve")
 async def abort_solve():
     global solver_aborted
-    if active_solver is None or active_solver.returncode is not None:
+    if not solver_lock.locked():
         return {"aborted": False}
-    import signal
     solver_aborted = True
+    if active_solver is None or active_solver.returncode is not None:
+        return {"aborted": True}
+    import signal
     try:
         os.killpg(active_solver.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
     return {"aborted": True}
+
+
+solver_status = {}
+
+def solver_progress():
+    return solver_status.copy() if solver_lock.locked() else None
+
+
+def narrowband_source_list(source, destination):
+    """Extract a flux-ranked FITS XY list from a faint, noisy narrowband field.
+
+    Remove Bayer pedestal discontinuities and isolated hot pixels before
+    matched filtering. Coordinates stay on the native, unresampled FITS grid.
+    """
+    from scipy.ndimage import gaussian_filter, maximum_filter, median_filter
+
+    pixels, header = fits.getdata(source, header=True)
+    pixels = np.asarray(pixels, dtype=np.float32)
+    if pixels.ndim != 2:
+        raise ValueError("Narrowband solving requires a two-dimensional image")
+    height, width = pixels.shape
+    if min(height, width) < 32:
+        raise ValueError("Narrowband image is too small")
+    if not np.isfinite(pixels).all():
+        pixels = np.nan_to_num(pixels, nan=float(np.nanmedian(pixels)), posinf=0, neginf=0)
+    if header.get("BAYERPAT") in ("RGGB", "BGGR", "GRBG", "GBRG"):
+        for row in range(2):
+            for column in range(2):
+                plane = pixels[row::2, column::2]
+                plane -= np.median(plane)
+    clean = median_filter(pixels, size=3)
+    smoothed = gaussian_filter(clean, 2.5)
+    smoothed -= gaussian_filter(smoothed, 20)
+    background = np.median(smoothed)
+    noise = max(float(np.median(abs(smoothed-background))*1.4826), 1e-6)
+    peaks = (smoothed == maximum_filter(smoothed, 17)) & (smoothed > background+3.8*noise)
+    peaks[:15] = peaks[-15:] = False
+    peaks[:, :15] = peaks[:, -15:] = False
+    ys, xs = np.where(peaks)
+    order = np.argsort(smoothed[ys, xs])[::-1][:200]
+    yy, xx = np.mgrid[-5:6, -5:6]
+    stars = []
+    for index in order:
+        y, x = ys[index], xs[index]
+        weights = np.maximum(smoothed[y-5:y+6, x-5:x+6], 0)
+        total = weights.sum()
+        if total <= 0:
+            continue
+        dx, dy = (xx*weights).sum()/total, (yy*weights).sum()/total
+        stars.append((x+dx+1, y+dy+1, smoothed[y,x]))
+    if len(stars) < 8:
+        raise HTTPException(422, f"Only {len(stars)} reliable narrowband star candidates; increase exposure or gain and check focus.")
+    coordinates = np.asarray(stars)
+    fits.BinTableHDU.from_columns([
+        fits.Column(name=name, format="D", array=coordinates[:, index])
+        for index, name in enumerate(("X", "Y", "FLUX"))
+    ]).writeto(destination)
+    return width, height, len(stars)
 
 
 async def solve_path(source, data):
@@ -178,31 +238,43 @@ async def solve_path(source, data):
     if solver_lock.locked():
         raise HTTPException(409, "Plate solver is already running")
     async with solver_lock:
+        solver_aborted = False
         with tempfile.TemporaryDirectory(prefix="astroapp-solve-") as directory:
             output = Path(directory) / "solution.wcs"
             solved = Path(directory) / "solved"
             args = [command, "--dir", directory, "--no-plots", "--no-verify",
                     "--new-fits", "none", "--wcs", str(output), "--solved", str(solved),
-                    "--downsample", str(data.downsample), "--cpulimit", str(data.timeout)]
+                    "--cpulimit", str(data.timeout)]
+            started = time.monotonic()
+            solver_status.update(state="PLATE_SOLVING", started_at=time.time(), timeout=data.timeout, narrowband=data.narrowband, downsample=data.downsample, detail="Extracting stars" if data.narrowband else "Searching star indexes")
             config = os.environ.get("ASTROAPP_SOLVER_CONFIG")
             if config:
                 args += ["--config", config]
             if data.coordinates:
                 args += ["--ra", str(data.coordinates.ra), "--dec", str(data.coordinates.dec), "--radius", str(data.radius)]
             if data.narrowband:
-                args += ["--resort", "--objs", "80"]
+                source_list = Path(directory) / "stars.xyls"
+                width, height, count = await asyncio.to_thread(narrowband_source_list, source, source_list)
+                args += ["--width", str(width), "--height", str(height),
+                         "--x-column", "X", "--y-column", "Y", "--sort-column", "FLUX"]
+                source = source_list
+                solver_status["detail"] = f"Searching indexes using {count} filtered star candidates"
+            else:
+                args += ["--downsample", str(data.downsample)]
             if data.scale:
-                low, high = (.6, 1.8) if data.narrowband else (.85, 1.15)
+                low, high = (.73, 1.46) if data.narrowband else (.85, 1.15)
                 args += ["--scale-units", "arcsecperpix", "--scale-low", str(data.scale*low),
                          "--scale-high", str(data.scale*high)]
+            if solver_aborted:
+                raise HTTPException(409, "Plate solve aborted")
             env = dict(os.environ)
             diagnostic_trace.record("solver", "started", timeout=data.timeout, downsample=data.downsample)
-            started = time.monotonic()
             with (Path(directory) / "solver.log").open("wb") as log:
                 process = await asyncio.create_subprocess_exec(*args, str(source), stdout=log, stderr=log,
                                                                env=env, start_new_session=True)
                 active_solver = process
-                solver_aborted = False
+                if solver_aborted:
+                    process.kill()
                 try:
                     await asyncio.wait_for(process.wait(), timeout=data.timeout+5)
                 except BaseException as exc:
@@ -220,6 +292,10 @@ async def solve_path(source, data):
             if solver_aborted:
                 raise HTTPException(409, "Plate solve aborted")
             if process.returncode or not solved.is_file() or not output.is_file():
+                import logging
+                log_tail = (Path(directory) / "solver.log").read_text(errors="replace")[-2500:]
+                logging.getLogger(__name__).warning("Plate solver failed (narrowband=%s, scale=%s): %s",
+                                                   data.narrowband, data.scale, log_tail)
                 raise HTTPException(422, "Plate solving failed. Check installed indexes, exposure quality and search constraints.")
             result = await asyncio.to_thread(solution, output, time.monotonic()-started)
             return result
@@ -676,6 +752,8 @@ class VisibleCatalog(BaseModel):
     elevation: float = Field(default=0,ge=-500,le=10000)
     start: AwareDatetime
     min_altitude: float = Field(default=25,ge=0,le=90)
+    at: AwareDatetime | None = None
+    minimum_hours: float = Field(default=0,ge=0,le=24)
     name: str = Field(default="",max_length=100)
     object_type: Literal["all", "nebula", "galaxy", "cluster"] = "all"
     min_size_arcmin: float | None = Field(default=None, ge=0, le=10800)
@@ -718,7 +796,7 @@ def visible_targets(data: VisibleCatalog):
     time=Time(data.start)
     site=EarthLocation.from_geodetic(data.longitude*u.deg,data.latitude*u.deg,data.elevation*u.m)
     current=Time.now()
-    moon_time=current if time <= current <= time + 24*u.hour else time
+    moon_time=Time(data.at) if data.at else time
     horizontal=AltAz(obstime=moon_time,location=site)
     moon=get_body("moon",moon_time,location=site).transform_to(horizontal)
     solar=get_sun(moon_time).transform_to(horizontal)
@@ -744,7 +822,8 @@ def visible_targets(data: VisibleCatalog):
     segment[crossing]=np.where(above[:,:-1],fraction,1-fraction)[crossing]
     hours=.5*segment.sum(axis=1)
     separation=sky.transform_to(horizontal).separation(moon).deg
-    visible=hours>0
+    selected_altitude = sky.transform_to(horizontal).alt.deg
+    visible=(selected_altitude >= data.min_altitude) & (hours >= data.minimum_hours) & (hours > 0)
     if data.avoid_full_moon and illumination>=.9 and moon.alt.deg>0:
         visible &= separation>=data.moon_separation
     peaks = np.max(altitudes, axis=1)
@@ -755,7 +834,7 @@ def visible_targets(data: VisibleCatalog):
         "size": lambda i: (-(objects[i]["major_arcmin"] or 0), -hours[i]),
     }[data.order]
     ranked=sorted(np.flatnonzero(visible),key=sort_key)
-    return {**output,"targets":[{**objects[i],"altitude":float(altitudes[i,0]),"moon_separation":float(separation[i]),
+    return {**output,"targets":[{**objects[i],"altitude":float(selected_altitude[i]),"moon_separation":float(separation[i]),
                         "hours_above":float(hours[i]),"altitudes":altitudes[i].round(1).tolist()}
             for i in ranked[data.offset:data.offset+data.limit]],"total":len(ranked)}
 

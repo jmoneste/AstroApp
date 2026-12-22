@@ -16,7 +16,7 @@ type Profile=DitherSettings&{id?:number;calibration_saved?:boolean;calibration_c
 type Status={tracking_only?:boolean;no_stars_seconds?:number;backlash_ms:number|null;dark:string|null;session:number|null;state:string;profile:number;error:string;profiles:Profile[];calibrated:boolean;scale:number|null;frame_stamp:number;width:number;height:number;
   stars:{x:number;y:number;snr:number;hfd:number;fwhm:number}[];history:{utc:number;ra:number;dec:number;snr:number;ra_ms:number;dec_ms:number;ra_correction?:number;dec_correction?:number}[];
   calibration_result?:{ra_ms:number;dec_ms:number;steps:number;saved:boolean;ra_steps?:number;dec_steps?:number;
-    ra_rate?:number;dec_rate?:number;ra_angle?:number;dec_angle?:number;orthogonality_error?:number;backlash_ms?:number;
+    ra_rate?:number;dec_rate?:number;rate_ratio?:number;expected_rate_ratio?:number|null;ra_angle?:number;dec_angle?:number;orthogonality_error?:number;backlash_ms?:number;
     warnings?:string[];declination?:number;guide_rate?:number;scale?:number};
   guide_stars?:{x:number;y:number;primary:boolean;lost:boolean}[];promotions?:number;
   rms:{ra:number|null;dec:number|null};calibration:{axis:number;step:number;x:number;y:number}[]};
@@ -148,7 +148,7 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
         const point={x:(event.clientX-bounds.left)/bounds.width*status.width,y:(event.clientY-bounds.top)/bounds.height*status.height};
         setSelection(point); void run('select',point);
       }}>
-        <img src={'/api/guiding/frame/jpeg?t='+status.frame_stamp} style={{filter:`url(#${filterId})`}} alt="Last guide exposure"/>
+        <img src={'/api/guiding/frame/jpeg?t='+status.frame_stamp} style={{filter:`url(#${filterId}) brightness(var(--preview-brightness,1))`}} alt="Last guide exposure"/>
         {(status.guide_stars?.length?status.guide_stars:status.stars.slice(0,8).map(star=>({...star,primary:false,lost:false})))
           .map((star,index)=><i key={index} aria-hidden="true" className={star.primary?'guide-primary':star.lost?'guide-lost':undefined}
             title={star.primary?'Primary guide star':'Backup guide star'}
@@ -172,12 +172,14 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
           setUseCurrentPier(event.target.checked);
           writePreference('astroapp.guiding.current-pier',String(event.target.checked));
         }}/>Use current side of pier</label>
+        <div className="row guiding-calibration-actions">
         <button className="secondary" disabled={disabled||rig.guidingDisabled||!!active||!useProfile.id||!guide?.Connected||!ready} onClick={()=>{
           if(confirm('The mount will slew near the celestial equator and meridian, then move West and North during calibration. Confirm the mount has clearance.')){
             void run('calibration/assist',{profile:useProfile.id,confirm_slew:true,use_current_pier:useCurrentPier,rig_profile:Number(localStorage.getItem('astroapp.profile.id'))||null});
           }
         }}>Slew and calibrate</button>
         <button className="secondary" disabled={disabled||rig.guidingDisabled||!!active||!useProfile.id||!guide?.Connected||!ready} onClick={()=>void run('calibrate',{profile:useProfile.id})}>Calibrate in current position</button>
+        </div>
         <label>Calibration step (calculated as PHD2: 25 px in about 12 steps)
           <input readOnly value={calculatedStep
             ?`${calculatedStep.ra_ms} ms`+(calculatedStep.scale?` · ${calculatedStep.scale.toFixed(2)}″/px`:'')
@@ -189,6 +191,7 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
           <p>Last calibration · RA {status.calibration_result.ra_steps} steps, {status.calibration_result.ra_rate?.toFixed(2)}″/s at {status.calibration_result.ra_angle}°
             · Dec {status.calibration_result.dec_steps} steps, {status.calibration_result.dec_rate?.toFixed(2)}″/s at {status.calibration_result.dec_angle}°
             · orthogonality error {status.calibration_result.orthogonality_error}° · Dec backlash cleared after {status.calibration_result.backlash_ms} ms</p>
+          {status.calibration_result.rate_ratio!==undefined&&<p>RA/DEC measured rate ratio {status.calibration_result.rate_ratio.toFixed(2)}{status.calibration_result.expected_rate_ratio!=null?` · expected ${status.calibration_result.expected_rate_ratio.toFixed(2)}`:''}</p>}
           {status.calibration_result.warnings?.map(warning=><p key={warning} className="warning">Advisory: {warning}</p>)}
         </div>}
         {selectedProfile?.calibration_saved?<div className="row"><p role="status">Calibration saved to profile</p>

@@ -33,6 +33,27 @@ def flip_due(minutes, seconds, options):
     return minutes + seconds * 1.0027379 / 60 > latest
 
 
+class PointingMismatch(ValueError):
+    pass
+
+
+async def imaging_pointing(mount, planned, center_enabled, *, acknowledged=False):
+    """Confirm that a manual imaging plan describes the field being tracked."""
+    if center_enabled or acknowledged:
+        return planned
+    actual = await mount.verified_belief() if hasattr(mount, "verified_belief") else await mount.belief()
+    distance = actual.separation(planned.sky()).arcsec
+    tolerance = mount.config.pointing_tolerance_arcsec
+    if distance > tolerance:
+        raise PointingMismatch(
+            f"Plan pointing mismatch. Planned RA {planned.ra:.5f}°, Dec {planned.dec:.5f}°; "
+            f"mount RA {actual.ra.deg:.5f}°, Dec {actual.dec.deg:.5f}°. "
+            f"The fields differ by {distance/60:.2f} arcminutes. "
+            "Update the plan in Framing and Mosaic or enable GoTo and Center before starting."
+        )
+    return planned
+
+
 def minutes_from_meridian(target, location):
     stamp = Time.now()
     apparent = target.transform_to(TETE(obstime=stamp, location=location))
@@ -95,19 +116,28 @@ async def wait_before_initial_pointing(mount, pointing, options, stop, update, p
         await wait_for_transit(mount, sky, options, stop, update, progress)
 
 
+async def meridian_pier_side(mount, options):
+    try:
+        side = await mount.read("sideofpier")
+    except local_indi.Unsupported:
+        side = -1
+    if side in (0, 1):
+        return side
+    if options.use_pier_side:
+        raise ValueError("The mount has not reported its pier side for the meridian flip")
+    return None
+
+
 async def flip_if_due(camera, mount, pointing, seconds, options, stop, update, progress=None):
     sky = pointing.sky()
     minutes = minutes_from_meridian(sky, mount.location)
     if not flip_due(minutes, seconds, options):
         return False
-    before = None
-    if options.use_pier_side:
-        before = await mount.read("sideofpier")
-        if before == 0:
-            # A target west of the meridian is tracked with the telescope east of the pier.
-            return False
-        if before != 1:
-            raise ValueError("The mount has not reported its pier side for the meridian flip")
+    before = await meridian_pier_side(mount, options)
+    if before == 0:
+        # Already on the post-transit pier side. A time-only policy must not
+        # issue another GoTo when the hardware confirms a flip is unnecessary.
+        return False
     if not await mount.read("tracking"):
         raise ValueError("The mount is no longer tracking at the meridian flip")
     motion.ensure_not_cancelled(stop)

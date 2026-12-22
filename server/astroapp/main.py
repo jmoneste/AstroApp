@@ -24,6 +24,7 @@ async def lifespan(app: FastAPI):
     migrate()
     with acquisition.acquire_controller():
         catalog.openngc()
+        catalog.sharpless()
         backfill_verified_optics()
         worker = asyncio.create_task(acquisition.coordinator.run())
         hardware = asyncio.create_task(local_indi.run())

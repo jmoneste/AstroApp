@@ -1,7 +1,7 @@
 import {readPreference,writePreference} from './profile-preferences';
 import {NumberInput} from './number-input';
 import {useEffect,useState} from 'react';
-import {mountRequest} from './mount-plan';
+import {mountRequest,confirmUnpark} from './mount-plan';
 import {profileSite} from './profiles';
 import {equatorialAngle} from './coordinates';
 import {useRigDevices} from './rig-state';
@@ -73,6 +73,7 @@ export function CometImaging({api,server,canOperate,visible=true}:{api:Api;serve
     <button type="button" disabled={!canStart} onClick={()=>{
       if(!confirm(rig.guidingDisabled?'Slew, plate solve, center, and start imaging?':'Slew, plate solve, center, and start guided imaging?'))return;
       void run(async()=>{
+        if(!await confirmUnpark(api,mount))return;
         const sky=manual?{ra:equatorialAngle(ra,true),dec:equatorialAngle(dec,false),name:name.trim()||'Manual comet',designation:''}:
           await updatePosition();
         await api('/api/acquisition',json({server_id:server,camera:camera!.DeviceNumber,target:sky.name.slice(0,100),

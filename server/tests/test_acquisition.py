@@ -1192,7 +1192,7 @@ def test_support_trace_collects_events_and_stops(state_dir):
 ])
 def test_automatic_flat_adu_window(model, sensor, special):
     from astroapp.acquisition import flat_adu_window
-    expected = (24000, 20400, 27600) if special else tuple(65535 * fraction for fraction in (.5, .35, .65))
+    expected = (24000, 20400, 27600) if special else tuple(65535 * fraction for fraction in (.5, .40, .60))
     assert flat_adu_window(model, sensor, 65535) == pytest.approx(expected)
 
 
@@ -1625,3 +1625,73 @@ def test_meridian_queue_phases_and_completed_history(state_dir,monkeypatch):
             db.execute("INSERT INTO acquisition_meridian_flips VALUES('flip-test',1,1100)")
         acquisition.meridian_progress.pop("flip-test")
         assert current()=={"phase":"completed","completed_at":1100}
+
+
+def test_manual_plan_mismatch_is_rejected_before_queueing(state_dir,monkeypatch):
+    import astropy.units as u
+    from astropy.coordinates import SkyCoord
+    from astroapp import acquisition
+
+    async def identity(*args):
+        return "fixture"
+
+    class Mount:
+        def __init__(self,url,config):
+            self.config=config
+        async def preflight(self):
+            return None
+        async def belief(self):
+            return SkyCoord(16.8*u.deg,3.85*u.deg,frame="icrs")
+
+    monkeypatch.setattr(acquisition,"camera_identity",identity)
+    monkeypatch.setattr(acquisition.motion,"identity",identity)
+    monkeypatch.setattr(acquisition.motion,"Mount",Mount)
+    monkeypatch.setattr(acquisition.shutil,"which",lambda _: "/usr/bin/solve-field")
+    with TestClient(app) as client:
+        authenticate(client)
+        response=client.post("/api/acquisition",json={
+            "server_id":1,"camera":1,"target":"NGC1952","groups":[{"seconds":30}],
+            "mount":{"server_id":1,"number":2,"latitude":9.9346,"longitude":-84.0706,"elevation":1230},
+            "pointings":[{"ra":83.6332083,"dec":22.0144722}],"pre_tasks":{"center":False},
+            "meridian_flip":{}
+        })
+        assert response.status_code==409,response.text
+        assert "Plan pointing mismatch" in response.json()["detail"]
+        assert client.get("/api/acquisition").json()==[]
+
+
+def test_flat_wizard_checks_all_color_channels_and_reduces_exposure():
+    from astroapp.acquisition import flat_measurement, flat_adu_window, flat_exposure_factor
+    pixels = np.full((80,80), 33595, dtype=np.uint16)
+    pixels[::2,1::2] = pixels[1::2,::2] = 65535
+    pixels[1::2,1::2] = 50670
+    medians, clipped = flat_measurement(pixels,65535,"RGGB")
+    window = flat_adu_window("Poseidon-C",None,65535)
+    assert medians == {"R":33595,"G":65535,"B":50670}
+    assert clipped == 1
+    assert flat_exposure_factor(medians,clipped,*window) == pytest.approx(.5)
+    assert flat_exposure_factor({"R":48000,"G":50000,"B":52000},0,*window) < 1
+    assert flat_exposure_factor({"R":29500,"G":32000,"B":36500},0,*window) is None
+    assert flat_exposure_factor({"R":12853,"G":32675,"B":18911},0,*window) is None
+    assert flat_exposure_factor({"R":14953,"G":38515,"B":22300},0,*window) is None
+    assert flat_exposure_factor({"R":14000,"G":33000,"B":25000},0,*window) is None
+    assert flat_exposure_factor({"R":7443,"G":32776,"B":24906},0,*window) is None
+    assert flat_exposure_factor({"R":8243,"G":36065,"B":27352},0,*window) is None
+    with pytest.raises(ValueError,match="too little signal"):
+        flat_exposure_factor({"R":500,"G":33000,"B":25000},0,*window)
+
+
+def test_visibility_excludes_below_horizon_and_short_window(state_dir):
+    with TestClient(app) as client:
+        authenticate(client)
+        with connection() as db:
+            db.execute("INSERT INTO celestial_catalogs VALUES(4242,'fixture','fixture')")
+            db.executemany("""INSERT INTO celestial_objects(catalog_id,name,aliases,ra,dec,object_type)
+                              VALUES(4242,?,'visibility fixture',0,?,'Star')""",
+                           [("North",89),("South",-89)])
+        params = {"start":"2026-12-08T04:00:00Z","at":"2026-12-08T04:30:00Z",
+                  "latitude":45,"longitude":-84,"name":"visibility fixture","min_altitude":20,"minimum_hours":4}
+        result=client.post("/api/astronomy/visible-targets",json=params)
+        assert result.status_code==200
+        assert [target["name"] for target in result.json()["targets"]]==["North"]
+        assert client.get("/api/catalog/objects?q=Sh2-155").json()[0]["name"]=="Sh2-155"

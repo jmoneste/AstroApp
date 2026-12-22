@@ -33,6 +33,7 @@ export function mountRequest(values:MountValues) {
     telescope_id:loadRig().telescope??null,optical_multiplier:loadRig().opticalMultiplier??1,
     minimum_altitude:profileSite()?.minimum_altitude??null,
     solve_filterwheel:Number(loadRig().slots.efw)||null,
+    solve_filter_slot:loadRig().centering?.solve_slot??null,
     solve_filters:Object.fromEntries(Object.entries(loadRig().centering?.filters??{}).map(([slot,item])=>[slot,{
       exposure:item.exposure===''||item.exposure==null?null:Number(item.exposure),
       narrowband:item.narrowband===true,
@@ -47,4 +48,13 @@ export function MountPointing({values,update}:{values:{probe:string;tolerance:st
     <label>Centering tolerance (arcseconds)<NumberInput step="any" min="1" max="1800" required value={values.tolerance}
       onChange={e=>update({tolerance:e.target.value})}/></label>
   </>;
+}
+
+export async function confirmUnpark(api:<T>(path:string,init?:RequestInit)=>Promise<T>, mount:{server:string;number:string}){
+  const path=`/api/servers/${mount.server}/devices/telescope/${mount.number}`;
+  const state=await api<{readings:{atpark?:{value:boolean}}}>(path);
+  if(state.readings.atpark?.value!==true)return true;
+  if(!confirm('The mount is parked. Unpark it and continue?'))return false;
+  await api(path+'/state',{method:'PUT',body:JSON.stringify({action:'unpark'})});
+  return true;
 }

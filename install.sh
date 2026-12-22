@@ -82,7 +82,31 @@ if [[ "${ASTROAPP_INSTALL_LOCAL_DRIVERS:-1}" == 1 ]]; then
     bash ./install-drivers.sh --prepare
 fi
 
-stage=$(mktemp -d /opt/astroapp/releases/release.XXXXXXXX)
+release_root=/opt/astroapp/releases
+stage=$(mktemp -d "$release_root/release.XXXXXXXX")
+cleanup_releases() {
+    local active candidate kept=0
+    active=$(readlink -f /opt/astroapp/current || true)
+    # Never remove the active release. Keep the newest other successful release.
+    while IFS= read -r candidate; do
+        [[ "$candidate" == "$active" ]] && continue
+        if [[ "$candidate" != "$stage" && -f "$candidate/.release-ok" && "$kept" == 0 ]]; then
+            kept=1
+            continue
+        fi
+        rm -rf -- "$candidate"
+    done < <(find "$release_root" -mindepth 1 -maxdepth 1 -type d -name 'release.*' -printf '%T@ %p\n' | sort -nr | cut -d' ' -f2-)
+}
+on_install_exit() {
+    local result=$?
+    trap - EXIT
+    # Failed staging must never delete the live symlink target.
+    if [[ $(readlink -f /opt/astroapp/current || true) != "$stage" ]]; then
+        cleanup_releases
+    fi
+    exit "$result"
+}
+trap on_install_exit EXIT
 chmod 0755 "$stage"
 install -d "$stage/frontend"
 rsync -a --exclude __pycache__ server migrations packaging catalogs "$stage/"
@@ -150,6 +174,9 @@ for path in Path("/etc/nginx/sites-available").glob("astroapp*"):
 PYNGINX
 nginx -t
 previous=$(readlink /opt/astroapp/current || true)
+if [[ -n "$previous" && -d "$previous" && "$previous" == "$release_root"/release.* ]]; then
+    touch "$previous/.release-ok"
+fi
 ln -sfn "$stage" /opt/astroapp/.next
 mv -Tf /opt/astroapp/.next /opt/astroapp/current
 systemctl daemon-reload
@@ -159,16 +186,21 @@ if [[ -f /etc/systemd/system/astroapp-phd2.service ]] && systemctl is-active --q
     legacy_guiding_active=1
     systemctl stop astroapp-phd2
 fi
-if ! systemctl restart astroapp || ! curl --retry 12 --retry-all-errors --retry-delay 1 -fsS http://127.0.0.1:8000/api/status; then
+if ! systemctl restart astroapp || ! curl --retry 60 --retry-max-time 60 --connect-timeout 2 --max-time 3 --retry-all-errors --retry-delay 1 -fsS http://127.0.0.1:8000/api/status; then
     if [[ -n "$previous" ]]; then
         ln -sfn "$previous" /opt/astroapp/.next
         mv -Tf /opt/astroapp/.next /opt/astroapp/current
         systemctl restart astroapp
+    else
+        systemctl stop astroapp || true
+        unlink /opt/astroapp/current
     fi
     if (( legacy_guiding_active )); then systemctl start astroapp-phd2; fi
     echo "AstroApp health check failed. Inspect journalctl -u astroapp." >&2
     exit 1
 fi
+touch "$stage/.release-ok"
+cleanup_releases
 if [[ -f /etc/systemd/system/astroapp-phd2.service ]]; then
     systemctl disable astroapp-phd2
 fi

@@ -115,6 +115,7 @@ export function AccessoryControls({api,path,reading,onChanged,position}:{
       disabled={pending||current===null||current<0} save={async (names,offsets)=>{
         await api(path+'/filter-names',{method:'PUT',body:JSON.stringify({names,offsets})});
         await onChanged?.();
+        window.dispatchEvent(new Event("astro-filter-names-changed"));
       }}/>}
   </>;
 }

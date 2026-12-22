@@ -187,3 +187,27 @@ $$SOE
  2026-Dec-13 00:01,N,m,10.2,10,10,10,
 $$EOE"""
     assert parse_ephemeris(sample).name == "29P/Schwassmann-Wachmann 1"
+
+
+def test_narrowband_source_extraction_rejects_isolated_hot_pixels(tmp_path):
+    from astropy.io import fits
+    from astroapp.astronomy import narrowband_source_list
+
+    rng = np.random.default_rng(17)
+    image = rng.normal(400, 20, (256, 256))
+    image[::2, 1::2] += 35
+    image[1::2, ::2] += 35
+    yy, xx = np.mgrid[:256, :256]
+    stars = [(x,y) for y in (40, 100, 170) for x in (45, 115, 190)]
+    for x, y in stars:
+        image += 300*np.exp(-((xx-x)**2 + (yy-y)**2)/8)
+    image[220, 220] = 60000
+    source, destination = tmp_path/"input.fits", tmp_path/"stars.xyls"
+    fits.writeto(source, image.astype(np.float32), fits.Header({"BAYERPAT":"RGGB"}))
+    width, height, count = narrowband_source_list(source, destination)
+    assert (width,height) == (256,256)
+    assert count >= len(stars)
+    points = fits.getdata(destination)
+    for x, y in stars:
+        assert np.min(np.hypot(points["X"]-x-1, points["Y"]-y-1)) < 1
+    assert np.min(np.hypot(points["X"]-221, points["Y"]-221)) > 5

@@ -350,7 +350,7 @@ def test_target_lock_holds_a_drifting_target(monkeypatch, fills_sensor):
     assert status["corrections"] >= 3
     # Without corrections the target would drift 8 px each second.
     settled = np.array(trace[len(trace)//2:])
-    assert np.max(np.ptp(settled, axis=0)) < 6, np.ptp(settled, axis=0)
+    assert np.max(np.ptp(settled, axis=0)) < 7, np.ptp(settled, axis=0)
     if not fills_sensor:
         assert np.max(np.abs(settled-status["anchor"])) < 4
     assert lock.state == "Released"

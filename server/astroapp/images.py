@@ -109,11 +109,18 @@ def preview_white_balance(rgb, max_adu=None):
 
 
 def jpeg_preview(pixels: np.ndarray, max_width=1920, max_height=1080, quality=85, bayer=None, max_adu=None,
-                 white_balance=False):
+                 white_balance=False, flat=False):
     if max_width <= 0 or max_height <= 0 or not 1 <= quality <= 95:
         raise ValueError("Invalid JPEG settings")
     if max_adu is None and np.issubdtype(pixels.dtype, np.unsignedinteger):
         max_adu = np.iinfo(pixels.dtype).max
+    if flat and bayer and pixels.ndim == 2 and min(pixels.shape) >= 4:
+        # Normalize the four CFA planes independently for inspection of dust,
+        # vignetting and gradients, without modifying the saved scientific data.
+        height, width = (n//2*2 for n in pixels.shape)
+        planes = [pixels[y:height:2, x:width:2].astype(np.float32) for y in range(2) for x in range(2)]
+        pixels = np.mean([plane/max(1,float(np.median(plane))) for plane in planes], axis=0)
+        bayer, max_adu = None, None
     if bayer and pixels.ndim == 2 and min(pixels.shape) >= 4:
         # Retain the CFA phase while bounding the memory needed by interpolation.
         ratio = max(pixels.shape[1]/max_width, pixels.shape[0]/max_height)
@@ -131,10 +138,10 @@ def jpeg_preview(pixels: np.ndarray, max_width=1920, max_height=1080, quality=85
     low, high = np.percentile(finite, [0.5, 99.5])
     # A narrow percentile range in a covered exposure represents read noise,
     # so bound the gain of the display stretch using the camera's ADU range.
-    minimum_span = max(1, .04 * max_adu) if max_adu is not None and np.isfinite(max_adu) else 1
+    minimum_span = max(.02, .02*abs(float(np.median(finite)))) if flat else max(1, .04 * max_adu) if max_adu is not None and np.isfinite(max_adu) else 1
     high = max(high, low + minimum_span)
     out = np.clip((np.nan_to_num(data, nan=low) - low) / (high - low), 0, 1)
-    out = (np.arcsinh(10*out) * (255/np.arcsinh(10))).astype(np.uint8)
+    out = (255*out if flat else np.arcsinh(10*out) * (255/np.arcsinh(10))).astype(np.uint8)
     image = Image.fromarray(out)
     image.thumbnail((max_width, max_height), Image.Resampling.LANCZOS)
     buffer = io.BytesIO(); image.save(buffer, format="JPEG", quality=quality)

@@ -3,7 +3,7 @@ export const deviceMenus={main:'Main camera',mount:'Mount',eaf:'EAF',caa:'CAA',e
 export type DeviceMenu=keyof typeof deviceMenus;
 for(const [key,name] of Object.entries(deviceMenus))names['device-'+key]=name;
 const deviceTabs=Object.keys(deviceMenus).map(key=>'device-'+key);
-const imaging=['Imaging','Focus','Target Visibility','Framing and Mosaic','Session Planner','GoTo','Comet Imaging','AutoRun','Guiding','Calibration Frames'];
+const imaging=['Imaging','Focus','Target Visibility','Framing and Mosaic','Session Planner','Comet Imaging','AutoRun','Guiding','Calibration Frames'];
 const tools=['Polar Alignment','EAF Backlash Calculator','Offset','Plate Solving','Sampling','Guidescope','Exposure','Clear Outside'];
 const sections=['Dashboard','Devices','Equipment Database','Settings','System Diagnostics','Help'];
 export function Navigation({tab,select}:{tab:string;select:(name:string)=>void}) {
@@ -25,7 +25,7 @@ export function Navigation({tab,select}:{tab:string;select:(name:string)=>void})
       {button('Video Capture')}{button('Image Gallery')}
       <details className="menu-group" open={tools.includes(tab)}><summary>Tools</summary>{tools.map(name=>button(name))}</details>
       {sections.slice(2).map(name=>button(name))}
-      <div className="tablet-shortcuts">{['Imaging','GoTo','Image Gallery'].map(name=>button(name,true))}</div>
+      <div className="tablet-shortcuts">{['Imaging','AutoRun','Image Gallery'].map(name=>button(name,true))}</div>
     </nav>
   </>;
 }

@@ -1,9 +1,8 @@
 import {readPreference,writePreference} from './profile-preferences';
-import {solarTargets} from './video-capture';
 import {NumberInput} from './number-input';
 import {SkyThumbnail} from './sky-thumbnail';
 import {useEffect,useRef,useState} from 'react';
-import {mountRequest} from './mount-plan';
+import {mountRequest,confirmUnpark} from './mount-plan';
 import {useRigDevices} from './rig-state';
 
 type Api=<T>(path:string,init?:RequestInit)=>Promise<T>;
@@ -11,7 +10,7 @@ type ObjectMatch={name:string;ra:number;dec:number;object_type:string};
 type MotionControls={can_go_home:boolean;slew_rates:{id:string;label:string;selected:boolean}[];directions:string[];tracking_modes:string[];tracking_mode:string|null;guide_rates:number[];guide_rate:number|null};
 type Readings=Record<string,{value:unknown;error:string|null}>;
 
-export function GoTo({api,servers,canOperate,visible=true,onSolarSystem}: {api:Api;servers:{id:number;name:string}[];canOperate:boolean;visible?:boolean;onSolarSystem:(target:string)=>void}) {
+export function GoTo({api,servers,canOperate,visible=true,onTarget}: {api:Api;servers:{id:number;name:string}[];canOperate:boolean;visible?:boolean;onTarget?:(target:string)=>void}) {
   const {mount,ready}=useRigDevices(api,servers[0]?.id,visible);
   const [saved]=useState(()=>readPreference('astroapp.goto.settings',{target:{ra:'',dec:''},query:''}));
   const [target,setTarget]=useState(saved.target);
@@ -48,11 +47,8 @@ export function GoTo({api,servers,canOperate,visible=true,onSolarSystem}: {api:A
   const parked=state?.atpark?.value===true;
   const moving=state?.slewing?.value===true;
   const controls=state?.motioncontrols?.value as MotionControls|undefined;
-  return <div className="two">
+  return <div className="goto-layout">
     <section className="panel"><h2>Choose a target</h2>
-      <label>Solar system target<select value="" onChange={event=>{if(event.target.value)onSolarSystem(event.target.value)}}>
-        <option value="">Select a target for video GoTo</option>{solarTargets.map(body=><option key={body}>{body}</option>)}
-      </select></label>
       <form onSubmit={event=>{
         event.preventDefault();
         void act(async()=>setMatches(await api<ObjectMatch[]>('/api/catalog/objects?q='+encodeURIComponent(query.trim()))));
@@ -61,7 +57,7 @@ export function GoTo({api,servers,canOperate,visible=true,onSolarSystem}: {api:A
         <button className="secondary" disabled={busy}>Find target</button>
       </form>
       {matches.map(item=><button className="secondary" key={item.name} onClick={()=>{
-        setTarget({ra:String(item.ra),dec:String(item.dec)});setQuery(item.name);setMatches([]);
+        setTarget({ra:String(item.ra),dec:String(item.dec)});setQuery(item.name);onTarget?.(item.name);setMatches([]);
       }}>{item.name} · {item.object_type}</button>)}
       {target.ra!==''&&target.dec!==''&&+target.ra>=0&&+target.ra<360&&Math.abs(+target.dec)<=90&&
         <>
@@ -72,6 +68,8 @@ export function GoTo({api,servers,canOperate,visible=true,onSolarSystem}: {api:A
       <form onSubmit={event=>{
         event.preventDefault();
         void act(async()=>{
+          if(!await confirmUnpark(api,mount))return;
+          onTarget?.(query);
           const result=await api<{ra_hours:number;dec_degrees:number}>('/api/acquisition/mount/goto',{method:'PUT',
             body:JSON.stringify({target:{ra:+target.ra,dec:+target.dec},mount:mountRequest(mount)})});
           setMessage(`GoTo finished at RA ${result.ra_hours.toFixed(4)} h, Dec ${result.dec_degrees.toFixed(4)}°.`);
@@ -79,28 +77,29 @@ export function GoTo({api,servers,canOperate,visible=true,onSolarSystem}: {api:A
       }}>
         <label>RA (ICRS degrees)<NumberInput required min="0" max="359.999999" step="any" value={target.ra} onChange={e=>setTarget({...target,ra:e.target.value})}/></label>
         <label>Declination (ICRS degrees)<NumberInput required min="-90" max="90" step="any" value={target.dec} onChange={e=>setTarget({...target,dec:e.target.value})}/></label>
-        <button disabled={busy||!connected||parked||moving||!canOperate}>GoTo target</button>
+        <button disabled={busy||!connected||moving||!canOperate}>GoTo target</button>
       </form>
       {error&&<p className="error-box" role="alert">{error}</p>}
       {message&&<p role="status">{message}</p>}
     </section>
     <section className="panel"><h2>Telescope controls</h2>
       <p>{connected?'Mount connected':'Connect and assign the mount in Profile management.'}</p>
-      {connected&&state&&Object.entries(state).filter(([key])=>!['connected','motioncontrols'].includes(key)).map(([key,reading])=>
+      {connected&&state&&Object.entries(state).filter(([key])=>!['connected','motioncontrols','interfaceversion','canpark','atpark'].includes(key)).map(([key,reading])=>
         <div className="result" key={key}><span>{key==='rightascension'?'RA (hours)':key==='declination'?'Declination (°)':key}</span>
           <b>{reading.error?'Unavailable':String(reading.value)}</b></div>)}
       {canOperate&&<div className="row">
         <button className="secondary" disabled={!connected||busy||moving||parked} onClick={()=>command(state?.tracking?.value===true?'tracking-off':'tracking-on')}>
           {state?.tracking?.value===true?'Stop tracking':'Start tracking'}</button>
         {state?.canpark?.value===true&&<button className="secondary" disabled={!connected||busy||moving} onClick={()=>command(parked?'unpark':'park')}>{parked?'Unpark':'Park'}</button>}
-        <button className="secondary" disabled={!connected||busy||moving||parked||!controls?.can_go_home}
+        <button className="secondary" disabled={!connected||busy||moving||!controls?.can_go_home}
           onClick={()=>void act(async()=>{
+            if(!await confirmUnpark(api,mount))return;
             await api('/api/acquisition/mount/home/'+mount.server+'/'+mount.number,{method:'PUT'});
             setMessage('Mount reached home.');
           })}>GoTo Home</button>
         <button className="danger" disabled={!connected&&!busy} onClick={()=>void api('/api/acquisition/mount/abort',{method:'POST'}).then(()=>setMessage('Abort requested.')).catch(e=>setError(e.message))}>Stop mount motion</button>
       </div>}
-      <p className="muted">GoTo uses sky coordinates. Use Mount controls in the lower-right corner for manual motion.</p>
+      <p className="muted">GoTo uses sky coordinates. Use Mount controls in the lower-left corner for manual motion.</p>
     </section>
   </div>;
 }

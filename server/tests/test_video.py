@@ -498,3 +498,88 @@ def test_video_goto_works_with_offline_aged_iers_predictions(monkeypatch, body):
     direction, _ = video.topocentric(body, location, stamp)
     result = direction.transform_to(AltAz(obstime=stamp, location=location))
     assert np.isfinite([result.alt.deg, result.az.deg]).all()
+
+
+def test_tracking_roi_tries_smaller_live_window_after_failed_readout(monkeypatch):
+    controller = object.__new__(video.CameraROIController)
+    controller.width, controller.height = 6256, 4176
+    controller.sensor = video.ROI(x=0,y=0,width=6256,height=4176)
+    controller.name = "test camera"
+    windows = []
+    async def start(settings, *, tracking_window=None):
+        windows.append(tracking_window)
+        controller.window = tracking_window
+        return settings.roi
+    async def stop():
+        pass
+    async def frame(depth,timeout):
+        if len(windows)==1:
+            raise ValueError("No video frames arrived from the camera")
+        return np.zeros((controller.window.height,controller.window.width),dtype=np.uint16),1
+    monkeypatch.setattr(controller,"alignment",lambda:[2,2,8,2])
+    monkeypatch.setattr(controller,"start",start)
+    monkeypatch.setattr(controller,"stop",stop)
+    monkeypatch.setattr(controller,"frame",frame)
+    settings=video.RecordingRequest(server=1,camera=1,mode="planetary",target="jupiter",method="planet",
+                                    exposure_ms=10,roi={"x":2000,"y":1600,"width":640,"height":480},track_roi=True)
+    roi,(pixels,_) = asyncio.run(controller.first_frame(settings,allow_snapshot=False))
+    assert roi==settings.roi
+    assert len(windows)==2 and windows[1].width>roi.width
+    assert pixels.shape == (windows[1].height,windows[1].width)
+
+
+def test_video_sequence_records_two_independent_files(monkeypatch,tmp_path):
+    from contextlib import asynccontextmanager
+    import time
+    @asynccontextmanager
+    async def reserve(*args):
+        yield
+    class Camera:
+        name="Mock camera"
+        bayer=None
+        snapshotting=False
+        preview_note=""
+        dropped=0
+        window=video.ROI(x=0,y=0,width=32,height=24)
+        async def first_frame(self,settings,allow_snapshot):
+            return self.window,await self.frame(16)
+        async def frame(self,depth):
+            await asyncio.sleep(.08)
+            return np.full((24,32),1000,dtype=np.uint16),time.time_ns()
+        def max_rate(self):
+            return 12
+        async def stop(self):
+            pass
+    paths=[]
+    def path(body,stack):
+        result=tmp_path/f"video-{len(paths)}.ser"
+        paths.append(result)
+        return result,tmp_path,result.name
+    monkeypatch.setattr(video,"reserve_camera",reserve)
+    monkeypatch.setattr(video,"CameraROIController",lambda *_:Camera())
+    monkeypatch.setattr(video,"record_path",path)
+    monkeypatch.setattr(video,"storage_space",lambda *_:None)
+    monkeypatch.setattr(video,"preview_white_balance_enabled",lambda *_:False)
+    monkeypatch.setattr(acquisition,"server_url",lambda *_:"test")
+    monkeypatch.setattr(acquisition,"check_storage_mount",lambda:None)
+    monkeypatch.setattr(video,"run",video.VideoRun())
+    async def exercise():
+        settings=video.RecordingRequest(server=1,camera=1,mode="planetary",target="jupiter",method="planet",
+                                        exposure_ms=10,seconds=1,count=2,interval_seconds=.4)
+        await video.begin_capture("record",settings)
+        async with asyncio.timeout(5):
+            while video.run.state!="Waiting between videos":
+                await asyncio.sleep(.02)
+            assert video.run.completed_videos==1
+            assert video.run.pause_until is not None
+            assert paths[0].is_file() and len(paths)==1
+            assert video.run.pause_until-time.time() > .25
+            deadline=video.run.pause_until
+            while time.time()<deadline-.04:
+                assert len(paths)==1
+                await asyncio.sleep(.02)
+        await asyncio.wait_for(video.run.task,5)
+        assert video.run.state=="Completed"
+        assert video.run.completed_videos==2
+        assert len(paths)==2 and all(p.is_file() for p in paths)
+    asyncio.run(exercise())

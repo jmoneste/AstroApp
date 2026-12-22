@@ -10,7 +10,7 @@ import {activeRigSlot,type Rig} from './rig';
 type Api=<T>(path:string,init?:RequestInit)=>Promise<T>;
 type Site={latitude:number;longitude:number;elevation:number};
 export type Profile={preferences?:Record<string,string>;id:number;name:string;side:boolean;camera_count?:number;labels?:Record<string,string>;slots:Record<string,number>;
-  location:Site;minimum_altitude:number;telescope_id?:number|null;optical_multiplier?:number;optical_accessory_id?:number|null;guide_scope_id?:number|null;guiding_disabled?:boolean;guiding_profile_id?:number|null;centering?:{probe:number;tolerance:number;filters?:FilterCentering};
+  location:Site;minimum_altitude:number;telescope_id?:number|null;optical_multiplier?:number;optical_accessory_id?:number|null;guide_scope_id?:number|null;guiding_disabled?:boolean;guiding_profile_id?:number|null;centering?:{probe:number;tolerance:number;filters?:FilterCentering;solve_slot?:number|null};
   device_settings?:Rig['deviceSettings'];planner?:Rig['planner'];guide_rate?:number};
 
 export function profileSite(){
@@ -26,7 +26,7 @@ export function profileFields(){
 export function profileRig(profile:Profile):Rig {
   return {side:profile.side,cameraCount:profile.camera_count??3,labels:profile.labels,slots:Object.fromEntries(Object.entries(profile.slots).map(([key,id])=>[key,String(id)])),
     planner:profile.planner,guideRate:profile.guide_rate??.5,telescope:profile.telescope_id??null,opticalMultiplier:profile.optical_multiplier??1,opticalAccessory:profile.optical_accessory_id,guideScope:profile.guide_scope_id??null,guidingDisabled:profile.guiding_disabled===true,guidingProfile:profile.guiding_profile_id??null,deviceSettings:profile.device_settings,
-    centering:profile.centering?{probe:String(profile.centering.probe),tolerance:String(profile.centering.tolerance),filters:profile.centering.filters}:undefined};
+    centering:profile.centering?{probe:String(profile.centering.probe),tolerance:String(profile.centering.tolerance),filters:profile.centering.filters,solve_slot:profile.centering.solve_slot}:undefined};
 }
 
 export function cacheProfile(profile:Profile|null,migrate=false){
@@ -61,7 +61,7 @@ export function deviceProfilePayload(rig:Rig){
   return {side:rig.side,camera_count:rig.cameraCount??3,labels:rig.labels||{},slots:Object.fromEntries(Object.entries(rig.slots)
     .filter(([key,id])=>id&&activeRigSlot(rig,key)).map(([key,id])=>[key,+id])),
     telescope_id:rig.telescope??null,optical_multiplier:rig.opticalMultiplier??1,optical_accessory_id:rig.opticalAccessory??null,guide_scope_id:rig.guidingDisabled?null:rig.guideScope??null,guiding_disabled:rig.guidingDisabled===true,guiding_profile_id:rig.guidingProfile??null,
-    centering:{probe:+centering.probe,tolerance:+centering.tolerance,
+    centering:{probe:+centering.probe,tolerance:+centering.tolerance,solve_slot:rig.centering?.solve_slot??null,
       filters:Object.fromEntries(Object.entries(rig.centering?.filters??{}).map(([slot,item])=>[slot,{
         exposure:item.exposure===''||item.exposure==null?null:Number(item.exposure),
         narrowband:item.narrowband===true,

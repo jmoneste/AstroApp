@@ -309,3 +309,45 @@ def test_onstep_reverses_dec_after_flip(monkeypatch, tmp_path):
     monkeypatch.setattr(guider, "mount_is_onstep", lambda: True)
     flipped = guider.flip(np.array([[5., 1.], [-1., 5.]]))
     assert flipped == pytest.approx(np.array([[-5., -1.], [1., -5.]]))
+
+
+def test_bright_primary_outlier_cannot_move_the_multistar_lock():
+    stars=[{"x":50.+30*i,"y":50.+17*i,"snr":10000. if i==0 else 100.,"hfd":3.}
+           for i in range(9)]
+    lock=GuideStarSet(stars)
+    moved=[{**star,"x":star["x"]+(6 if i==0 else .25),
+            "y":star["y"]+(5 if i==0 else -.2)} for i,star in enumerate(stars)]
+    for _ in range(2):
+        shift,_=lock.update(moved,np.zeros(2),15)
+        assert shift==pytest.approx([.25,-.2],abs=.01)
+        assert lock.last_used==8
+    assert lock.promotions==1
+
+
+def test_bidirectional_ra_calibration_cancels_tracking_drift(monkeypatch):
+    guide=guiding.Guider()
+    guide.profile=guiding.GuideProfile(name="EQ6-R",camera=25,mount=2,focal_length=400,
+        exposure=1,assume_dec_orthogonal=True)
+    guide.scale=3.02
+    guide.context={"rate":.5,"declination":0}
+    guide.calibration_status={"ra_ms":850,"dec_ms":850,"guide_rate":.5,"saved":False}
+    guide.frame=np.zeros((200,220),dtype=np.uint16)
+    guide.mode="Calibrating"
+    origins=np.array([[110.,100.],[55.,70.],[170.,130.]])
+    position=np.zeros(2)
+    calls=0
+    async def pulse(axis,seconds):
+        position[axis]+=2.5*seconds
+        return round(seconds*1000)
+    async def measure():
+        nonlocal calls
+        calls+=1
+        drift=np.array([-.425*calls,0.])
+        return [{"x":float(x),"y":float(y),"snr":100.,"hfd":3.}
+                for x,y in origins+position+drift]
+    monkeypatch.setattr(guide,"pulse",pulse)
+    monkeypatch.setattr(guide,"store_matrix",lambda matrix:setattr(guide,"matrix",matrix))
+    asyncio.run(guide.calibrate(measure))
+    assert guide.calibration_status["saved"]
+    assert guide.matrix[0,0]==pytest.approx(2.5,rel=.07)
+    assert guide.calibration_status["rate_ratio"]==pytest.approx(1,abs=.08)

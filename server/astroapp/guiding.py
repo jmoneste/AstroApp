@@ -744,29 +744,53 @@ class Guider:
                 self.calibration_trace.append({"axis": axis, "stage": stage, "step": steps, "x": float(position[0]),
                                                "y": float(position[1]), "pulse_ms": round(sent*1000)})
             samples.append((seconds, await locate(f"{label} calibration")))
-            # Same procedure as PHD2, but the rate is a least-squares fit over
-            # every step instead of two endpoints, which averages out seeing.
+            return fit_rate(samples), steps, seconds
+
+        def fit_rate(samples):
             times = np.array([item[0] for item in samples])
             positions = np.array([item[1] for item in samples])
             centered = times-times.mean()
-            rate = centered@(positions-positions.mean(axis=0))/(centered@centered)
-            return rate, steps, seconds
+            return centered@(positions-positions.mean(axis=0))/(centered@centered)
 
-        async def go_back(axis, sign, seconds):
+        async def go_back(axis, sign, seconds, measure_return=False):
             remaining = seconds
+            samples = [(0.,self.last.copy())]
+            elapsed = 0.
             while remaining > 1e-3:
                 if self.stop.is_set():
                     raise acquisition.Cancelled("Calibration stopped")
                 chunk = min(step, remaining)
-                await self.pulse(axis, sign*chunk)
-                remaining -= chunk
+                sent = abs(await self.pulse(axis, sign*chunk))/1000
+                if sent <= 0:
+                    raise ValueError("Mount did not confirm a calibration return pulse")
+                remaining -= sent
+                elapsed += sent
+                if measure_return:
+                    try:
+                        position = await locate("RA east return")
+                    except ValueError:
+                        warnings.append("RA return star lost; using the measured West calibration")
+                        measure_return = False
+                        samples = []
+                    else:
+                        samples.append((elapsed,position))
+                        self.calibration_trace.append({"axis":axis,"stage":"east","step":len(samples)-1,
+                                                       "x":float(position[0]),"y":float(position[1]),"pulse_ms":round(sent*1000)})
+            return fit_rate(samples) if measure_return and len(samples)>=4 else None
 
-        # RA: West until the calibration distance, then East back.
+        # Measure West and East at the same cadence. Their signed average
+        # separates guide response from the underlying RA tracking drift.
         start = await steady("RA calibration")
-        ra_vector, ra_steps, ra_seconds = await travel(0, 1, "RA", start, "west")
-        await go_back(0, -1, ra_seconds)
-        # The star is expected back near the start; predict it there.
-        self.last = start.copy()
+        ra_west, ra_steps, ra_seconds = await travel(0, 1, "RA", start, "west")
+        ra_east = await go_back(0, -1, ra_seconds, measure_return=True)
+        ra_vector = ra_west
+        if ra_east is not None and np.dot(ra_west,ra_east)<0 and np.linalg.norm(ra_east)>.25*np.linalg.norm(ra_west):
+            ra_vector = (ra_west-ra_east)/2
+            self.log_event("calibration_ra_rates",f"West {np.linalg.norm(ra_west)*self.scale:.2f}, East {np.linalg.norm(ra_east)*self.scale:.2f}, drift-compensated RA {np.linalg.norm(ra_vector)*self.scale:.2f} arcsec/s")
+        elif ra_east is not None:
+            warnings.append("RA east return did not measure reliable opposite motion; using West calibration")
+        else:
+            self.last = start.copy()
         ra_unit = ra_vector/np.linalg.norm(ra_vector)
         normal = np.array([-ra_unit[1], ra_unit[0]])
 
@@ -827,9 +851,9 @@ class Guider:
         if orthogonality > 40:
             raise ValueError(f"Calibration axes are {orthogonality:.0f}° from perpendicular, which is not usable. "
                              "Recalibrate with a steadier star or enable 'Assume Dec orthogonal to RA'")
+        ratio = float(lengths[0]/lengths[1])
+        expected_ratio = float(np.cos(np.radians(declination))) if declination is not None else None
         if declination is not None and abs(declination) < 60:
-            expected_ratio = np.cos(np.radians(declination))
-            ratio = lengths[0]/lengths[1]
             if abs(ratio-expected_ratio) > .2:
                 warnings.append(f"RA/Dec rate ratio {ratio:.2f} differs from the expected {expected_ratio:.2f} "
                                 "at this declination. Check the guide rates and Dec backlash")
@@ -838,6 +862,7 @@ class Guider:
             "ra_angle": round(float(np.degrees(np.arctan2(ra_vector[1], ra_vector[0]))), 1),
             "dec_angle": round(float(np.degrees(np.arctan2(dec_vector[1], dec_vector[0]))), 1),
             "orthogonality_error": round(float(orthogonality), 1), "backlash_ms": self.measured_backlash,
+            "rate_ratio":ratio,"expected_rate_ratio":expected_ratio,
             "warnings": warnings, "saved": False}
         for warning in warnings:
             self.log_event("calibration_advisory", warning)
@@ -934,6 +959,8 @@ async def profile_calibration_step(profile, *, scale=None):
     ra, dec = (rates.get(axis) or control.get("guide_rate") for axis in ("ra", "dec"))
     if not ra and not dec:
         raise ValueError("The mount has not reported its pulse-guide rate")
+    if ra and dec and abs(ra-dec) > .001:
+        raise ValueError(f"Mount guide rates differ (RA {ra:g}×, DEC {dec:g}×). Set the same guide rate for both axes before calibration.")
     rate = max(value for value in (ra, dec) if value)
     if scale is None:
         guide = acquisition.Camera(local_indi.URL, profile.camera)

@@ -22,13 +22,11 @@ jobs:
     steps:
       - name: Select release source
         id: source
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         shell: bash
         run: |
-          if [[ -n "${{ github.event.release.tag_name || '' }}" ]]; then
-            echo "ref=${{ github.event.release.tag_name }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "ref=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
+          echo "ref=${RELEASE_TAG:-$GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           ref: ${{ steps.source.outputs.ref }}

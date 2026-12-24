@@ -51,7 +51,10 @@ for item in install.sh install-drivers.sh install-narrow-indexes.sh configure-st
     install -m 0755 "$repo_root/$item" "$root/usr/share/astroapp/$item"
 done
 install -m 0644 "$repo_root/README.md" "$repo_root/INSTALLATION.md" "$repo_root/DEVICE_SUPPORT.md" \
-    "$repo_root/RELEASE_NOTES_RC1.md" "$root/usr/share/astroapp/"
+    "$root/usr/share/astroapp/"
+for notes in "$repo_root"/RELEASE_NOTES*.md; do
+    [[ -f "$notes" ]] && install -m 0644 "$notes" "$root/usr/share/astroapp/"
+done
 
 cat > "$root/DEBIAN/control" <<EOF
 Package: astroapp

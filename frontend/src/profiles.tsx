@@ -117,7 +117,7 @@ export function Profiles({api,rig,apply,canOperate,onConnected}:{api:Api;rig:Rig
     const disconnected=result.disconnected??{};
     const errors=Object.entries(result.errors).filter(([slot])=>!(slot in disconnected)).map(([slot,msg])=>`${slotNames[slot]??slot}: ${msg}`);
     if(errors.length)setError(errors.join(' · '));
-    else setStatus(discoverAll?`${result.verified} devices connected and verified.`:'Profile loaded.');
+    else setStatus(discoverAll?`${result.verified} devices connected and verified. Assign any remaining devices in their menus, then save to the profile.`:'Profile loaded.');
   }
   async function run(work:()=>Promise<void>){
     setBusy(true);setStatus('');setError('');
@@ -142,7 +142,7 @@ export function Profiles({api,rig,apply,canOperate,onConnected}:{api:Api;rig:Rig
       void run(async()=>{await remember(profile);await connect(profileRig(profile),false,profile.id)});
     }}><option value="" disabled>Select profile</option>{profiles.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
     <div className="row">
-      <button className="secondary" disabled={busy||!canOperate} onClick={()=>void run(()=>current?connect({...profileRig(current),guidingDisabled:rig.guidingDisabled},false,current.id):connect(rig,true))}>Connect All</button>
+      <button className="secondary" disabled={busy||!canOperate} onClick={()=>void run(()=>current?connect({...profileRig(current),guidingDisabled:rig.guidingDisabled},Object.keys(current.slots).length===0,current.id):connect(rig,true))}>Connect All</button>
       <button className="secondary" disabled={busy||!canOperate} onClick={()=>void run(disconnect)}>Disconnect All</button>
       <button className="secondary" disabled={busy||!canOperate||!current} onClick={()=>{
         if(!current)return;

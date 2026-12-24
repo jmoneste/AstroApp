@@ -13,7 +13,7 @@ type Profile=DitherSettings&{id?:number;calibration_saved?:boolean;calibration_c
   ra_hysteresis?:number;resist_fast_switch?:boolean;search_radius?:number;auto_exposure:boolean;min_exposure:number;max_exposure:number;snr_target:number;
   ra_algorithm:string;dec_algorithm:string;dec_mode:string;calibration_ms:number;calibration_dec_ms?:number;calibration_steps:number;dec_backlash_ms:number;
   min_move:number;max_pulse:number;period:number;settle_pixels:number;settle_seconds:number;settle_timeout:number;frame_delay:number;timeout:number};
-type Status={tracking_only?:boolean;no_stars_seconds?:number;backlash_ms:number|null;dark:string|null;session:number|null;state:string;profile:number;error:string;profiles:Profile[];calibrated:boolean;scale:number|null;frame_stamp:number;width:number;height:number;
+type Status={calibration_verified?:boolean;tracking_only?:boolean;no_stars_seconds?:number;backlash_ms:number|null;dark:string|null;session:number|null;state:string;profile:number;error:string;profiles:Profile[];calibrated:boolean;scale:number|null;frame_stamp:number;width:number;height:number;
   stars:{x:number;y:number;snr:number;hfd:number;fwhm:number}[];history:{utc:number;ra:number;dec:number;snr:number;ra_ms:number;dec_ms:number;ra_correction?:number;dec_correction?:number}[];
   calibration_result?:{ra_ms:number;dec_ms:number;steps:number;saved:boolean;ra_steps?:number;dec_steps?:number;
     ra_rate?:number;dec_rate?:number;rate_ratio?:number;expected_rate_ratio?:number|null;ra_angle?:number;dec_angle?:number;orthogonality_error?:number;backlash_ms?:number;
@@ -125,7 +125,8 @@ export function Guiding({api,server,canOperate,visible=true,settingsOnly=false,g
   return <>
     {!settingsOnly&&<section className="panel"><h2>Guiding</h2>
       <p role="status">{status?.state??'Connecting'} · {guide?.DeviceName??'Assign a guide camera in Profile management → Guide Camera'}</p>
-      {status?.tracking_only&&status.state!=='Error'&&<p role="alert" className="error-box">No visible guide stars. Continuing with mount tracking only. Mount goes home after 60 minutes without stars ({Math.floor((status.no_stars_seconds??0)/60)} minutes elapsed).</p>}
+      {status?.state==='Guiding'&&status.calibration_verified===false&&!status.tracking_only&&<p role="status">Checking the saved calibration against the mount’s response before guiding.</p>}
+      {status?.tracking_only&&status.state!=='Error' &&<p role="alert" className="error-box">No usable guide stars. Tracking only. After 30 minutes acquisition stops and the mount parks or goes home ({Math.floor((status.no_stars_seconds??0)/60)} minutes elapsed).</p>}
       {(error||status?.error)&&<p role="alert" className="error-box">{error||status?.error}</p>}
       {status && status.frame_stamp > 0 && <>
         <div className="guide-settings">

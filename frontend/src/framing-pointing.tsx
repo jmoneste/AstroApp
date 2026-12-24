@@ -32,7 +32,7 @@ export function FramingPointing({api,servers,target,canOperate,visible,reset,foc
   const sameTarget=centered?.name===target?.name;
   const moved=!!(sameTarget&&centered&&target&&(centered.ra!==target.ra||centered.dec!==target.dec));
 
-  async function act(){
+  async function act(recenter:boolean){
     if(!target||!currentCamera||!server||!ready)return;
     setError('');setStatus('');
     try{
@@ -40,7 +40,7 @@ export function FramingPointing({api,servers,target,canOperate,visible,reset,foc
       setBusy(true);
       if(!await confirmUnpark(api,mount))return;
       await api('/api/acquisition/mount/center-frame',{method:'PUT',body:JSON.stringify({
-        mount:{...config,solve_focal_mm:focalLength},target:{ra:target.ra,dec:target.dec},camera_server:server,camera:currentCamera.DeviceNumber,
+        mount:{...config,solve_focal_mm:focalLength},target:{ra:target.ra,dec:target.dec},camera_server:server,camera:currentCamera.DeviceNumber,recenter,
       })});
       setCentered(target);
       setStatus('Center verified within '+mount.tolerance+' arcseconds.');
@@ -49,17 +49,18 @@ export function FramingPointing({api,servers,target,canOperate,visible,reset,foc
   }
   return <section className="panel" hidden={!target&&!busy}>
     <h2>Point the mount</h2>
-    <p className="muted">Use the current framing center. AstroApp slews, plate-solves an exposure, and corrects the pointing until it reaches the configured tolerance.</p>
+    <p className="muted">Slew and center goes directly to the current framing center. Recenter plate-solves the current view first and makes small corrections toward the updated framing.</p>
     {rig.side&&<p className="muted">Choose a camera to measure the center. Slewing moves the entire rig. Adjust the other cameras mechanically if their centers differ.</p>}
-    {moved&&<p role="status">Frame center moved. Recenter to point at the updated coordinates.</p>}
-    <form onSubmit={e=>{e.preventDefault();void act()}}>
+    {moved&&<p role="status">Frame center moved. Choose Slew and center or Recenter to use the updated coordinates.</p>}
+    <form onSubmit={e=>{e.preventDefault();void act(false)}}>
       {rig.side&&<label>Plate-solving camera<select required value={currentCamera?.DeviceNumber??''} onChange={e=>setCamera(e.target.value)}>
         <option value="">Choose a connected camera</option>
         {cameras.map(item=><option key={item.DeviceNumber} value={item.DeviceNumber}>{cameraName(rig,item)}</option>)}
       </select></label>}
       {(!ready||!currentCamera)&&<p className="muted">Connect and assign the mount and main camera in Profile management.</p>}
       <div className="row">
-        <button disabled={!target||!currentCamera||!ready||busy||!canOperate}>{busy?'Slewing and centering…':sameTarget?'Recenter':'GoTo and center'}</button>
+        <button type="submit" disabled={!target||!currentCamera||!ready||busy||!canOperate}>Slew and center</button>
+        <button type="button" disabled={!target||!currentCamera||!ready||busy||!canOperate} onClick={()=>void act(true)}>Recenter</button>
         {busy&&<button type="button" className="danger" onClick={()=>void api('/api/acquisition/mount/abort',{method:'POST'})
           .then(()=>setStatus('Abort requested.')).catch(e=>setError(e.message))}>Abort centering</button>}
       </div>

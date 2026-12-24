@@ -528,7 +528,8 @@ def test_tracking_roi_tries_smaller_live_window_after_failed_readout(monkeypatch
     assert pixels.shape == (windows[1].height,windows[1].width)
 
 
-def test_video_sequence_records_two_independent_files(monkeypatch,tmp_path):
+@pytest.mark.parametrize("filtered", [False, True])
+def test_video_sequence_records_two_independent_files(monkeypatch,tmp_path,filtered):
     from contextlib import asynccontextmanager
     import time
     @asynccontextmanager
@@ -551,7 +552,15 @@ def test_video_sequence_records_two_independent_files(monkeypatch,tmp_path):
         async def stop(self):
             pass
     paths=[]
+    names=[]
+    selected=[]
+    async def prepare_filter(url,wheel,slot,stop):
+        selected.append(slot)
+        return slot,("Red","Blue")[slot],0
+    monkeypatch.setattr(acquisition,"prepare_filter",prepare_filter)
+    monkeypatch.setattr(acquisition,"coordinator",acquisition.Coordinator())
     def path(body,stack):
+        names.append(body)
         result=tmp_path/f"video-{len(paths)}.ser"
         paths.append(result)
         return result,tmp_path,result.name
@@ -566,6 +575,9 @@ def test_video_sequence_records_two_independent_files(monkeypatch,tmp_path):
     async def exercise():
         settings=video.RecordingRequest(server=1,camera=1,mode="planetary",target="jupiter",method="planet",
                                         exposure_ms=10,seconds=1,count=2,interval_seconds=.4)
+        if filtered:
+            settings = settings.model_copy(update={"filterwheel":2,"groups":[
+                video.VideoGroup(filter_slot=slot,exposure_ms=20+slot,gain=5,seconds=1,count=1) for slot in range(2)]})
         await video.begin_capture("record",settings)
         async with asyncio.timeout(5):
             while video.run.state!="Waiting between videos":
@@ -582,4 +594,66 @@ def test_video_sequence_records_two_independent_files(monkeypatch,tmp_path):
         assert video.run.state=="Completed"
         assert video.run.completed_videos==2
         assert len(paths)==2 and all(p.is_file() for p in paths)
+        if filtered:
+            assert selected == [0,1]
+            assert names == ["jupiter_Red","jupiter_Blue"]
+            assert acquisition.coordinator.video_filterwheel is None
     asyncio.run(exercise())
+
+
+def test_prominence_view_suppresses_disk_without_mutating_raw():
+    from astroapp.video_tracking import prominence_view
+    y,x=np.mgrid[:180,:240]
+    raw=np.full((180,240),115,dtype=np.uint16)
+    raw[(x-120)**2+(y-100)**2<64**2]=47000
+    raw[25:31,105:132]=900
+    original=raw.copy()
+    preview=prominence_view(raw,120,100,64)
+    assert preview[100,120]==0
+    assert preview[27,120]>200
+    assert preview[10,10]==0
+    np.testing.assert_array_equal(raw,original)
+
+
+@pytest.mark.parametrize("metric",["edges","fourier"])
+def test_video_autofocus_recovers_detail_peak(monkeypatch,metric):
+    import time
+    from scipy.ndimage import gaussian_filter
+    state=video.VideoRun()
+    state.focus_status={"state":"Preparing","samples":[]}
+    state.mode="lunar"
+    state.exposure_ms=1
+    monkeypatch.setattr(video,"run",state)
+    monkeypatch.setattr(acquisition,"coordinator",acquisition.Coordinator())
+    y,x=np.mgrid[:100,:120]
+    texture=4000+1100*np.sin(x*.58)*np.cos(y*.47)+700*np.cos((x+y)*.85)
+    position=1000
+
+    class Focuser:
+        url="fixture"
+        base="/focuser/"
+        async def move(self,target,stop):
+            nonlocal position
+            position=target
+    class Source:
+        window=video.ROI(x=0,y=0,width=120,height=100)
+
+    async def exercise():
+        source=state.source=Source()
+        async def produce():
+            while True:
+                image=gaussian_filter(texture,.45+abs(position-1040)/22)
+                state.raw=image.astype(np.uint16),time.time_ns()
+                await asyncio.sleep(.015)
+        producer=asyncio.create_task(produce())
+        try:
+            request=video.VideoFocusRequest(server=1,camera=1,focuser=2,step=20,steps_each_side=4,frames=3,
+                                            method=metric,feature_x=60,feature_y=50)
+            await asyncio.wait_for(video.focus_video(request,Focuser(),1000,source,asyncio.Event()),10)
+        finally:
+            producer.cancel()
+            with suppress(asyncio.CancelledError):
+                await producer
+    asyncio.run(exercise())
+    assert state.focus_status["state"]=="Completed",state.focus_status
+    assert position==pytest.approx(1040,abs=5)

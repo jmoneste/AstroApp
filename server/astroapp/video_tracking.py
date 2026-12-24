@@ -269,3 +269,35 @@ class PlanetaryTracker:
         if method == "partial" and self.template is not None:
             self.feature(image)  # Correlation vetoes a misleading limb match.
         return x, y
+
+
+def prominence_view(frame, x, y, radius, *, gamma=.45, disk_level=0.):
+    """Stretch emission outside the fitted limb with a separate disk level."""
+    gray = luminance(frame).astype(np.float32)
+    yy, xx = np.ogrid[:gray.shape[0], :gray.shape[1]]
+    outside = (xx-x)**2+(yy-y)**2 >= radius**2
+    sky = gray[outside]
+    if sky.size < 16:
+        raise TargetLost("No off-limb area is visible")
+    black, white = np.percentile(sky, (30,99.8))
+    stretched = np.clip((gray-black)/max(white-black,1),0,1)**gamma
+    return np.rint(np.where(outside,stretched,stretched*disk_level)*255).astype(np.uint8)
+
+
+def detail_score(frame, method="edges"):
+    """Exposure-normalized fine detail from linear video, with noise suppression."""
+    raw = luminance(frame).astype(np.float32)
+    low,high = np.percentile(raw,(5,99.5))
+    if high-low < 8:
+        return 0.
+    # Normalize brightness without normalizing away contrast lost to blur.
+    normalized=np.clip((raw-low)/max(abs(high),1.),0,1)
+    smooth=ndimage.gaussian_filter(normalized,1.)
+    if method=="fourier":
+        # Difference of Gaussians measures a band of spatial frequencies
+        # while suppressing both large gradients and high-frequency noise.
+        detail=smooth-ndimage.gaussian_filter(normalized,2.5)
+    else:
+        dy,dx=np.gradient(smooth)
+        detail=np.hypot(dx,dy)
+    return float(np.mean(detail**2))

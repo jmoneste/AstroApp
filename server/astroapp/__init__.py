@@ -1,6 +1,6 @@
 """AstroApp observatory server."""
 
-__version__ = "0.5.8-dev"
+__version__ = "0.6.1-rc.1"
 
 from astropy.utils import iers
 

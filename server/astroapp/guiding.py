@@ -20,7 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 from typing import Literal
 
-from . import diagnostic_trace
+from . import automation, diagnostic_trace
 from . import acquisition, local_indi
 from .database import connection, database_path
 from .guide_measurements import (AxisCorrection, CALIBRATION_MAX_STEPS, GuideStarSet, calibration_matrix,
@@ -167,6 +167,10 @@ def subtract_dark(pixels, correction):
     return corrected
 
 
+class GuideExposureTimeout(ValueError):
+    pass
+
+
 class Guider:
     def __init__(self):
         self.task = None
@@ -207,6 +211,9 @@ class Guider:
         self.no_stars_since = None
         self.tracking_only = False
         self.cloud_homing = False
+        self.calibration_verified = False
+        self.last_correction_error = None
+        self.divergent_corrections = 0
 
     @property
     def reference(self):
@@ -281,6 +288,9 @@ class Guider:
         if action != "Calibrating":
             self.calibration_status = None
         self.history.clear()
+        self.calibration_verified = False
+        self.last_correction_error = None
+        self.divergent_corrections = 0
         self.star_set = None
         self.lost_frames = 0
         self.session_pier = self.context.get("pier") if self.context else None
@@ -389,6 +399,7 @@ class Guider:
                 self.matrix = self.flip(self.matrix)
                 self.session_pier = pier
                 self.star_set = None
+                self.calibration_verified = False
                 self.log_event("meridian_flip", "Pier side changed. Calibration flipped (RA reversed"
                                + (", Dec reversed" if self.dec_flip_required() else ", Dec unchanged") + ").")
             elif pier in (0, 1):
@@ -402,6 +413,51 @@ class Guider:
         return await local_indi.guide_pulse(
             local_indi.URL, self.mount_path("connected"), PULSE[axis], seconds)
 
+    async def verify_calibration(self, measure, initial):
+        """Confirm the saved signed camera directions before sending correction feedback."""
+        reference = self.star_set
+        position = initial.copy()
+
+        async def locate():
+            nonlocal position
+            for _ in range(3):
+                acquisition.motion.ensure_not_cancelled(self.stop)
+                shift, _ = reference.update(await measure(),position,self.profile.search_radius)
+                if shift is not None:
+                    position = shift
+                    return shift.copy()
+            raise ValueError("Guide stars were lost while checking calibration response")
+
+        for axis, name in enumerate(("RA","Dec")):
+            if axis==1 and self.profile.dec_mode=="off":
+                continue
+            expected = self.matrix[:,axis]
+            rate = float(np.linalg.norm(expected))
+            duration = min(1.5,max(.25,4/rate), (getattr(self.profile,"max_ra_ms" if axis==0 else "max_dec_ms") or self.profile.max_pulse)/1000)
+            sign = -1 if axis==1 and self.profile.dec_mode=="south" else 1
+            start = position.copy()
+            sent = abs(await self.pulse(axis,sign*duration))/1000
+            if sent<=0:
+                raise ValueError(f"{name} calibration check pulse was not confirmed")
+            try:
+                end = await locate()
+            finally:
+                if not self.stop.is_set():
+                    await self.pulse(axis,-sign*sent)
+            returned = await locate()
+            outward, inward = (end-start)*sign, (end-returned)*sign
+            response = (outward+inward)/2
+            if axis==1 and np.linalg.norm(inward)<.45*np.linalg.norm(outward):
+                response = outward  # Reversal can be taken up by Dec backlash.
+            length = float(np.linalg.norm(response))
+            agreement = float(response@expected)/(max(length,1e-9)*rate)
+            self.log_event("calibration_check", f"{name}: expected {rate*sent:.2f} px; measured {length:.2f} px; direction agreement {agreement:.2f}",quiet=True)
+            if length < max(.45,rate*sent*.20) or agreement < .70 or length > 3*rate*sent+1:
+                raise ValueError(f"Saved guiding calibration does not match {name} response. Recalibrate with the guide camera in its current orientation.")
+        self.calibration_verified = True
+        self.log_event("calibration_verified","Saved guiding calibration verified on the current field.",quiet=True)
+        return position
+
     async def expose(self, camera, seconds, width, height, maximum, *, dark=False):
         if await camera.read("camerastate") != 0:
             raise ValueError("Guide camera is busy")
@@ -409,8 +465,10 @@ class Guider:
         try:
             deadline = time.monotonic()+seconds+self.profile.timeout
             while not await camera.read("imageready"):
-                if time.monotonic()>deadline or await camera.read("camerastate")==5:
-                    raise ValueError("The guide exposure did not finish")
+                if await camera.read("camerastate")==5:
+                    raise ValueError("The guide camera reported an exposure error")
+                if time.monotonic()>deadline:
+                    raise GuideExposureTimeout("The guide exposure did not finish")
                 await asyncio.sleep(.075)
             return await local_indi.camera_image(camera.url,camera.base+"imagearray",width,height,maximum)
         except BaseException:
@@ -421,6 +479,22 @@ class Guider:
                 while await camera.read("camerastate") == 2 and time.monotonic() < deadline:
                     await asyncio.sleep(.1)
             raise
+
+    def missing_stars(self, now, *, timeout=False):
+        if self.no_stars_since is None:
+            self.no_stars_since = now
+            self.tracking_only = True
+            detail = "Guide exposure timed out" if timeout else "No visible guide stars"
+            self.log_event("star_loss", detail + ". Continuing with mount tracking only.")
+        self.settled_since = None
+        self.dithering = False
+        if now - self.no_stars_since < 30 * 60:
+            return False
+        self.error = "No usable guide stars for 30 minutes. Stopping acquisition and returning the mount to Home or Park."
+        self.log_event("cloud_timeout", self.error)
+        self.cloud_homing = True
+        acquisition.coordinator.request_cloud_home(self.profile.mount, self.session_id, self.error)
+        return True
 
     async def run(self, camera, action):
         settings = self.profile
@@ -512,26 +586,29 @@ class Guider:
             while not self.stop.is_set():
                 if action=="Assistant" and time.monotonic()-started>=self.assistant_seconds:
                     return
-                stars = await measure()
+                try:
+                    stars = await measure()
+                except GuideExposureTimeout:
+                    if self.mode != "Guiding" or self.stop.is_set():
+                        raise
+                    self.log_event("guide_timeout", "Guide exposure timed out. Waiting for the camera to become idle before retrying.")
+                    if self.missing_stars(time.monotonic(), timeout=True):
+                        return
+                    while not self.stop.is_set() and await camera.read("camerastate") == 2:
+                        if self.missing_stars(time.monotonic(), timeout=True):
+                            return
+                        await asyncio.sleep(.5)
+                    continue
                 if self.mode=="Looping":
                     await asyncio.sleep(settings.frame_delay)
                     continue
                 now = time.monotonic()
-                if not stars:
-                    if self.mode == "Guiding":
-                        if self.no_stars_since is None:
-                            self.no_stars_since = now
-                            self.tracking_only = True
-                            self.log_event("star_loss", "No visible guide stars. Continuing with mount tracking only.")
-                        self.settled_since = None
-                        self.dithering = False
+                if self.mode == "Guiding" and (not stars or self.no_stars_since is not None):
+                    if self.missing_stars(now):
+                        return
+                    if not stars:
                         self.log_event("drop", "No usable guide stars", quiet=True)
-                        if now - self.no_stars_since >= 3600:
-                            self.error = "No guide stars visible for 60 minutes. Sending the mount home."
-                            self.log_event("cloud_timeout", self.error)
-                            self.cloud_homing = True
-                            acquisition.coordinator.request_cloud_home(self.profile.mount, self.session_id, self.error)
-                            return
+                if not stars:
                     await asyncio.sleep(settings.frame_delay)
                     continue
                 if self.mode in ("Guiding","Paused"):
@@ -563,6 +640,9 @@ class Guider:
                         await asyncio.sleep(settings.frame_delay)
                         continue
                 self.lost_frames = 0
+                if self.mode=="Guiding" and not self.calibration_verified:
+                    shift = await self.verify_calibration(measure,shift)
+                    now = time.monotonic()
                 self.last = shift
                 self.last_match = now
                 delta = shift-self.target-self.comet_offset(now)
@@ -595,6 +675,8 @@ class Guider:
         if not quiet:
             logging.getLogger(__name__).warning("%s", detail)
             diagnostic_trace.record("guiding", event, detail=detail)
+            if event in {"star_loss", "cloud_timeout", "runaway_corrections"}:
+                automation.notify("Guiding problem", detail, key=f"guiding-{event}")
         if self.session_id is not None:
             with connection() as db:
                 db.execute("INSERT INTO guide_events(session_id,utc,event,detail) VALUES(?,?,?,?)",
@@ -624,6 +706,8 @@ class Guider:
         self.axes = [AxisCorrection(), AxisCorrection()]
         self.dec_sign = 0
         self.settled_since = None
+        self.last_correction_error = None
+        self.divergent_corrections = 0
         self.dithering = False
         if self.comet_drift is not None:
             self.comet_drift = (now, np.zeros(2), self.comet_drift[2])
@@ -650,7 +734,19 @@ class Guider:
         error_px = error_seconds*rates
         threshold = (profile.dither_stability/self.scale if self.dithering else
                      profile.settle_arcsec/self.scale if profile.settle_arcsec is not None else profile.settle_pixels)
-        within = np.linalg.norm(error_px)<=threshold
+        error = float(np.linalg.norm(error_px))
+        within = error<=threshold
+        if self.last_correction_error is not None and error>max(2.,threshold*2):
+            if error > self.last_correction_error + .25:
+                self.divergent_corrections += 1
+            else:
+                self.divergent_corrections = max(0,self.divergent_corrections-1)
+        else:
+            self.divergent_corrections = 0
+        if self.divergent_corrections>=3:
+            detail = f"Guide corrections increased the error to {error*self.scale:.1f} arcseconds. Guiding stopped. Check calibration and mount response."
+            self.log_event("runaway_corrections",detail)
+            raise ValueError(detail)
         self.settled_since = (self.settled_since or now) if within else None
         correction = []
         for i,(algorithm,aggression) in enumerate(((profile.ra_algorithm, profile.aggressiveness_ra),
@@ -669,6 +765,7 @@ class Guider:
                     self.dec_sign = sign
             sent_ms = await self.pulse(i,value)
             correction.append(round(value*1000) if sent_ms is None else sent_ms)
+        self.last_correction_error = error if any(correction) else None
         self.record({"utc":time.time(),"ra":float(error_px[0]*self.scale),"dec":float(error_px[1]*self.scale),
                              "dx":float(delta[0]),"dy":float(delta[1]),"snr":snr,"ra_ms":correction[0],"dec_ms":correction[1],
                              "stars":self.star_set.last_used if self.star_set else 1,
@@ -888,15 +985,19 @@ class Guider:
             acquisition.motion.ensure_not_cancelled(stop)
             if not self.alive or self.mode != "Guiding":
                 raise ValueError(self.error or "Guiding stopped before the next exposure")
-            if self.tracking_only or self.last_match and time.monotonic() - self.last_match <= freshness:
+            if self.tracking_only or self.calibration_verified and self.last_match and time.monotonic() - self.last_match <= freshness:
                 return
             await asyncio.sleep(.25)
-        if self.alive and self.mode == "Guiding":
-            self.log_event("tracking_continue", "Guide reference not settled. Continuing acquisition.")
-            return
-        raise ValueError("Guiding stopped before the next exposure")
+        raise ValueError(self.error or "Guiding has no verified, recent guide measurement")
 
     async def settle(self, stop):
+        if not self.calibration_verified and not self.dithering:
+            verification_deadline = time.monotonic()+max(60, 12*self.profile.max_exposure)
+            while self.alive and self.mode=="Guiding" and not self.calibration_verified and not self.tracking_only:
+                acquisition.motion.ensure_not_cancelled(stop)
+                if time.monotonic()>=verification_deadline:
+                    raise ValueError("Guiding calibration verification timed out")
+                await asyncio.sleep(.25)
         timeout = self.profile.dither_timeout if self.dithering else self.profile.settle_timeout
         duration = self.profile.dither_settle if self.dithering else self.profile.settle_seconds
         deadline = time.monotonic()+timeout
@@ -908,7 +1009,7 @@ class Guider:
                 self.dithering = False
                 return
             fresh = time.time()-self.frame_stamp < self.profile.max_exposure+self.profile.timeout
-            if fresh and self.settled_since is not None and time.monotonic()-self.settled_since>=duration:
+            if self.calibration_verified and fresh and self.settled_since is not None and time.monotonic()-self.settled_since>=duration:
                 self.dithering = False
                 return
             await asyncio.sleep(.25)
@@ -919,10 +1020,7 @@ class Guider:
                 logging.getLogger(__name__).warning("Dither settle timeout. Continuing acquisition.")
                 return
             raise ValueError("Dithering did not settle within the configured timeout")
-        if self.alive and self.mode == "Guiding":
-            self.log_event("settle_timeout", "Guide corrections did not settle. Continuing acquisition.")
-            return
-        raise ValueError("Guiding stopped before settling")
+        raise ValueError(self.error or "Guiding did not settle. Acquisition stopped before the next exposure.")
 
 
 
@@ -1098,7 +1196,7 @@ def status():
     history = list(guider.history)
     rms = {axis:float(np.sqrt(np.mean([row[axis]**2 for row in history]))) if history else None for axis in ("ra","dec")}
     return {"session":guider.session_id,"state":guider.mode,"error":guider.error,"profile":guider.ident,"profiles":profiles,
-            "tracking_only":guider.tracking_only,"no_stars_seconds":max(0,time.monotonic()-guider.no_stars_since) if guider.no_stars_since is not None else 0,"dark":guider.dark_filename,"backlash_ms":guider.measured_backlash,"calibrated":guider.matrix is not None,"calibration_result":guider.calibration_status,"calibration":guider.calibration_trace,"history":history,
+            "calibration_verified":guider.calibration_verified,"tracking_only":guider.tracking_only,"no_stars_seconds":max(0,time.monotonic()-guider.no_stars_since) if guider.no_stars_since is not None else 0,"dark":guider.dark_filename,"backlash_ms":guider.measured_backlash,"calibrated":guider.matrix is not None,"calibration_result":guider.calibration_status,"calibration":guider.calibration_trace,"history":history,
             "rms":rms,"scale":guider.scale,"stars":guider.stars,"frame_stamp":guider.frame_stamp,
             "guide_stars":guider.star_set.positions(guider.last) if guider.star_set else [],
             "promotions":guider.star_set.promotions if guider.star_set else 0,
@@ -1391,4 +1489,6 @@ def dither(distance, ra_only):
     shift = guider.matrix @ (offset/np.linalg.norm(guider.matrix,axis=0))
     guider.target = guider.last + magnitude*shift/np.linalg.norm(shift)
     guider.dithering = True
+    guider.last_correction_error = None
+    guider.divergent_corrections = 0
     guider.settled_since = None

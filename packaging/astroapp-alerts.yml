@@ -1,0 +1,11 @@
+# Private ntfy server for AstroApp phone alerts. It never contacts the internet.
+# Restart after a change: sudo systemctl restart astroapp-alerts
+listen-http: ":2586"
+# Keep alerts for 12 hours, so a phone that was away or changing networks still gets them.
+cache-file: "/var/lib/astroapp-alerts/cache.db"
+cache-duration: "12h"
+# The Android app gives up on a silent connection after 77 seconds.
+keepalive-interval: "45s"
+visitor-request-limit-exempt-hosts: "127.0.0.1"
+enable-signup: false
+enable-login: false

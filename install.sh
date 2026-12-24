@@ -22,6 +22,47 @@ if [[ ! -t 0 && ! -f /var/lib/astroapp/database/astroapp.sqlite3 && ! -f /etc/as
     echo "An interactive terminal is required to configure the first administrator." >&2
     exit 1
 fi
+permissions_file=/etc/astroapp/install-permissions.conf
+if [[ -f "$permissions_file" ]]; then
+    . "$permissions_file"
+    echo "Using saved permission choices in $permissions_file."
+fi
+ask_permission() {
+    local variable=$1 question=$2 consequence=$3 answer
+    if [[ -n "${!variable:-}" ]]; then
+        [[ "${!variable}" == 0 || "${!variable}" == 1 ]] || { echo "$variable must be 0 or 1." >&2; exit 1; }
+        return
+    fi
+    if [[ ! -t 0 ]]; then
+        echo "Missing $variable. Set it to 1 to allow or 0 to deny for unattended installation." >&2
+        exit 1
+    fi
+    echo
+    echo "$question"
+    echo "If denied: $consequence"
+    while true; do
+        read -r -p "Allow? [y/n] " answer
+        case "${answer,,}" in
+            y|yes) printf -v "$variable" 1; break ;;
+            n|no) printf -v "$variable" 0; break ;;
+            *) echo "Enter y or n." ;;
+        esac
+    done
+}
+echo "Root access installs packages, configures system services and creates the unprivileged astroapp account."
+echo "Without root access the installation cannot proceed."
+ask_permission ASTROAPP_INSTALL_LOCAL_DRIVERS "Install INDI drivers and allow access to connected equipment?" "Bundled camera, mount and accessory connections will be unavailable."
+ask_permission ASTROAPP_PERMISSION_STORAGE "Allow AstroApp to prepare selected capture folders using a privileged helper?" "Custom folder permissions cannot be prepared automatically. Existing writable folders remain usable."
+ask_permission ASTROAPP_PERMISSION_USB "Allow USB automount and safe eject from AstroApp?" "Automatic USB mounting and in-app safe eject will be unavailable. Manually mounted writable drives remain usable."
+ask_permission ASTROAPP_PERMISSION_POWER "Allow AstroApp administrators to shut down or restart the server?" "In-app power controls and end-of-session shutdown will fail."
+ask_permission ASTROAPP_INSTALL_NETWORK "Install the network service for Wi-Fi switching and automatic hotspot?" "In-app Wi-Fi switching and automatic hotspot will be unavailable."
+install -d -m 0755 /etc/astroapp
+permissions_tmp=$(mktemp /etc/astroapp/.permissions.XXXXXX)
+for variable in ASTROAPP_INSTALL_LOCAL_DRIVERS ASTROAPP_PERMISSION_STORAGE ASTROAPP_PERMISSION_USB ASTROAPP_PERMISSION_POWER ASTROAPP_INSTALL_NETWORK; do
+    printf '%s=%s\n' "$variable" "${!variable}" >> "$permissions_tmp"
+done
+chmod 0644 "$permissions_tmp"
+mv -f "$permissions_tmp" "$permissions_file"
 exec 9>/run/lock/astroapp-install.lock
 flock -n 9
 export DEBIAN_FRONTEND=noninteractive
@@ -41,11 +82,35 @@ if [[ "${ASTROAPP_INSTALL_GPS:-0}" == 1 ]]; then
     apt-get install -y gpsd gpsd-clients
 fi
 
+# Adding NetworkManager to a server whose only link is netplan-managed Wi-Fi could
+# cut that link during the installation. Wait until a cable is connected.
+only_link_is_wifi() {
+    local interface wifi=0
+    while IFS= read -r interface; do
+        if [[ -e "/sys/class/net/$interface/wireless" ]]; then wifi=1
+        elif [[ -e "/sys/class/net/$interface/device" ]]; then return 1
+        fi
+    done < <(ip -4 -o addr show up scope global | awk '{print $2}' | sort -u)
+    (( wifi ))
+}
+if [[ "${ASTROAPP_INSTALL_NETWORK:-1}" == 1 ]] && ! systemctl is-active --quiet NetworkManager && only_link_is_wifi; then
+    echo "Skipping Wi-Fi switching and the hotspot: this server is reachable only through Wi-Fi."
+    echo "Connect a network cable and run the installer again to add them. See INSTALLATION.md."
+    ASTROAPP_INSTALL_NETWORK=0
+fi
+if [[ "${ASTROAPP_INSTALL_NETWORK:-1}" == 1 ]]; then
+    # On Ubuntu Server, NetworkManager takes only Wi-Fi and leaves wired ports alone.
+    apt-get install -y network-manager dnsmasq-base iw wireless-regdb avahi-daemon
+fi
+
 getent passwd astroapp >/dev/null || useradd --system --home-dir /var/lib/astroapp --shell /usr/sbin/nologin astroapp
 install -d -m 0755 /opt/astroapp/releases /etc/astroapp
 if [[ ! -e /etc/astroapp/astroapp.env ]]; then
     install -m 0640 -o root -g astroapp packaging/astroapp.env /etc/astroapp/astroapp.env
 fi
+# This setting never had an effect. Remove it so nobody relies on it.
+sed -i -e '/^# Enable only after configuring the mount firmware limits and verifying clearance\.$/d' \
+    -e '/^ASTROAPP_ENABLE_MOUNT_WORKFLOWS=/d' /etc/astroapp/astroapp.env
 set -a
 . /etc/astroapp/astroapp.env
 set +a
@@ -111,7 +176,7 @@ chmod 0755 "$stage"
 install -d "$stage/frontend"
 rsync -a --exclude __pycache__ server migrations packaging catalogs "$stage/"
 rsync -a --exclude node_modules --exclude dist --exclude '*.tsbuildinfo' frontend/ "$stage/frontend/"
-install -m 0755 install.sh install-drivers.sh install-narrow-indexes.sh configure-storage.sh update.sh uninstall.sh backup.sh restore.sh diagnostics.sh "$stage/"
+install -m 0755 install.sh install-drivers.sh install-narrow-indexes.sh configure-storage.sh install-vpn.sh install-alerts.sh update.sh uninstall.sh backup.sh restore.sh diagnostics.sh "$stage/"
 . "$stage/packaging/python-env.sh"
 create_astroapp_venv "$stage"
 "$stage/venv/bin/python" -m pip install --only-binary=:all: --requirement "$stage/server/requirements.lock"
@@ -131,7 +196,17 @@ if [[ $(sqlite3 "$ASTROAPP_DB" 'SELECT COUNT(*) FROM administrators;') == 0 ]]; 
     runuser -u astroapp -- "$stage/venv/bin/python" -m astroapp.cli
 fi
 install -d -m 0755 /usr/local/libexec
+if [[ "$ASTROAPP_PERMISSION_STORAGE" == 1 ]]; then
 install -o root -g root -m 0755 packaging/astroapp-storage-prepare /usr/local/libexec/astroapp-storage-prepare
+storage_policy=$(mktemp)
+printf '%s\n' 'astroapp ALL=(root) NOPASSWD: /usr/local/libexec/astroapp-storage-prepare ""' > "$storage_policy"
+visudo -cf "$storage_policy"
+install -o root -g root -m 0440 "$storage_policy" /etc/sudoers.d/astroapp-storage
+rm -f "$storage_policy"
+else
+    rm -f /etc/sudoers.d/astroapp-storage
+fi
+if [[ "$ASTROAPP_PERMISSION_USB" == 1 ]]; then
 install -o root -g root -m 0755 packaging/astroapp-usb-eject /usr/local/libexec/astroapp-usb-eject
 visudo -cf packaging/astroapp-usb-eject.sudoers
 install -o root -g root -m 0440 packaging/astroapp-usb-eject.sudoers /etc/sudoers.d/astroapp-usb-eject
@@ -139,13 +214,16 @@ install -m 0755 packaging/astroapp-usb-mount /usr/local/libexec/astroapp-usb-mou
 install -m 0644 packaging/astroapp-usb@.service /etc/systemd/system/astroapp-usb@.service
 install -m 0644 packaging/99-astroapp-usb.rules /etc/udev/rules.d/99-astroapp-usb.rules
 udevadm control --reload-rules
-storage_policy=$(mktemp)
-printf '%s\n' 'astroapp ALL=(root) NOPASSWD: /usr/local/libexec/astroapp-storage-prepare ""' > "$storage_policy"
-visudo -cf "$storage_policy"
-install -o root -g root -m 0440 "$storage_policy" /etc/sudoers.d/astroapp-storage
-rm -f "$storage_policy"
+else
+    rm -f /etc/sudoers.d/astroapp-usb-eject /etc/udev/rules.d/99-astroapp-usb.rules
+    udevadm control --reload-rules
+fi
+if [[ "$ASTROAPP_PERMISSION_POWER" == 1 ]]; then
 visudo -cf packaging/astroapp-poweroff.sudoers
 install -o root -g root -m 0440 packaging/astroapp-poweroff.sudoers /etc/sudoers.d/astroapp-poweroff
+else
+    rm -f /etc/sudoers.d/astroapp-poweroff
+fi
 install -m 0644 packaging/astroapp.service /etc/systemd/system/astroapp.service
 if [[ ! -e /etc/nginx/sites-available/astroapp ]]; then
     install -m 0644 packaging/astroapp.nginx /etc/nginx/sites-available/astroapp
@@ -211,6 +289,27 @@ fi
 if [[ "${ASTROAPP_INSTALL_LOCAL_DRIVERS:-1}" == 1 ]]; then
     bash ./install-drivers.sh
 fi
+install -m 0755 packaging/astroapp-maintenance /usr/local/libexec/astroapp-maintenance
+install -m 0644 packaging/astroapp-maintenance@.service packaging/astroapp-backup.timer packaging/astroapp-certificate.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now astroapp-backup.timer astroapp-certificate.timer
+if [[ "${ASTROAPP_INSTALL_VPN:-0}" == 1 ]]; then
+    bash ./install-vpn.sh
+fi
+if [[ "${ASTROAPP_INSTALL_ALERTS:-1}" == 1 ]] && ! bash ./install-alerts.sh; then
+    echo "Phone alerts were not installed. AstroApp works without them. Retry later with: sudo bash ./install-alerts.sh"
+fi
+if [[ "${ASTROAPP_INSTALL_NETWORK:-1}" == 1 ]]; then
+    install -m 0755 packaging/astroapp-network /usr/local/libexec/astroapp-network
+    install -m 0644 packaging/astroapp-network.service /etc/systemd/system/astroapp-network.service
+    systemctl daemon-reload
+    systemctl enable astroapp-network
+    systemctl restart astroapp-network
+    if nmcli -t -f TYPE,STATE device | grep -qx 'wifi:unmanaged'; then
+        echo "Wi-Fi is still controlled by netplan, so AstroApp cannot switch networks yet."
+        echo "Add 'renderer: NetworkManager' under 'wifis:' in /etc/netplan, then run: sudo netplan try"
+    fi
+fi
 addresses=$(ip -4 -o addr show scope global | awk '{sub(/\/.*/, "", $4); print $4}' | sort -u)
 echo
 if [[ -z "$addresses" ]]; then
@@ -222,4 +321,8 @@ else
             echo "HTTPS URL: https://$address/ (trust /etc/astroapp/tls/local-ca.crt on the browser device first)."
         fi
     done <<< "$addresses"
+fi
+if [[ "${ASTROAPP_INSTALL_NETWORK:-1}" == 1 ]]; then
+    echo "On any network, try http://$(hostname -s).local/ first."
+    echo "With no network, join the hotspot shown in Settings > Network and open http://10.42.0.1/"
 fi

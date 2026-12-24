@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Scheduled upkeep: a daily settings backup and HTTPS certificate renewal.
+set -euo pipefail
+cd /opt/astroapp/current
+case "${1:-}" in
+  backup)
+    directory=/var/backups/astroapp
+    install -d -m 0700 "$directory"
+    bash ./backup.sh "$directory/daily-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
+    # Keep two weeks of daily copies. Backups made before updates are never removed here.
+    find "$directory" -maxdepth 1 -type f -name 'daily-*.tar.gz' -printf '%T@ %p\n' | sort -rn | tail -n +15 |
+        cut -d' ' -f2- | xargs -r -d '\n' rm -f --
+    ;;
+  certificate)
+    [[ -L /etc/nginx/sites-enabled/astroapp-https ]] || exit 0
+    # The hotspot address alone must not replace a certificate made for the home network.
+    if openssl x509 -in /etc/astroapp/tls/server.crt -checkend 3888000 -noout >/dev/null; then exit 0; fi
+    ASTROAPP_RENEW_TLS=1
+    . packaging/astroapp-tls.sh
+    configure_astroapp_tls
+    nginx -t
+    systemctl reload nginx
+    ;;
+  *) echo "Usage: astroapp-maintenance backup|certificate" >&2; exit 2 ;;
+esac

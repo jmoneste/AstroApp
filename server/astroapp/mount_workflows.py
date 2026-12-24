@@ -1,5 +1,6 @@
 """INDI mount motion and plate-solve verification."""
 import asyncio
+import logging
 import json
 import re
 import time
@@ -219,7 +220,6 @@ class Mount:
                 settled_since = None if moving or elapsed < .6 else settled_since or time.monotonic()
                 if settled_since is not None and time.monotonic()-settled_since >= 3:
                     if separation <= 360:
-                        import logging
                         logging.getLogger(__name__).warning(
                             "Mount stopped %.0f arcsec from the commanded position; accepting coarse driver report",separation)
                         break
@@ -233,7 +233,6 @@ class Mount:
             try:
                 await local_indi.put(self.url,self.path+"abortslew")
             except Exception as exc:
-                import logging
                 logging.getLogger(__name__).error("Failed to abort mount slew: %s",exc)
             raise
         if restore_guide_rate is not None:
@@ -397,7 +396,6 @@ async def probe(camera, mount, seconds, stop, update, *, use_filter=False, solve
                 while await camera.read("camerastate") == 2 and time.monotonic() < deadline:
                     await asyncio.sleep(.1)
             except Exception as exc:
-                import logging
                 logging.getLogger(__name__).error("Failed to abort solve exposure: %s",exc)
         raise
     finally:
@@ -440,7 +438,7 @@ async def probe(camera, mount, seconds, stop, update, *, use_filter=False, solve
     return calculated,captured_at + timedelta(seconds=(seconds-original_seconds)/2)
 
 
-async def center(camera, mount, target, stop, update, *, already_pointed=False):
+async def center(camera, mount, target, stop, update, *, already_pointed=False, reframe=False, meridian_options=None):
     from .acquisition import prepare_filter
     wheel, slot = mount.config.solve_filterwheel, mount.config.solve_filter_slot
     original = None
@@ -450,7 +448,8 @@ async def center(camera, mount, target, stop, update, *, already_pointed=False):
             if original != slot:
                 update("PREPARING", f"Selecting plate-solving filter slot {slot+1}")
                 await prepare_filter(camera.url, wheel, slot, stop)
-        return await center_with_filter(camera, mount, target, stop, update, already_pointed=already_pointed)
+        return await center_with_filter(camera, mount, target, stop, update, already_pointed=already_pointed,
+                                        reframe=reframe, meridian_options=meridian_options)
     finally:
         if original is not None and original != slot:
             update("PREPARING", f"Restoring imaging filter slot {original+1}")
@@ -459,7 +458,7 @@ async def center(camera, mount, target, stop, update, *, already_pointed=False):
             await prepare_filter(camera.url, wheel, original, restore_stop)
 
 
-async def center_with_filter(camera, mount, target, stop, update, *, already_pointed=False):
+async def center_with_filter(camera, mount, target, stop, update, *, already_pointed=False, reframe=False, meridian_options=None):
     from .acquisition import telescope_metadata
     from .astronomy import Coordinates
 
@@ -482,12 +481,28 @@ async def center_with_filter(camera, mount, target, stop, update, *, already_poi
     correction_deg = None
     defaults, _ = await solve_configuration(camera, mount)
     retries = defaults.narrowband_retries if defaults.narrowband else defaults.retries
-    needs_slew = not already_pointed
+    needs_slew = not (already_pointed or reframe)
+    pier = None
+    if meridian_options:
+        from .meridian import guard_centering, meridian_pier_side
+        if already_pointed:
+            pier = await meridian_pier_side(mount, meridian_options)
+    adjustment_budget = 3.0
     for attempt in range(retries+1):
         update("PREPARING", f"Centering attempt {attempt+1}/{retries+1}")
         if needs_slew:
+            if meridian_options and correction_deg is not None:
+                await guard_centering(mount, pointing, correction, pier)
+            if meridian_options:
+                logging.getLogger(__name__).info("Plan centering slew %d: RA %.6f Dec %.6f, correction %s deg, pier %s",
+                                                 attempt+1, correction.ra.deg, correction.dec.deg, correction_deg, pier)
             update("SLEWING")
             await mount.slew(correction,stop,**({"correction_deg":correction_deg} if correction_deg is not None else {}))
+            if meridian_options:
+                if correction_deg is None:
+                    pier = await meridian_pier_side(mount, meridian_options)
+                else:
+                    await guard_centering(mount, pointing, None, pier)
         try:
             solved, _ = await probe(camera, mount, mount.config.solve_exposure, stop, update,
                                     use_filter=True, solve_options=options if attempt==0 else {**options,"downsample":1,"timeout":60 if defaults.narrowband else 85,"radius":min(90,8+attempt*12)},
@@ -512,7 +527,14 @@ async def center_with_filter(camera, mount, target, stop, update, *, already_poi
         angle = measured.position_angle(pointing)
         distance = measured.separation(pointing)
         correction_deg = distance.deg
-        correction = correction.directional_offset_by(angle,distance)
+        if reframe:
+            if correction_deg > adjustment_budget:
+                raise ValueError("Recenter requires a larger move than a framing adjustment. Use GoTo and center for a distant target.")
+            adjustment_budget -= correction_deg
+            correction = (await mount.belief()).directional_offset_by(angle,distance)
+            await mount.check_target_altitude(correction)
+        else:
+            correction = correction.directional_offset_by(angle,distance)
     raise ValueError("Centering failed to reach the configured pointing tolerance within the configured retry limit")
 
 

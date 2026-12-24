@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily AstroApp settings backup
+
+[Timer]
+OnCalendar=*-*-* 12:00
+RandomizedDelaySec=15min
+Persistent=true
+Unit=astroapp-maintenance@backup.service
+
+[Install]
+WantedBy=timers.target

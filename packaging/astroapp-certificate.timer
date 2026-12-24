@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly AstroApp HTTPS certificate check
+
+[Timer]
+OnCalendar=Mon *-*-* 12:30
+Persistent=true
+Unit=astroapp-maintenance@certificate.service
+
+[Install]
+WantedBy=timers.target

@@ -110,45 +110,72 @@ export function AccessoryControls({api,path,reading,onChanged,position}:{
       onClick={()=>{if(held.current)release(true);else void stopMove()}}>Stop focuser</button>}
     {focuser?<p className="accessory-status" role="status">{status}</p>:status&&<p role="status">{status}</p>}
   </form>
-    {wheel&&Array.isArray(reading.names?.value)&&<FilterNameEditor key={path} names={reading.names.value as string[]}
-      offsets={Array.isArray(reading.focusoffsets?.value)?reading.focusoffsets.value as number[]:[]}
-      disabled={pending||current===null||current<0} save={async (names,offsets)=>{
-        await api(path+'/filter-names',{method:'PUT',body:JSON.stringify({names,offsets})});
+    {wheel&&Array.isArray(reading.names?.value)&&<FilterNameEditor key={path} api={api} names={reading.names.value as string[]}
+      settings={Array.isArray(reading.filtersettings?.value)?reading.filtersettings.value as FilterSlot[]:[]}
+      disabled={pending||current===null||current<0} save={async (names,filter_ids,positions)=>{
+        await api(path+'/filter-names',{method:'PUT',body:JSON.stringify({names,filter_ids,positions})});
         await onChanged?.();
         window.dispatchEvent(new Event("astro-filter-names-changed"));
       }}/>}
   </>;
 }
 
-function FilterNameEditor({names,offsets,disabled,save}:{
-  names:string[];offsets:number[];disabled:boolean;save:(names:string[],offsets:number[])=>Promise<void>;
+type FilterSlot={name:string;filter_id:number|null;position:number|null;narrowband:boolean};
+type FilterItem={id:number;category:string;manufacturer:string;model:string;properties:{narrowband?:boolean}};
+
+function FilterNameEditor({api,names,settings,disabled,save}:{
+  api:<T>(path:string,init?:RequestInit)=>Promise<T>;names:string[];settings:FilterSlot[];disabled:boolean;
+  save:(names:string[],ids:(number|null)[],positions:(number|null)[])=>Promise<void>;
 }) {
-  const [draft,setDraft]=useState<string[]|null>(null);
+  const [inventory,setInventory]=useState<FilterItem[]>([]);
+  const [draft,setDraft]=useState<{id:string;position:string}[]|null>(null);
   const [busy,setBusy]=useState(false);
-  const [draftOffsets,setDraftOffsets]=useState<number[]|null>(null);
-  const focus=names.map((_,index)=>draftOffsets?.[index]??offsets[index]??0);
+  const [open,setOpen]=useState(false);
   const [notice,setNotice]=useState('');
   const [error,setError]=useState('');
-  const slots=draft?.length===names.length?draft:names;
-  return <details>
-    <summary>Edit filter names and focus offsets</summary>
+  const title=(item:FilterItem)=>[item.manufacturer,item.model].filter(Boolean).join(' ');
+  useEffect(()=>{
+    let active=true;
+    const refresh=()=>void api<FilterItem[]>('/api/equipment').then(items=>{
+      if(active)setInventory(items.filter(item=>item.category==='Filter'));
+    }).catch(e=>{if(active)setError(e.message)});
+    refresh();
+    window.addEventListener('astro-equipment-changed',refresh);
+    return()=>{active=false;window.removeEventListener('astro-equipment-changed',refresh)};
+  },[api,open]);
+  const slots=draft??names.map((name,index)=>{
+    const saved=settings[index];
+    const item=inventory.find(item=>item.id===saved?.filter_id)||inventory.find(item=>title(item).toLowerCase()===name.toLowerCase());
+    return {id:item?String(item.id):name.toUpperCase()==='NONE'?'none':'',position:saved?.position==null?'':String(saved.position)};
+  });
+  function change(index:number,patch:Partial<{id:string;position:string}>){
+    setDraft(slots.map((slot,i)=>i===index?{...slot,...patch}:slot));setNotice('');setError('');
+  }
+  return <details className="filter-editor-menu" open={open} onToggle={event=>setOpen(event.currentTarget.open)}>
+    <summary>Edit filter slots and focus positions</summary>
     <form onSubmit={async event=>{
       event.preventDefault();
       setBusy(true);setNotice('');setError('');
-      try{await save(slots.map(name=>name.trim()),focus);setDraft(null);setDraftOffsets(null);setNotice('Filter names and offsets saved.')}
-      catch(cause){setError(cause instanceof Error?cause.message:String(cause))}
+      try{
+        await save(slots.map(slot=>slot.id==='none'?'NONE':title(inventory.find(item=>String(item.id)===slot.id)!)),
+          slots.map(slot=>slot.id==='none'?null:Number(slot.id)),slots.map(slot=>slot.id==='none'||slot.position===''?null:Number(slot.position)));
+        setDraft(null);setNotice('Filter slots and focus positions saved.');
+      } catch(cause){setError(cause instanceof Error?cause.message:String(cause))}
       finally{setBusy(false)}
     }}>
       <fieldset className="filter-slots" disabled={disabled||busy}>
         <legend>{names.length} filter slots</legend>
-        {slots.map((name,index)=><div className="filter-slot" key={index}><label>Slot {index+1}
-          <input required maxLength={64} value={name} onChange={event=>{
-            const next=[...slots];next[index]=event.target.value;setDraft(next);setNotice('');setError('');
-          }}/>
-        </label><label>Focus offset (steps)<NumberInput step="1" value={focus[index]} onChange={e=>{
-          const next=[...focus];next[index]=Number(e.target.value);setDraftOffsets(next);
-        }}/></label></div>)}
-        <button disabled={slots.some(name=>!name.trim())}>Save filter settings</button>
+        {slots.map((slot,index)=><div className="filter-slot" key={index}><label>Slot {index+1}
+          <select required value={slot.id} onChange={event=>change(index,{id:event.target.value,position:''})}>
+            <option value="">Choose filter ({names[index]})</option><option value="none">NONE</option>
+            {inventory.map(item=><option key={item.id} value={item.id}>{title(item)}</option>)}
+          </select>
+        </label><label>Focus position (steps)<NumberInput min="0" max="100000000" step="1" disabled={!slot.id||slot.id==='none'} value={slot.position} onChange={e=>change(index,{position:e.target.value})}/></label></div>)}
+        <p className="muted">Select filters from Equipment Database. NONE is an empty slot. Quick Run and Session Planner move to the saved absolute focus position when changing filters. Leave a position blank until measured.</p>
+        <div className="row">
+          <button disabled={slots.some(slot=>slot.id!=='none'&&!inventory.some(item=>String(item.id)===slot.id))}>Save filter settings</button>
+          <button type="button" className="secondary" onClick={()=>{setDraft(null);setNotice('');setError('');setOpen(false)}}>Cancel</button>
+        </div>
       </fieldset>
       {notice&&<p role="status">{notice}</p>}
       {error&&<p role="alert">{error}</p>}

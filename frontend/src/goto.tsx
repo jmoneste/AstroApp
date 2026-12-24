@@ -86,7 +86,7 @@ export function GoTo({api,servers,canOperate,visible=true,onTarget}: {api:Api;se
       <p>{connected?'Mount connected':'Connect and assign the mount in Profile management.'}</p>
       {connected&&state&&Object.entries(state).filter(([key])=>!['connected','motioncontrols','interfaceversion','canpark','atpark'].includes(key)).map(([key,reading])=>
         <div className="result" key={key}><span>{key==='rightascension'?'RA (hours)':key==='declination'?'Declination (°)':key}</span>
-          <b>{reading.error?'Unavailable':String(reading.value)}</b></div>)}
+          <b>{reading.error?'Unavailable':typeof reading.value==='number'?reading.value.toFixed(key==='rightascension'?4:2):typeof reading.value==='boolean'?(reading.value?'Yes':'No'):String(reading.value)}</b></div>)}
       {canOperate&&<div className="row">
         <button className="secondary" disabled={!connected||busy||moving||parked} onClick={()=>command(state?.tracking?.value===true?'tracking-off':'tracking-on')}>
           {state?.tracking?.value===true?'Stop tracking':'Start tracking'}</button>

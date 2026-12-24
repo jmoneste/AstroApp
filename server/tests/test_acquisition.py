@@ -64,6 +64,31 @@ def test_capture_through_local_indi_simulator(state_dir,monkeypatch):
             with fits.open(io.BytesIO(data.content)) as hdus:
                 assert hdus[0].data.ndim==2
                 assert hdus[0].data.dtype==np.uint16
+            submitted=client.post("/api/acquisition",json={"server_id":server,"camera":camera["DeviceNumber"],
+                "target":"INDI simulator flats", "groups":[{"seconds":.05,"frame":"Flat","auto_flat":True}]})
+            assert submitted.status_code==201,submitted.text
+            ident=submitted.json()["id"]
+            prompts=[]
+            for _ in range(450):
+                result=next(j for j in client.get("/api/acquisition").json() if j["id"]==ident)
+                if result["state"] in ("COMPLETED","FAILED"):
+                    break
+                if result["state"] in ("WAITING_COVER","WAITING_LIGHT"):
+                    if not prompts or result["detail"]!=prompts[-1]:
+                        prompts.append(result["detail"])
+                        assert client.post(f"/api/acquisition/{ident}/covered").is_success
+                time.sleep(.1)
+            assert result["state"]=="COMPLETED",result
+            assert prompts and "cover" in prompts[-1].lower()
+            frames=[i["metadata"] for i in client.get("/api/images").json() if i["job_id"]==ident]
+            assert {m["IMAGETYP"] for m in frames}=={"Flat","Dark flat"}
+            assert frames[0]["EXPTIME"]==frames[1]["EXPTIME"]
+            flat=next(m for m in frames if m["IMAGETYP"]=="Flat")
+            assert flat["FLATMEAN"]==pytest.approx(flat["FLATTGT"],rel=.10)
+            assert flat["EXPTIME"]!=.05
+            settings=f"/api/acquisition/flat-settings/{server}/{camera['DeviceNumber']}"
+            assert client.put(settings,json={"target_percent":40}).is_success
+            assert client.get(settings).json()["target_percent"]==40
         finally:
             client.put(path+"/connection",json={"connected":False})
 
@@ -79,7 +104,7 @@ def test_restart_reconciles_active_jobs_without_starting_hardware(state_dir):
     with TestClient(app) as client:
         authenticate(client)
         jobs = {row["id"]: row for row in client.get("/api/acquisition").json()}
-        assert jobs["old"]["state"] == "FAILED"
+        assert jobs["old"]["state"] == "PAUSED"
         assert jobs["old"]["exposure_ends"] is None
         assert jobs["future"]["state"] == "SCHEDULED"
         assert client.post("/api/acquisition/future/cancel").json()["state"] == "ABORTED"
@@ -121,7 +146,6 @@ def test_mosaic_plan_slews_solves_and_stores_each_panel(state_dir, monkeypatch):
         return {"ra_icrs_deg":solution_ra,"dec_icrs_deg":45}
 
     from astroapp import astronomy
-    monkeypatch.setenv("ASTROAPP_ENABLE_MOUNT_WORKFLOWS","1")
     monkeypatch.setattr(local_indi,"get",fake_get)
     monkeypatch.setattr(local_indi,"devices",fake_devices)
     monkeypatch.setattr(local_indi,"put",fake_put)
@@ -310,7 +334,6 @@ def test_goto_route_uses_guarded_mount_without_physical_commands(state_dir, monk
              "target":{"ra":30,"dec":45}}
     with TestClient(app) as client:
         authenticate(client)
-        monkeypatch.delenv("ASTROAPP_ENABLE_MOUNT_WORKFLOWS", raising=False)
         response = client.put("/api/acquisition/mount/goto", json=point)
         assert response.status_code == 200, response.text
         assert called == ["preflight",30]
@@ -630,7 +653,6 @@ def test_framing_center_endpoint_uses_each_requested_center(state_dir,monkeypatc
     monkeypatch.setattr(motion,"center",center)
     monkeypatch.setattr(local_indi,"get",get)
     monkeypatch.setattr(shutil,"which",lambda program:"/test/solve-field")
-    monkeypatch.setenv("ASTROAPP_ENABLE_MOUNT_WORKFLOWS","1")
     with TestClient(app) as client:
         authenticate(client)
         mount={"server_id":1,"number":2,"latitude":10,"longitude":-84,"elevation":0,
@@ -1022,7 +1044,8 @@ def test_bulk_gallery_deletion_reports_partial_results(state_dir):
         assert not client.get("/api/images").json()
 
 
-def test_side_by_side_switches_filters_and_refocuses_once_before_next_light(state_dir,monkeypatch):
+@pytest.mark.parametrize("absolute_positions", [False, True])
+def test_side_by_side_switches_filters_and_refocuses_once_before_next_light(state_dir,monkeypatch,absolute_positions):
     from astroapp import focus
     events = []
     selected_slot = 0
@@ -1058,10 +1081,21 @@ def test_side_by_side_switches_filters_and_refocuses_once_before_next_light(stat
     monkeypatch.setattr(local_indi,"put",write)
     monkeypatch.setattr(local_indi,"camera_image",image)
     monkeypatch.setattr(focus,"automatic_refocus",refocus)
+    if absolute_positions:
+        from astroapp import filter_settings
+        class Device:
+            def __init__(self,*args): pass
+            async def initialize(self): return 5000
+            async def read(self,member,optional=False): return True
+            async def move(self,position,stop): events.append(("position",position))
+        monkeypatch.setattr(focus,"FocusDevice",Device)
+        monkeypatch.setattr(filter_settings,"read",lambda wheel,names:[{"position":5000},{"position":4800}])
     with TestClient(app) as client:
         authenticate(client)
         common={"server_id":1,"target":"Fixture","filterwheel":3,
                 "groups":[{"seconds":.1,"filter_slot":0},{"seconds":.1,"filter_slot":1}]}
+        if absolute_positions:
+            common.update(workspace="autorun",focus_focuser=4)
         result=client.post("/api/acquisition/parallel",json={"plans":[
             {**common,"camera":1,"refocus":{"camera":1,"focuser":4,"at_start":True,"after_filter":True}},
             {**common,"camera":2},
@@ -1070,7 +1104,11 @@ def test_side_by_side_switches_filters_and_refocuses_once_before_next_light(stat
         for job in result.json()["ids"]:
             outcome=wait_for_job(client,job)
             assert outcome["state"]=="COMPLETED",outcome
-        assert events==[("focus",0),("exposure",0),("exposure",0),("filter",1),("focus",1),("exposure",1),("exposure",1)]
+        expected=[("focus",0),("exposure",0),("exposure",0),("filter",1),("focus",1),("exposure",1),("exposure",1)]
+        if absolute_positions:
+            expected.insert(4,("position",4800))
+            expected.insert(0,("position",5000))
+        assert events==expected
         assert sorted(row["metadata"]["FILTER"] for row in client.get("/api/images").json())==["L","L","R","R"]
 
 
@@ -1181,19 +1219,19 @@ def test_support_trace_collects_events_and_stops(state_dir):
         assert client.get(path).json() == {"started_at": None, "events": 0}
 
 
-@pytest.mark.parametrize("model,sensor,special", [
-    ("ZWO CCD ASI294MC", "", True),
-    ("ZWO CCD ASI294MC Pro 1", "", True),
-    ("PlayerOne CCD Artemis-C Pro", "", True),
-    ("Toupcam ATR294C", "", True),
-    ("QHY294C", "", True),
-    ("Generic CCD", "Sony IMX294CJK", True),
-    ("ZWO CCD ASI294MM Pro", "IMX492", False),
-])
-def test_automatic_flat_adu_window(model, sensor, special):
-    from astroapp.acquisition import flat_adu_window
-    expected = (24000, 20400, 27600) if special else tuple(65535 * fraction for fraction in (.5, .40, .60))
-    assert flat_adu_window(model, sensor, 65535) == pytest.approx(expected)
+@pytest.mark.parametrize("model,red,green", [("ASI294MM",16000,32000),("ASI294MC",16000,32000),("Poseidon",21845,43691)])
+def test_flat_raw_mean(model,red,green):
+    from astroapp import flats
+    raw=np.zeros((60,60),dtype=np.uint16)
+    center=raw[20:40,20:40]
+    center[::2,::2]=center[1::2,1::2]=red
+    center[::2,1::2]=center[1::2,::2]=green
+    measured=flats.measure(raw,65535,"RGGB")
+    assert measured.channels=={"R":red,"G1":green,"G2":green,"B":red}
+    target=flats.target_fraction(model,None,flats.Settings())*65535
+    assert measured.mean==pytest.approx(target,abs=1)
+    assert measured.factor(target,0) is None
+    assert flats.measure(raw,65535,"GRBG").channels["G1"]==red
 
 
 def test_capture_file_browser_copy_move_delete_and_offline_volumes(state_dir, monkeypatch):
@@ -1660,25 +1698,33 @@ def test_manual_plan_mismatch_is_rejected_before_queueing(state_dir,monkeypatch)
         assert client.get("/api/acquisition").json()==[]
 
 
-def test_flat_wizard_checks_all_color_channels_and_reduces_exposure():
-    from astroapp.acquisition import flat_measurement, flat_adu_window, flat_exposure_factor
-    pixels = np.full((80,80), 33595, dtype=np.uint16)
-    pixels[::2,1::2] = pixels[1::2,::2] = 65535
-    pixels[1::2,1::2] = 50670
-    medians, clipped = flat_measurement(pixels,65535,"RGGB")
-    window = flat_adu_window("Poseidon-C",None,65535)
-    assert medians == {"R":33595,"G":65535,"B":50670}
-    assert clipped == 1
-    assert flat_exposure_factor(medians,clipped,*window) == pytest.approx(.5)
-    assert flat_exposure_factor({"R":48000,"G":50000,"B":52000},0,*window) < 1
-    assert flat_exposure_factor({"R":29500,"G":32000,"B":36500},0,*window) is None
-    assert flat_exposure_factor({"R":12853,"G":32675,"B":18911},0,*window) is None
-    assert flat_exposure_factor({"R":14953,"G":38515,"B":22300},0,*window) is None
-    assert flat_exposure_factor({"R":14000,"G":33000,"B":25000},0,*window) is None
-    assert flat_exposure_factor({"R":7443,"G":32776,"B":24906},0,*window) is None
-    assert flat_exposure_factor({"R":8243,"G":36065,"B":27352},0,*window) is None
-    with pytest.raises(ValueError,match="too little signal"):
-        flat_exposure_factor({"R":500,"G":33000,"B":25000},0,*window)
+def test_flat_mono_offset_limits_and_saturation():
+    from astroapp import flats
+    raw=np.full((60,60),12000,dtype=np.uint16)
+    measured=flats.measure(raw,65535)
+    assert measured.factor(24000,2000)==pytest.approx(2.2)
+    assert flats.measure(np.full_like(raw,65535),65535).factor(24000,0)==.5
+    raw[::2,::2]=55000
+    assert flats.measure(raw,65535,"RGGB").factor(24000,0)==.5
+    assert flats.full_scale(raw.astype(np.uint8),65535)==255
+    assert flats.full_scale(raw,4095)==4095
+    assert flats.target_fraction("ASI294MC",None,flats.Settings(target_percent=40))==.4
+
+
+def test_flat_panel_bisection():
+    import asyncio
+    from astroapp import flats
+    class Panel:
+        low, high, level = 0,100,0
+        async def set(self,level):
+            self.level=round(level)
+    panel=Panel()
+    async def probe(seconds,attempt):
+        assert seconds==5
+        pixels=np.full((60,60),min(65535,round(65535*(panel.level/100)**2)),dtype=np.uint16)
+        return flats.measure(pixels,65535),None
+    assert asyncio.run(flats.tune(probe,.5,5,.1,10,panel))[0]==5
+    assert panel.level==pytest.approx(71,abs=2)
 
 
 def test_visibility_excludes_below_horizon_and_short_window(state_dir):
@@ -1695,3 +1741,75 @@ def test_visibility_excludes_below_horizon_and_short_window(state_dir):
         assert result.status_code==200
         assert [target["name"] for target in result.json()["targets"]]==["North"]
         assert client.get("/api/catalog/objects?q=Sh2-155").json()[0]["name"]=="Sh2-155"
+
+
+def test_connect_all_discovers_devices_for_new_empty_saved_profile(state_dir, monkeypatch):
+    connected = set()
+    scans = []
+
+    async def discover(url, *, only=None):
+        scans.append(only)
+        return [{"DeviceType":"camera","DeviceNumber":1,"DeviceName":"New camera"},
+                {"DeviceType":"focuser","DeviceNumber":2,"DeviceName":"New focuser"}]
+
+    async def read(url, path, **kwargs):
+        return path in connected
+
+    async def write(url, path, **params):
+        connected.add(path)
+
+    monkeypatch.setattr(local_indi, "refresh_devices", discover)
+    monkeypatch.setattr(local_indi, "get", read)
+    monkeypatch.setattr(local_indi, "put", write)
+    with TestClient(app) as client:
+        authenticate(client)
+        with connection() as db:
+            ident = db.execute("INSERT INTO rig_profiles(name,configuration) VALUES(?,?)",
+                               ("New profile", json.dumps({"slots": {}}))).lastrowid
+        response = client.post("/api/profiles/connect", json={"profile_id": ident, "slots": {}, "discover_all": True})
+        assert response.status_code == 200
+        assert response.json() == {"errors": {}, "verified": 2, "slots": {"main": 1, "eaf": 2}}
+        assert scans == [None]
+        assert connected == {"/devices/camera/1/connected", "/devices/focuser/2/connected"}
+
+
+@pytest.mark.parametrize("seconds,slow", [(1.048576, False), (2, True), (None, None)])
+def test_usb_write_speed_cleans_up_and_preserves_existing_files(state_dir, monkeypatch, seconds, slow):
+    from types import SimpleNamespace
+    from astroapp import acquisition, capture_files
+
+    drive = state_dir / "usb"
+    drive.mkdir()
+    existing = drive / "speedtest.bin"
+    existing.write_bytes(b"existing data")
+    with capture_files.directory(drive) as fd:
+        mount_id = next(line.split()[1] for line in capture_files.Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines()
+                        if line.startswith("mnt_id:"))
+    mount = {"id": f"{mount_id}:{drive}", "path": str(drive), "usb": True, "writable": True}
+    monkeypatch.setattr(acquisition, "mounted_storage", lambda: [mount])
+    if seconds is not None:
+        times = iter([0, seconds])
+        monkeypatch.setattr(capture_files, "time", SimpleNamespace(perf_counter=lambda: next(times)))
+
+    def sync(fd):
+        assert capture_files.os.fstat(fd).st_size == 100 * 1024**2
+        if seconds is None:
+            raise OSError("USB write failed")
+
+    with TestClient(app) as client:
+        url = "/api/acquisition/files/usb-speed"
+        data = {"mount_id": mount["id"]}
+        assert client.post(url, json=data).status_code == 401
+        authenticate(client)
+        assert client.post(url, json={"mount_id": "/tmp"}).status_code == 409
+        with monkeypatch.context() as mock:
+            mock.setattr(capture_files.os, "fsync", sync)
+            response = client.post(url, json=data)
+        if seconds is None:
+            assert response.status_code == 409
+        else:
+            assert response.status_code == 200
+            assert response.json()["mb_per_second"] == pytest.approx(104.8576 / seconds)
+            assert response.json()["slow"] is slow
+        assert list(drive.iterdir()) == [existing]
+        assert existing.read_bytes() == b"existing data"

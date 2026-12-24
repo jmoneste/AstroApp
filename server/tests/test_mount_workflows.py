@@ -252,3 +252,34 @@ def test_center_selects_and_restores_filter_on_failure(monkeypatch):
     with pytest.raises(ValueError,match="solver failed"):
         asyncio.run(motion.center(SimpleNamespace(url="indi"),mount,motion.Pointing(ra=1,dec=1),asyncio.Event(),lambda *_:None))
     assert actions==[1,2]
+
+
+@pytest.mark.parametrize("measured_ra", [119.9, 110])
+def test_reframe_solves_before_slew_and_limits_adjustments(monkeypatch, measured_ra):
+    actions=[]
+    class MountFixture:
+        config=config()
+        async def belief(self):
+            return motion.Pointing(ra=120.4,dec=45).sky()
+        async def check_target_altitude(self,target):
+            pass
+        async def slew(self,target,stop,*,correction_deg):
+            actions.append(("slew",target.ra.deg,correction_deg))
+    class Camera:
+        async def read(self,member):
+            return 1920
+    async def probe(*args,**kwargs):
+        actions.append(("solve",))
+        return {"ra_icrs_deg":measured_ra if len(actions)==1 else 120,"dec_icrs_deg":45},datetime.now(timezone.utc)
+    monkeypatch.setattr(motion,"probe",probe)
+    monkeypatch.setattr(motion,"solve_defaults",motion.SolveDefaults)
+    run=motion.center(Camera(),MountFixture(),motion.Pointing(ra=120,dec=45),asyncio.Event(),lambda *_:None,reframe=True)
+    if measured_ra==110:
+        with pytest.raises(ValueError,match="larger move"):
+            asyncio.run(run)
+        assert actions==[("solve",)]
+    else:
+        asyncio.run(run)
+        assert [action[0] for action in actions]==["solve","slew","solve"]
+        assert actions[1][1]==pytest.approx(120.5,abs=.001)
+        assert actions[1][2]==pytest.approx(.07071,abs=.001)

@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from . import diagnostic_trace
 from . import acquisition, guiding, local_indi
 from .guide_measurements import guide_stars
-from .images import jpeg_preview, bayer_at_origin, preview_white_balance_enabled
+from .images import jpeg_preview, bayer_at_origin, debayer, preview_white_balance_enabled
 from .security import require_session
 
 router = APIRouter(prefix="/api/focus", dependencies=[Depends(require_session)])
@@ -49,10 +49,57 @@ class FocusRun:
 run = FocusRun()
 
 
-def focus_stars(data, maximum):
-    if data.ndim==3:
-        data = data.mean(axis=-1)
-    return guide_stars(data,maximum,hfd_min=.8,hfd_max=35,aperture=20,limit=30)
+def focus_stars(data, maximum, bayer=None):
+    linear = debayer(data, bayer) if bayer and data.ndim == 2 else data
+    if linear.ndim == 3:
+        linear = linear.mean(axis=-1)
+    stars = guide_stars(linear, maximum, snr_min=5, hfd_min=.8, hfd_max=44, aperture=24, limit=45)
+    if linear is data:
+        return stars
+    # Interpolation can hide clipping in a single Bayer channel.
+    return [star for star in stars if data[round(star["y"])-2:round(star["y"])+3,
+                                          round(star["x"])-2:round(star["x"])+3].max() < maximum*.98]
+
+
+def find_focus_star(pixels, maximum, bayer, previous):
+    height, width = pixels.shape[:2]
+    if previous:
+        centers = [previous]
+        radius = 192
+    else:
+        radius = 640
+        centers = [(width/2, height/2)]
+        # Overlapping windows cover the rest of the sensor if the center
+        # has no suitable star. Keep photometry at native pixel scale.
+        centers.extend(sorted(((min(x,width-1),min(y,height-1))
+                               for y in range(radius,height+radius,1100) for x in range(radius,width+radius,1100)),
+                              key=lambda p: math.hypot(p[0]-width/2,p[1]-height/2)))
+    for cx, cy in centers:
+        left, top = max(0,int(cx)-radius), max(0,int(cy)-radius)
+        crop = pixels[top:min(height,int(cy)+radius),left:min(width,int(cx)+radius)]
+        if min(crop.shape[:2]) < 56:
+            continue
+        pattern = bayer_at_origin(0,0,left,top,bayer) if bayer else None
+        stars = focus_stars(crop,maximum,pattern)
+        for star in stars:
+            star["x"] += left
+            star["y"] += top
+        if previous:
+            nearby = [star for star in stars if math.hypot(star["x"]-cx,star["y"]-cy)<=72]
+            return min(nearby,key=lambda star: math.hypot(star["x"]-cx,star["y"]-cy),default=None)
+        if stars:
+            return max(stars,key=lambda star: star["snr"]*star["roundness"])
+    return None
+
+
+async def focus_bayer(camera):
+    pattern = await camera.read("cfapattern",optional=True)
+    if pattern not in {"RGGB","BGGR","GRBG","GBRG"} or await camera.read("binx") != 1 or await camera.read("biny") != 1:
+        return None
+    return bayer_at_origin(await camera.read("bayeroffsetx",optional=True) or 0,
+                          await camera.read("bayeroffsety",optional=True) or 0,
+                          await camera.read("startx",optional=True) or 0,
+                          await camera.read("starty",optional=True) or 0,pattern)
 
 
 def focus_minimum(samples):
@@ -126,6 +173,7 @@ class FocusDevice:
         if not await self.read("connected") or not await self.read("absolute") or await self.read("ismoving"):
             raise ValueError("Connect an idle focuser with absolute position control")
         self.maximum=int(await self.read("maxstep"))
+        self.minimum=int(await self.read("minstep",optional=True) or 0)
         self.increment=int(await self.read("maxincrement"))
         if self.user_limit is not None:
             self.maximum=min(self.maximum,self.user_limit)
@@ -134,7 +182,7 @@ class FocusDevice:
         return int(await self.read("position"))
 
     async def move(self,target,stop):
-        if not 0<=target<=self.maximum:
+        if not self.minimum<=target<=self.maximum:
             raise ValueError("Focus target exceeds the selected travel limit")
         while True:
             acquisition.motion.ensure_not_cancelled(stop)
@@ -155,6 +203,10 @@ class FocusDevice:
                 if time.monotonic()>deadline:
                     raise ValueError("The focuser did not reach the requested position")
                 await asyncio.sleep(.1)
+            await asyncio.sleep(.3)
+            acquisition.motion.ensure_not_cancelled(stop)
+            if await self.read("ismoving") or int(await self.read("position"))!=next_position:
+                raise ValueError("The focuser position changed after the driver reported it had settled")
 
 
 def update(**fields):
@@ -170,7 +222,7 @@ async def execute(command,camera,focuser,origin,geometry,session=None):
     samples=[]
     moved=False
 
-    async def capture(position, strict=False):
+    async def capture(position):
         nonlocal star_position
         acquisition.motion.ensure_not_cancelled(focus_run.stop)
         update(state="Exposing",position=position)
@@ -188,33 +240,32 @@ async def execute(command,camera,focuser,origin,geometry,session=None):
                 if await camera.read("canabortexposure",optional=True):
                     await camera.write("abortexposure")
             raise
-        # Use bounded cutouts for photometry. Search the central field initially, then follow the same star.
-        cx,cy=star_position or (width/2,height/2)
-        radius=112 if star_position else 640
-        left,top=max(0,int(cx)-radius),max(0,int(cy)-radius)
-        crop=pixels[top:min(height,int(cy)+radius),left:min(width,int(cx)+radius)]
-        stars=await asyncio.to_thread(focus_stars,crop,maximum) if min(crop.shape[:2])>=42 else []
-        for star in stars:
-            star["x"]+=left
-            star["y"]+=top
-        if star_position:
-            stars=[star for star in stars if np.hypot(star["x"]-cx,star["y"]-cy)<=30]
-            stars.sort(key=lambda star:np.hypot(star["x"]-cx,star["y"]-cy))
-        star=stars[0] if star_position and stars else max(stars,key=lambda item:item["snr"]*item["roundness"],default=None)
+        star = await asyncio.to_thread(find_focus_star,pixels,maximum,bayer,star_position)
         if star:
             star_position=(star["x"],star["y"])
         focus_run.star_image=None
         if star and interactive:
             x,y=round(star["x"]),round(star["y"])
-            stamp=pixels[max(0,y-22):y+23,max(0,x-22):x+23]
-            focus_run.star_image=await asyncio.to_thread(jpeg_preview,stamp,max_width=64,max_height=64,max_adu=maximum)
+            left, top = max(0,x-22), max(0,y-22)
+            stamp=pixels[top:y+23,left:x+23]
+            pattern=bayer_at_origin(0,0,left,top,bayer) if bayer else None
+            focus_run.star_image=await asyncio.to_thread(jpeg_preview,stamp,max_width=64,max_height=64,max_adu=maximum,bayer=pattern)
         if interactive:
             focus_run.image=await asyncio.to_thread(jpeg_preview,pixels,max_width=1400,max_height=1000,bayer=bayer,max_adu=maximum,
                                                        white_balance=bool(bayer or pixels.ndim==3) and preview_white_balance_enabled(command.camera))
         update(star=star,frame=time.time(),width=width,height=height)
-        if strict and not star:
-            raise ValueError("No usable unsaturated star was found. Focus roughly or adjust exposure and try again.")
         return star
+
+    async def sample(position):
+        for attempt in range(2):
+            star = await capture(position)
+            if star:
+                return star
+            if not attempt:
+                update(state="Retrying star measurement")
+        if star_position:
+            raise ValueError(f"Lost the focus star at position {position} after two exposures. Check tracking or reduce the focus step.")
+        raise ValueError("No usable unsaturated star was found across the frame. Check rough focus and exposure.")
 
     async def move(target):
         nonlocal moved
@@ -226,67 +277,95 @@ async def execute(command,camera,focuser,origin,geometry,session=None):
     try:
         if command.action=="autofocus":
             sign=command.direction
+            minimum = getattr(focuser,"minimum",0)
             first=origin+sign*command.step*command.initial_steps
-            if not 0<=first+sign*command.backlash<=focuser.maximum or not 0<=origin-sign*2*command.step<=focuser.maximum:
+            if not minimum<=first+sign*command.backlash<=focuser.maximum or not minimum<=origin-sign*2*command.step<=focuser.maximum:
+                sign = -sign
+                first=origin+sign*command.step*command.initial_steps
+            if not minimum<=first+sign*command.backlash<=focuser.maximum or not minimum<=origin-sign*2*command.step<=focuser.maximum:
                 raise ValueError("The autofocus sweep or backlash adjustment exceeds focuser travel")
-            baseline=await capture(origin,strict=True)
-            if command.backlash:
-                await move(first+sign*command.backlash)
-            position=first
+            baseline=await sample(origin)
             best=None
-            for _ in range(command.initial_steps+15):
-                if not 0<=position<=focuser.maximum:
+            for sweep in range(2):
+                if command.backlash:
+                    await move(first+sign*command.backlash)
+                position=first
+                retry=False
+                samples.clear()
+                for _ in range(command.initial_steps+15):
+                    if not minimum<=position<=focuser.maximum:
+                        break
+                    await move(position)
+                    measurement=await sample(position)
+                    samples.append({"position":position,**measurement})
+                    update(samples=samples.copy())
+                    best=focus_minimum(samples)
+                    if best is not None:
+                        break
+                    if not sweep and len(samples)==3 and samples[0]["hfd"]<samples[1]["hfd"]<samples[2]["hfd"] and samples[2]["hfd"]>samples[0]["hfd"]*1.08:
+                        extended=first+sign*command.step*max(3,command.initial_steps)
+                        if minimum<=extended+sign*command.backlash<=focuser.maximum:
+                            update(state="Extending focus sweep",position=position)
+                            first=extended
+                            retry=True
+                            break
+                    position-=sign*command.step
+                if not retry:
                     break
-                await move(position)
-                measurement=await capture(position,strict=True)
-                samples.append({"position":position,**measurement})
-                update(samples=samples.copy())
-                best=focus_minimum(samples)
-                if best is not None:
-                    break
-                position-=sign*command.step
             if best is None:
                 raise ValueError("The sweep did not bracket a reliable minimum. Adjust the step size or rough focus.")
-            approach=best+sign*command.backlash
-            if not 0<=approach<=focuser.maximum:
-                raise ValueError("The best position leaves no room for backlash compensation")
-            if command.backlash:
+            measured_point=min(samples,key=lambda point:point["hfd"])
+            threshold=min(baseline["hfd"]*1.15,measured_point["hfd"]*1.25)
+            for candidate in dict.fromkeys((best,measured_point["position"])):
+                # Return via the sampled flank even when no backlash has been
+                # entered. The verification must use the same approach as the sweep.
+                approach=first+sign*command.backlash
                 await move(approach)
-            await move(best)
-            verified=await capture(best,strict=True)
-            measured_best=min(point["hfd"] for point in samples)
-            if verified["hfd"]>min(baseline["hfd"]*1.15,measured_best*1.25):
-                raise ValueError("The verification image did not confirm best focus")
-            update(best=best)
+                await move(candidate)
+                verified=await sample(candidate)
+                update(verification={"position":candidate,"hfd":verified["hfd"],"limit":threshold})
+                if verified["hfd"]<=threshold:
+                    update(best=candidate)
+                    break
+            else:
+                raise ValueError(f"Focus verification measured {verified['hfd']:.2f} px HFD at {candidate}; expected at most {threshold:.2f} px. Check focuser backlash or slippage.")
         elif command.action=="backlash":
             span = command.step*max(4,command.initial_steps)
-            lower, upper = origin-span, origin+span
-            margin = command.step*2
-            if lower-margin<0 or upper+margin>focuser.maximum:
-                raise ValueError("Insufficient focuser travel for the backlash sweep around the starting position")
-            await capture(origin, strict=True)
-            sweeps = []
-            for direction in (1,-1):
-                start, end = (lower,upper) if direction == 1 else (upper,lower)
-                await move(start-direction*margin)
-                sweep = []
-                for position in range(start,end+direction,direction*command.step):
-                    await move(position)
-                    star = await capture(position,strict=True)
-                    point = {"position":position,"direction":direction,**star}
-                    sweep.append(point)
-                    samples.append(point)
-                    update(samples=samples.copy())
-                sweeps.append(sweep)
-            result = await asyncio.to_thread(measure_backlash,*sweeps,command.step)
+            margin = max(command.step*2, command.backlash)
+            midpoint = origin
+            await sample(origin)
+            for attempt in range(2):
+                lower, upper = midpoint-span, midpoint+span
+                if lower-margin<getattr(focuser,"minimum",0) or upper+margin>focuser.maximum:
+                    raise ValueError("Insufficient focuser travel for both backlash sweeps and take-up moves")
+                sweeps = []
+                samples.clear()
+                for direction in (1,-1):
+                    start, end = (lower,upper) if direction == 1 else (upper,lower)
+                    await move(start-direction*margin)
+                    sweep = []
+                    for position in range(start,end+direction,direction*command.step):
+                        await move(position)
+                        star = await sample(position)
+                        point = {"position":position,"direction":direction,**star}
+                        sweep.append(point)
+                        samples.append(point)
+                        update(samples=samples.copy())
+                    sweeps.append(sweep)
+                minima = [min(sweep,key=lambda row:row["hfd"])["position"] for sweep in sweeps]
+                if not attempt and (max(minima)<=lower+command.step or min(minima)>=upper-command.step):
+                    midpoint = round(sum(minima)/2)
+                    continue
+                result = await asyncio.to_thread(measure_backlash,*sweeps,command.step)
+                break
             # Restore rough focus with the measured clearance in the final
             # autofocus approach direction.
             approach = origin+command.direction*result["recommended"]
-            if not 0<=approach<=focuser.maximum:
+            if not getattr(focuser,"minimum",0)<=approach<=focuser.maximum:
                 raise ValueError("Insufficient travel to restore focus with measured backlash")
             await move(approach)
             await move(origin)
-            await capture(origin,strict=True)
+            await sample(origin)
             update(backlash_result=result)
         elif command.action=="loop":
             position=origin
@@ -364,7 +443,7 @@ async def automatic_refocus(policy,camera,server,stop):
     if not 0<width*height<=80_000_000:
         raise ValueError("Camera dimensions exceed autofocus limits")
     session=FocusRun(stop=stop)
-    await execute(command,camera,focuser,origin,(width,height,maximum,None),session)
+    await execute(command,camera,focuser,origin,(width,height,maximum,await focus_bayer(camera)),session)
     acquisition.motion.ensure_not_cancelled(stop)
     if session.state.get("state")!="Completed":
         raise ValueError(session.state.get("error") or "Autofocus failed")
@@ -409,12 +488,7 @@ async def start(command:FocusCommand):
             width,height,maximum=await camera.read("numx"),await camera.read("numy"),await camera.read("maxadu")
             if not 0<width*height<=80_000_000:
                 raise ValueError("Camera dimensions exceed focus limits")
-            pattern=await camera.read("cfapattern",optional=True)
-            if pattern and await camera.read("binx")==await camera.read("biny")==1:
-                pattern=bayer_at_origin(await camera.read("bayeroffsetx"),await camera.read("bayeroffsety"),
-                                        await camera.read("startx"),await camera.read("starty"),pattern)
-            else:
-                pattern=None
+            pattern=await focus_bayer(camera)
         except ValueError as exc:
             raise HTTPException(409,str(exc)) from exc
         coordinator.mount_job="focus"
@@ -425,6 +499,92 @@ async def start(command:FocusCommand):
         run.state={"state":"Preparing","position":origin,"samples":[],"camera":command.camera,"focuser":command.focuser,
                    "maximum":focus.maximum if focus else None,"action":command.action}
         run.task=asyncio.create_task(execute(command,camera,focus,origin,(width,height,maximum,pattern)))
+    return run.state
+
+
+class FilterFocusCommand(BaseModel):
+    profile_id: int = Field(ge=1)
+    server: int = Field(ge=1)
+    exposure: float = Field(default=2, ge=.05, le=30)
+    step: int = Field(default=50, ge=1, le=10000)
+    initial_steps: int = Field(default=4, ge=1, le=8)
+    backlash: int = Field(default=0, ge=0, le=10000)
+    limit: int | None = Field(default=None, ge=1)
+    reverse: bool = False
+
+
+async def measure_filter_positions(command, camera, wheel, focuser, slots, original_slot, origin):
+    from . import filter_settings
+    from .refocus import RefocusPolicy
+    stop = run.stop
+    device = FocusDevice(camera.url, focuser, command.limit)
+    try:
+        await device.initialize()
+        for index, slot in enumerate(slots):
+            if slot["name"].strip().upper() == "NONE":
+                continue
+            acquisition.motion.ensure_not_cancelled(stop)
+            run.state.update(state="Focusing", current_filter=slot["name"])
+            await acquisition.prepare_filter(camera.url, wheel, index, stop)
+            if slot["position"] is not None:
+                await device.move(slot["position"], stop)
+            policy = RefocusPolicy(focuser=focuser,camera=run.state["camera"],exposure=command.exposure,
+                                   step=command.step,initial_steps=command.initial_steps,backlash=command.backlash,
+                                   limit=command.limit,reverse=command.reverse)
+            best = await automatic_refocus(policy,camera,command.server,stop)
+            slot["position"] = best
+            filter_settings.save(wheel, slots, profile_id=command.profile_id)
+            run.state["results"] = [dict(item) for item in slots]
+        await acquisition.prepare_filter(camera.url, wheel, original_slot, stop)
+        await device.move(slots[original_slot]["position"] if slots[original_slot]["position"] is not None else origin, stop)
+        run.state.update(state="Completed",current_filter=None)
+    except Exception as exc:
+        run.state.update(state="Stopped" if stop.is_set() else "Failed", error=str(exc))
+        try:
+            await acquisition.prepare_filter(camera.url,wheel,original_slot,asyncio.Event())
+            await device.move(origin, asyncio.Event())
+        except Exception as restore:
+            run.state["error"] += f" · Could not restore original filter and focus: {restore}"
+    finally:
+        acquisition.coordinator.mount_job = None
+
+
+@router.post("/filter-positions",status_code=202)
+async def start_filter_positions(command: FilterFocusCommand):
+    from .database import connection
+    from . import filter_settings
+    coordinator = acquisition.coordinator
+    async with coordinator.controls:
+        if coordinator.active or coordinator.mount_job or coordinator.video_cameras or not await coordinator.accessories_idle():
+            raise HTTPException(409, "Stop active acquisition, video or accessory motion first")
+        with connection() as db:
+            row = db.execute("SELECT configuration FROM rig_profiles WHERE id=?", (command.profile_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Choose a saved profile")
+        assigned = json.loads(row[0]).get("slots", {})
+        if not all(assigned.get(role) for role in ("main","efw","eaf")):
+            raise HTTPException(409, "Assign a main camera, EFW and EAF in the profile")
+        camera = acquisition.Camera(acquisition.server_url(command.server), assigned["main"])
+        if guiding.guider.camera == assigned["main"]:
+            raise HTTPException(409, "The main camera is reserved by guiding")
+        try:
+            if not await camera.read("connected") or await camera.read("camerastate") != 0:
+                raise ValueError("Connect an idle imaging camera")
+            original_slot, _, _ = await acquisition.prepare_filter(camera.url, assigned["efw"], None, asyncio.Event())
+            names = await local_indi.get(camera.url, f"/devices/filterwheel/{assigned['efw']}/names")
+            slots = filter_settings.read(assigned["efw"], names)
+            if any(slot["filter_id"] is None and slot["name"].upper() != "NONE" for slot in slots):
+                raise ValueError("Assign every filter or NONE in the EFW filter settings first")
+            if all(slot["name"].upper() == "NONE" for slot in slots):
+                raise ValueError("Assign at least one installed filter")
+            origin = await FocusDevice(camera.url, assigned["eaf"], command.limit).initialize()
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        coordinator.mount_job = "focus"
+        run.stop = asyncio.Event()
+        run.state = {"state":"Preparing", "action":"filter-positions", "camera":assigned["main"],
+                     "focuser":assigned["eaf"], "filterwheel":assigned["efw"], "results":slots, "current_filter":None}
+        run.task = asyncio.create_task(measure_filter_positions(command,camera,assigned["efw"],assigned["eaf"],slots,original_slot,origin))
     return run.state
 
 

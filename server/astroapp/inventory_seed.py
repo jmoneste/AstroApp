@@ -16,7 +16,7 @@ ITEMS = [
     ("Telescope", "Askar", "140 APO"), ("Telescope", "William Optics", "RedCat 71"),
     ("Telescope", "William Optics", "ZenithStar 61 II"), ("Camera lens", "Rokinon", "135 mm f/2"), ("Telescope", "Lunt", "LS50"),
     ("Main camera", "ZWO", "ASI2600MC Pro"), ("Main camera", "ZWO", "ASI533MC Pro"), ("Main camera", "ZWO", "ASI294MC Pro"),
-    *[("Main camera", "ZWO", "ASI294MM Pro") for _ in range(3)], ("Main camera", "ZWO", "ASI715MC"),
+    ("Main camera", "ZWO", "ASI294MM Pro"), ("Main camera", "ZWO", "ASI715MC"),
     ("Main camera", "Player One", "Poseidon C"), ("Main camera", "Player One", "Poseidon-M Pro"), ("Main camera", "Player One", "Apollo M Mini"),
     ("Guide camera", "ZWO", "ASI174MM"), ("Guide camera", "ZWO", "ASI120MM Mini"), ("Guide camera", "Player One", "Xena"),
     ("Guide scope", "Svbony", "30 mm guide scope"), ("Guide scope", "Svbony", "60 mm guide scope"), ("Guide scope", "Orion", "CT80"), ("OAG", "Player One", "OAG"),

@@ -1,0 +1,684 @@
+#!/usr/bin/python3 -I
+"""Root service that joins Wi-Fi networks and falls back to a hotspot.
+It also sets the clock when there is no internet time, and controls the VPN.
+
+AstroApp runs without privileges and sends one JSON line per request to
+/run/astroapp-network/control.sock. Changes run here, so a network switch
+finishes (or rolls back) even when the browser loses its connection.
+NetworkManager stores the Wi-Fi passwords. They are never put on a command
+line, returned to AstroApp or written to the log."""
+import grp
+import json
+import logging
+import os
+import re
+import secrets
+import socketserver
+import subprocess
+import threading
+import time
+import uuid
+from pathlib import Path
+
+SOCKET = Path("/run/astroapp-network/control.sock")
+CONFIG = Path("/var/lib/astroapp-network/hotspot.json")
+PROFILES = Path("/etc/NetworkManager/system-connections")
+HOTSPOT_UUID = "5f0c3f4e-6a0e-4b52-9a39-a57f0a44c0de"
+HOTSPOT_ADDRESS = "10.42.0.1"
+# Seconds without any network before the hotspot starts. A connection attempt
+# in progress gets longer so a slow router does not trigger the hotspot.
+GRACE = 45
+CONNECTING_GRACE = 90
+# How often an unused automatic hotspot pauses to look for a saved network.
+RETRY = 300
+TICK = 5
+log = logging.getLogger("astroapp-network")
+
+
+class NetworkError(Exception):
+    """A message that is safe to show to the operator."""
+
+
+def run(*command, timeout=20):
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False,
+                              env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8"})
+    except FileNotFoundError as exc:
+        raise NetworkError(f"{Path(command[0]).name} is not installed on the server") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise NetworkError("The network service did not answer in time") from exc
+
+
+def fields(line):
+    """Split nmcli terse output, where ':' and '\\' are backslash-escaped."""
+    values, current, escaped = [], "", False
+    for char in line:
+        if escaped:
+            current += char
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == ":":
+            values.append(current)
+            current = ""
+        else:
+            current += char
+    return [*values, current]
+
+
+def check_ssid(ssid):
+    if not isinstance(ssid, str) or not 1 <= len(ssid.encode()) <= 32 or not ssid.isprintable():
+        raise NetworkError("A network name must be 1 to 32 printable characters")
+    return ssid
+
+
+def check_password(password):
+    if not isinstance(password, str) or not re.fullmatch(r"[\x20-\x7e]{8,63}", password):
+        raise NetworkError("A Wi-Fi password must be 8 to 63 plain characters")
+    return password
+
+
+def keyfile(ident, name, ssid, password, *, security="wpa-psk", hidden=False, hotspot=False):
+    # A byte list keeps any legal SSID from being read as keyfile syntax.
+    ssid_bytes = "".join(f"{byte};" for byte in ssid.encode())
+    lines = ["[connection]", f"id={name}", f"uuid={ident}", "type=wifi",
+             f"autoconnect={'false' if hotspot else 'true'}", "", "[wifi]", f"ssid={ssid_bytes}",
+             f"mode={'ap' if hotspot else 'infrastructure'}"]
+    if hotspot:
+        lines.append("band=bg")
+    if hidden:
+        lines.append("hidden=true")
+    if password is not None:
+        escaped = password.replace("\\", "\\\\")
+        escaped = re.sub(r"^ +| +$", lambda spaces: "\\s"*len(spaces[0]), escaped)
+        lines += ["", "[wifi-security]", f"key-mgmt={security}", f"psk={escaped}"]
+        if hotspot:
+            lines += ["proto=rsn;", "pairwise=ccmp;", "group=ccmp;", "pmf=1"]
+    if hotspot:
+        lines += ["", "[ipv4]", "method=shared", f"address1={HOTSPOT_ADDRESS}/24", "", "[ipv6]", "method=disabled"]
+    else:
+        lines += ["", "[ipv4]", "method=auto", "", "[ipv6]", "method=auto"]
+    return "\n".join(lines)+"\n"
+
+
+class Network:
+    """NetworkManager operations. Everything the policy needs from the system."""
+
+    def __init__(self):
+        self.found = []
+        self.scanned_at = None
+
+    def nmcli(self, *arguments, timeout=20):
+        return run("nmcli", *arguments, timeout=timeout)
+
+    def device(self):
+        result = self.nmcli("-t", "-f", "DEVICE,TYPE,STATE,CON-UUID", "device")
+        if result.returncode:
+            return None
+        radios = [entry for entry in map(fields, result.stdout.splitlines()) if len(entry) == 4 and entry[1] == "wifi"]
+        # Prefer a connected radio, then any that NetworkManager can use.
+        radios.sort(key=lambda entry: (not entry[2].startswith("connected"),
+                                       entry[2] in {"unmanaged", "unavailable"}, entry[0]))
+        if not radios:
+            return None
+        name, _, state, active = radios[0]
+        return {"name": name, "state": state, "uuid": active}
+
+    def wired(self):
+        result = run("ip", "-j", "-4", "address", "show", "up", "scope", "global")
+        interfaces = []
+        with_addresses = json.loads(result.stdout or "[]") if not result.returncode else []
+        for item in with_addresses:
+            name = item.get("ifname", "")
+            system = Path("/sys/class/net")/name
+            # Skip bridges, containers and VPNs, which are not a way in on their own.
+            if not name or not (system/"device").exists() or (system/"wireless").exists():
+                continue
+            if item.get("operstate") == "DOWN":
+                continue
+            interfaces += [{"interface": name, "address": address["local"]} for address in item.get("addr_info", [])
+                           if address.get("family") == "inet"]
+        return interfaces
+
+    def wifi_address(self, device):
+        result = self.nmcli("-g", "IP4.ADDRESS", "device", "show", device)
+        return result.stdout.split("/")[0].split("|")[0].strip() or None
+
+    def saved(self):
+        result = self.nmcli("-t", "-f", "UUID,TYPE", "connection", "show")
+        networks = []
+        for entry in map(fields, result.stdout.splitlines()):
+            if len(entry) != 2 or entry[1] != "802-11-wireless" or entry[0] == HOTSPOT_UUID:
+                continue
+            detail = self.nmcli("-t", "-f", "802-11-wireless.ssid,802-11-wireless.mode", "connection", "show", entry[0])
+            values = dict(pair for pair in map(fields, detail.stdout.splitlines()) if len(pair) == 2)
+            if values.get("802-11-wireless.mode", "infrastructure") in {"", "--", "infrastructure"}:
+                networks.append({"uuid": entry[0], "ssid": values.get("802-11-wireless.ssid", "")})
+        return networks
+
+    def scan(self, device, rescan=True):
+        result = self.nmcli("-t", "-f", "SSID,SIGNAL,SECURITY,IN-USE", "device", "wifi", "list", "ifname", device,
+                            "--rescan", "yes" if rescan else "no", timeout=35)
+        if result.returncode:
+            raise NetworkError("The Wi-Fi scan failed. Try again in a few seconds")
+        best = {}
+        for entry in map(fields, result.stdout.splitlines()):
+            if len(entry) != 4 or not entry[0]:
+                continue
+            ssid, signal, security, used = entry
+            signal = int(signal) if signal.isdigit() else 0
+            if ssid not in best or signal > best[ssid]["signal"]:
+                best[ssid] = {"ssid": ssid, "signal": signal, "security": security.strip()}
+        self.found = sorted(best.values(), key=lambda item: -item["signal"])
+        self.scanned_at = time.time()
+        return self.found
+
+    def can_host(self, device):
+        return self.nmcli("-g", "WIFI-PROPERTIES.AP", "device", "show", device).stdout.strip() == "yes"
+
+    def clients(self, device):
+        """Devices joined to the hotspot, or None when that cannot be read."""
+        try:
+            result = run("iw", "dev", device, "station", "dump")
+        except NetworkError:
+            return None
+        return None if result.returncode else sum(line.startswith("Station ") for line in result.stdout.splitlines())
+
+    def write(self, ident, text):
+        path = PROFILES/f"astroapp-{ident}.nmconnection"
+        path.unlink(missing_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as file:
+            file.write(text)
+        if self.nmcli("connection", "load", str(path)).returncode:
+            path.unlink(missing_ok=True)
+            raise NetworkError("NetworkManager did not accept the network settings")
+
+    def delete(self, ident):
+        self.nmcli("connection", "delete", "uuid", ident)
+        (PROFILES/f"astroapp-{ident}.nmconnection").unlink(missing_ok=True)
+
+    def up(self, ident, device, wait=45):
+        result = self.nmcli("-w", str(wait), "connection", "up", "uuid", ident, "ifname", device, timeout=wait+10)
+        if result.returncode:
+            reason = result.stderr.lower()
+            if "secrets were required" in reason or "no secrets" in reason:
+                raise NetworkError("The password was not accepted")
+            if "could not be found" in reason or "no network" in reason:
+                raise NetworkError("The network is out of range")
+            if "ip configuration" in reason:
+                raise NetworkError("The network did not give the server an address")
+            raise NetworkError("The connection could not be made")
+
+    def down(self, ident):
+        self.nmcli("connection", "down", "uuid", ident)
+
+    def radio_on(self):
+        self.nmcli("radio", "wifi", "on")
+
+
+class Clock:
+    def synchronized(self):
+        return run("timedatectl", "show", "--property=NTPSynchronized", "--value").stdout.strip() == "yes"
+
+    def write(self, epoch):
+        time.clock_settime(time.CLOCK_REALTIME, epoch)
+        try:
+            # Keep the time across a power cut when the computer has a clock battery.
+            run("hwclock", "--systohc")
+        except NetworkError:
+            pass
+
+
+class Vpn:
+    """Tailscale. Signing in happens on the owner's own device, through a link."""
+
+    def status(self):
+        try:
+            result = run("tailscale", "status", "--json", "--peers=false")
+        except NetworkError:
+            return {"installed": False}
+        try:
+            data = json.loads(result.stdout)
+        except ValueError:
+            return {"installed": True, "state": "Stopped", "addresses": [], "name": "", "url": ""}
+        me = data.get("Self") or {}
+        return {"installed": True, "state": data.get("BackendState", ""), "url": data.get("AuthURL", ""),
+                "addresses": [ip for ip in me.get("TailscaleIPs") or [] if ":" not in ip],
+                "name": (me.get("DNSName") or "").rstrip(".")}
+
+    def connect(self):
+        # `up` waits for the sign-in, so leave it running and return the link.
+        subprocess.Popen(["/usr/bin/tailscale", "up", "--accept-dns=false", "--timeout=600s"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def disconnect(self):
+        if run("tailscale", "down").returncode:
+            raise NetworkError("The VPN did not disconnect")
+
+
+class Manager:
+    def __init__(self, network, config=CONFIG, sleep=time.sleep, clock=time.monotonic, system_clock=None, vpn=None):
+        self.network = network
+        self.system_clock = system_clock or Clock()
+        self.vpn = vpn or Vpn()
+        self.config = config
+        self.sleep = sleep
+        self.clock = clock
+        # `gate` protects the job slot for an instant. `lock` is held for a whole change.
+        self.gate = threading.Lock()
+        self.lock = threading.RLock()
+        self.job = None
+        self.busy = False
+        self.manual = False
+        self.lost = None
+        self.retried = clock()
+        self.settings = self.load()
+
+    # Settings -----------------------------------------------------------
+    def load(self):
+        try:
+            data = json.loads(self.config.read_text())
+            return {"ssid": check_ssid(data["ssid"]), "password": check_password(data["password"]),
+                    "auto": data["auto"] is True}
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, KeyError, TypeError, NetworkError):
+            log.warning("The hotspot settings could not be read. New ones were created")
+        alphabet = "abcdefghjkmnpqrstuvwxyz23456789"
+        settings = {"ssid": "AstroApp", "password": "".join(secrets.choice(alphabet) for _ in range(12)), "auto": True}
+        self.save(settings)
+        return settings
+
+    def save(self, settings):
+        partial = self.config.with_suffix(".part")
+        partial.unlink(missing_ok=True)
+        with os.fdopen(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+            json.dump(settings, file)
+        os.replace(partial, self.config)
+
+    # Reading ------------------------------------------------------------
+    def status(self):
+        try:
+            device = self.network.device()
+            wired = self.network.wired()
+        except NetworkError as exc:
+            return {"available": False, "reason": str(exc)}
+        base = {"hostname": os.uname().nodename.split(".")[0], "wired": wired, "job": self.job, "busy": self.busy,
+                "hotspot": {"ssid": self.settings["ssid"], "password": self.settings["password"],
+                            "auto": self.settings["auto"], "address": HOTSPOT_ADDRESS, "active": False}}
+        if device is None:
+            return {**base, "available": False, "reason": "No Wi-Fi adapter was found on the server"}
+        if device["state"] == "unmanaged":
+            return {**base, "available": False, "reason": "Ubuntu's netplan settings control this Wi-Fi adapter. "
+                    "Set renderer: NetworkManager under wifis in /etc/netplan, then run sudo netplan try"}
+        hotspot = device["uuid"] == HOTSPOT_UUID
+        connected = device["state"].startswith("connected")
+        saved = self.network.saved()
+        base["hotspot"]["active"] = hotspot and connected
+        current = next((item["ssid"] for item in saved if item["uuid"] == device["uuid"]), None)
+        return {**base, "available": True, "device": device["name"], "saved": saved,
+                "mode": "hotspot" if hotspot and connected else "wifi" if connected else
+                        "connecting" if device["state"].startswith("connecting") else "offline",
+                "ssid": self.settings["ssid"] if hotspot else current,
+                "address": self.network.wifi_address(device["name"]) if connected else None}
+
+    def usable(self):
+        device = self.network.device()
+        if device is None:
+            raise NetworkError("No Wi-Fi adapter was found on the server")
+        if device["state"] == "unmanaged":
+            raise NetworkError("Ubuntu's netplan settings control this Wi-Fi adapter")
+        return device
+
+    def scan(self):
+        device = self.usable()
+        # Most adapters cannot scan while they host the hotspot. Show the list
+        # saved just before it started instead of disconnecting everyone.
+        if not self.busy and device["uuid"] != HOTSPOT_UUID:
+            if self.lock.acquire(blocking=False):
+                try:
+                    self.network.scan(device["name"])
+                finally:
+                    self.lock.release()
+        return {"networks": self.network.found, "scanned_at": self.network.scanned_at,
+                "live": device["uuid"] != HOTSPOT_UUID}
+
+    # Changing -----------------------------------------------------------
+    def begin(self, kind, ssid, work):
+        with self.gate:
+            if self.busy:
+                raise NetworkError("Another network change is still running")
+            self.busy = True
+            self.job = {"kind": kind, "ssid": ssid, "state": "running", "detail": "", "at": time.time()}
+        threading.Thread(target=self.perform, args=(work,), daemon=True).start()
+        return {"job": self.job}
+
+    def perform(self, work):
+        try:
+            # Let the reply reach the browser before its connection drops.
+            self.sleep(2)
+            with self.lock:
+                detail = work() or ""
+            self.finish("done", detail)
+        except NetworkError as exc:
+            self.finish("failed", str(exc))
+        except Exception:
+            log.exception("Network change failed")
+            self.finish("failed", "Unexpected error. See journalctl -u astroapp-network")
+        finally:
+            self.lost = None
+            self.retried = self.clock()
+            self.busy = False
+
+    def finish(self, state, detail):
+        self.job = {**self.job, "state": state, "detail": detail, "at": time.time()}
+        log.info("%s %s: %s", self.job["kind"], state, detail)
+
+    def connect(self, ssid, password=None, hidden=False):
+        check_ssid(ssid)
+        if password is not None:
+            check_password(password)
+        device = self.usable()
+        existing = [item for item in self.network.saved() if item["ssid"] == ssid]
+        seen = next((item for item in self.network.found if item["ssid"] == ssid), None)
+        security = seen["security"] if seen else ""
+        if "802.1X" in security:
+            raise NetworkError("Networks that need a username are not supported")
+        if password is None and security and not existing:
+            raise NetworkError("Enter the password for this network")
+        return self.begin("connect", ssid, lambda: self.switch(device["name"], ssid, password, hidden, existing, security))
+
+    def switch(self, device, ssid, password, hidden, existing, security=""):
+        self.network.radio_on()
+        current = self.network.device() or {"uuid": ""}
+        previous, was_manual = current["uuid"], self.manual
+        created = None
+        try:
+            if password is None and existing:
+                target = existing[0]["uuid"]
+            else:
+                target = created = str(uuid.uuid4())
+                only_wpa3 = "WPA3" in security and "WPA2" not in security
+                self.network.write(target, keyfile(target, f"AstroApp {target[:8]}", ssid, password,
+                                                   security="sae" if only_wpa3 else "wpa-psk", hidden=hidden))
+            if previous == HOTSPOT_UUID:
+                self.network.down(HOTSPOT_UUID)
+                self.wait_for(device, {ssid})
+            self.network.up(target, device)
+        except NetworkError as exc:
+            if created:
+                self.network.delete(created)
+            restored = self.restore(device, previous)
+            self.manual = was_manual and restored == "hotspot"
+            outcome = {"hotspot": "The hotspot is on", "network": "The previous network was restored"}.get(
+                restored, "Wi-Fi is not connected")
+            raise NetworkError(f"{exc}. {outcome}") from exc
+        if created:
+            for item in existing:
+                self.network.delete(item["uuid"])
+        self.manual = False
+        return f"Connected to {ssid}"
+
+    def wait_for(self, device, names, attempts=4):
+        """Rescan until one of the networks is visible after hosting."""
+        for _ in range(attempts):
+            self.sleep(2)
+            try:
+                visible = {item["ssid"] for item in self.network.scan(device)}
+            except NetworkError:
+                continue
+            if names & visible:
+                return names & visible
+        return set()
+
+    def restore(self, device, previous):
+        fallback = HOTSPOT_UUID if self.settings["auto"] and not self.network.wired() else ""
+        for ident in dict.fromkeys((previous, fallback)):
+            if not ident:
+                continue
+            try:
+                if ident == HOTSPOT_UUID:
+                    self.host(device)
+                    return "hotspot"
+                self.network.up(ident, device)
+                return "network"
+            except NetworkError as exc:
+                log.warning("Could not restore the network: %s", exc)
+        return None
+
+    def host(self, device):
+        if not self.network.can_host(device):
+            raise NetworkError("This Wi-Fi adapter cannot create a hotspot")
+        self.network.radio_on()
+        self.network.delete(HOTSPOT_UUID)
+        self.network.write(HOTSPOT_UUID, keyfile(HOTSPOT_UUID, "AstroApp hotspot", self.settings["ssid"],
+                                                 self.settings["password"], hotspot=True))
+        self.network.up(HOTSPOT_UUID, device, wait=30)
+        self.retried = self.clock()
+
+    def start_hotspot(self):
+        device = self.usable()
+
+        def work():
+            previous = device["uuid"]
+            try:
+                if previous != HOTSPOT_UUID:
+                    try:
+                        self.network.scan(device["name"])
+                    except NetworkError:
+                        pass
+                self.host(device["name"])
+            except NetworkError:
+                if previous and previous != HOTSPOT_UUID:
+                    self.network.up(previous, device["name"])
+                raise
+            self.manual = True
+            return f"Hotspot {self.settings['ssid']} started"
+        return self.begin("hotspot", self.settings["ssid"], work)
+
+    def stop_hotspot(self):
+        device = self.usable()
+        if device["uuid"] != HOTSPOT_UUID:
+            raise NetworkError("The hotspot is not running")
+
+        def work():
+            if self.rejoin(device["name"]):
+                self.manual = False
+                return "Hotspot stopped. The server joined a saved network"
+            if not self.network.wired():
+                self.host(device["name"])
+                raise NetworkError("No saved network is in range, so the hotspot stayed on")
+            self.manual = False
+            return "Hotspot stopped"
+        return self.begin("hotspot-stop", self.settings["ssid"], work)
+
+    def rejoin(self, device):
+        """Leave the hotspot and join the strongest saved network in range."""
+        saved = {}
+        for item in self.network.saved():
+            saved.setdefault(item["ssid"], item["uuid"])
+        self.network.down(HOTSPOT_UUID)
+        if not saved:
+            return False
+        visible = self.wait_for(device, set(saved))
+        for ssid in [item["ssid"] for item in self.network.found if item["ssid"] in visible]:
+            try:
+                self.network.up(saved[ssid], device)
+                return True
+            except NetworkError as exc:
+                log.warning("Could not rejoin a saved network: %s", exc)
+        return False
+
+    def configure_hotspot(self, ssid, password, auto):
+        settings = {"ssid": check_ssid(ssid), "password": check_password(password), "auto": auto is True}
+        with self.gate:
+            if self.busy:
+                raise NetworkError("Another network change is still running")
+            changed = any(settings[key] != self.settings[key] for key in ("ssid", "password"))
+            self.save(settings)
+            self.settings = settings
+            device = self.network.device()
+        if changed and device and device["uuid"] == HOTSPOT_UUID:
+            return self.begin("hotspot", settings["ssid"],
+                              lambda: self.host(device["name"]) or f"Hotspot {settings['ssid']} restarted")
+        return {"job": self.job}
+
+    def forget(self, ident):
+        with self.gate:
+            if self.busy:
+                raise NetworkError("Another network change is still running")
+            if not any(item["uuid"] == ident for item in self.network.saved()):
+                raise NetworkError("That network is not saved")
+            self.network.delete(ident)
+        return {"job": self.job}
+
+    # Automatic fallback --------------------------------------------------
+    def tick(self):
+        """Start the hotspot when nothing connects the server to a network."""
+        if self.busy or not self.lock.acquire(blocking=False):
+            return
+        try:
+            device = self.network.device()
+            if device is None or device["state"] == "unmanaged":
+                self.lost = None
+                return
+            now = self.clock()
+            connected = device["state"].startswith("connected")
+            if connected and device["uuid"] == HOTSPOT_UUID:
+                self.lost = None
+                # Only interrupt a hotspot nobody asked for and nobody is using.
+                if self.manual or now-self.retried < RETRY:
+                    return
+                self.retried = now
+                if self.network.clients(device["name"]) != 0:
+                    return
+                if not self.network.saved() and not self.network.wired():
+                    return
+                if not self.rejoin(device["name"]) and not self.network.wired():
+                    self.host(device["name"])
+                return
+            if connected or self.network.wired() or not self.settings["auto"]:
+                self.lost = None
+                return
+            if self.lost is None:
+                self.lost = now
+            limit = CONNECTING_GRACE if device["state"].startswith("connecting") else GRACE
+            if now-self.lost < limit:
+                return
+            self.lost = None
+            log.info("No network for %d seconds. Starting the hotspot", limit)
+            try:
+                self.network.radio_on()
+                self.network.scan(device["name"])
+            except NetworkError:
+                pass
+            self.host(device["name"])
+        except NetworkError as exc:
+            log.warning("Automatic hotspot: %s", exc)
+        finally:
+            self.lock.release()
+
+    def watch(self):
+        while True:
+            try:
+                self.tick()
+            except Exception:
+                log.exception("Network check failed")
+            self.sleep(TICK)
+
+    # Clock and VPN --------------------------------------------------------
+    def clock_status(self):
+        return {"time": time.time(), "synchronized": self.system_clock.synchronized()}
+
+    def set_clock(self, epoch):
+        # 2026 to 2100. Anything else is a broken source, not a wrong clock.
+        if isinstance(epoch, bool) or not isinstance(epoch, (int, float)) or not 1767225600 <= epoch < 4102444800:
+            raise NetworkError("That time is not valid")
+        if self.system_clock.synchronized():
+            raise NetworkError("The server already has internet time")
+        self.system_clock.write(epoch)
+        log.info("Clock set from AstroApp")
+        return self.clock_status()
+
+    def vpn_connect(self):
+        status = self.vpn.status()
+        if not status["installed"]:
+            raise NetworkError("The VPN is not installed on the server")
+        if status["state"] != "Running":
+            self.vpn.connect()
+            for _ in range(15):
+                self.sleep(1)
+                status = self.vpn.status()
+                if status["url"] or status["state"] == "Running":
+                    break
+        return status
+
+    def vpn_disconnect(self):
+        self.vpn.disconnect()
+        return self.vpn.status()
+
+    def handle(self, request):
+        actions = {
+            "status": lambda: self.status(),
+            "scan": lambda: self.scan(),
+            "connect": lambda: self.connect(request.get("ssid"), request.get("password"), request.get("hidden") is True),
+            "forget": lambda: self.forget(request.get("uuid")),
+            "hotspot-start": lambda: self.start_hotspot(),
+            "hotspot-stop": lambda: self.stop_hotspot(),
+            "hotspot-settings": lambda: self.configure_hotspot(request.get("ssid"), request.get("password"),
+                                                               request.get("auto")),
+            "clock": lambda: self.clock_status(),
+            "clock-set": lambda: self.set_clock(request.get("epoch")),
+            "vpn": lambda: self.vpn.status(),
+            "vpn-connect": lambda: self.vpn_connect(),
+            "vpn-disconnect": lambda: self.vpn_disconnect(),
+        }
+        action = actions.get(request.get("action"))
+        if action is None:
+            raise NetworkError("Unknown network action")
+        return action()
+
+
+class Handler(socketserver.StreamRequestHandler):
+    timeout = 10
+
+    def handle(self):
+        try:
+            request = json.loads(self.rfile.readline(4096))
+            if not isinstance(request, dict):
+                raise NetworkError("Invalid request")
+            reply = {"ok": True, "result": self.server.manager.handle(request)}
+        except NetworkError as exc:
+            reply = {"ok": False, "error": str(exc)}
+        except (ValueError, OSError):
+            reply = {"ok": False, "error": "Invalid request"}
+        except Exception:
+            log.exception("Request failed")
+            reply = {"ok": False, "error": "Unexpected error. See journalctl -u astroapp-network"}
+        try:
+            self.wfile.write(json.dumps(reply).encode()+b"\n")
+        except OSError:
+            pass
+
+
+class Server(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    manager = Manager(Network())
+    SOCKET.unlink(missing_ok=True)
+    previous = os.umask(0o177)
+    server = Server(str(SOCKET), Handler)
+    os.umask(previous)
+    os.chown(SOCKET, 0, grp.getgrnam("astroapp").gr_gid)
+    os.chmod(SOCKET, 0o660)
+    server.manager = manager
+    threading.Thread(target=manager.watch, daemon=True).start()
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

@@ -754,6 +754,9 @@ async def get(url,path,**params):
             position=number(device,tag)
             return int(position)-1 if kind=="filterwheel" else position
         if kind=="filterwheel" and member=="names":return list(vector(device,"FILTER_NAME").values())
+        if kind=="filterwheel" and member=="filtersettings":
+            from .filter_settings import read
+            return read(int(path.strip("/").split("/")[-2]), list(vector(device,"FILTER_NAME").values()))
         if kind=="filterwheel" and member=="focusoffsets":
             import json
             with connection() as db:
@@ -764,6 +767,9 @@ async def get(url,path,**params):
         if kind=="focuser":
             if member=="canstop":return "ABORT" in writable_vector(device, "FOCUS_ABORT_MOTION")
             if member=="absolute":return tag in device and device[tag].enable
+            if member=="minstep":
+                absolute=vector(device,tag)
+                return getfloat(absolute.member(next(iter(absolute))).min)
             if member in ("maxstep","maxincrement"):
                 if member=="maxstep":
                     hardware = writable_vector(device,"FOCUS_MAX")

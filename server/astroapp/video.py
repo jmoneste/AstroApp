@@ -25,12 +25,12 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import FileResponse
 import numpy as np
 from PIL import Image
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from . import acquisition as acq, local_indi as indi, mount_workflows as motion, security
 from .video_ser import COLORS, SerWriter
-from .images import debayer, preview_white_balance, preview_white_balance_enabled
-from .video_tracking import PlanetaryTracker, TargetLost, contrast_point, luminance, planet_near
+from .images import bayer_at_origin, debayer, preview_white_balance, preview_white_balance_enabled
+from .video_tracking import PlanetaryTracker, TargetLost, contrast_point, luminance, planet_near, limb_center, prominence_view, detail_score
 
 router = APIRouter(prefix="/api/video", dependencies=[Depends(security.require_session)])
 Mode = Literal["planetary", "lunar", "solar"]
@@ -48,7 +48,7 @@ class Selection(BaseModel):
 
     def verify(self, digest):
         options = {"planetary": {"planet"}, "lunar": {"disk", "partial", "feature"},
-                   "solar": {"disk", "partial", "prominence"}}
+                   "solar": {"disk", "partial", "feature", "prominence"}}
         target_mode = {"moon": "lunar", "sun": "solar"}.get(self.target, "planetary")
         if self.mode != target_mode or self.method not in options[self.mode]:
             raise ValueError("Select a target and tracking method for this video mode")
@@ -141,11 +141,33 @@ class CameraRequest(Selection):
     feature_y: float | None = Field(default=None, ge=0)
 
 
+class VideoGroup(BaseModel):
+    filter_slot: int = Field(ge=0,le=63)
+    exposure_ms: float = Field(ge=1,le=2000)
+    gain: int | None = Field(default=None,ge=0)
+    seconds: int = Field(ge=1,le=3600)
+    count: int = Field(default=1,ge=1,le=1000)
+
+
 class RecordingRequest(CameraRequest):
     seconds: int | None = Field(default=None, ge=1, le=3600)
     count: int = Field(default=1, ge=1, le=1000)
     interval_seconds: float = Field(default=0, ge=0, le=86400)
+    filterwheel: int | None = Field(default=None, ge=1)
+    groups: list[VideoGroup] = Field(default_factory=list,max_length=32)
 
+    @model_validator(mode="after")
+    def validate_groups(self):
+        if self.groups and (self.filterwheel is None or sum(group.count for group in self.groups)>1000):
+            raise ValueError("Filter sequences require an EFW and at most 1000 videos")
+        return self
+
+
+
+class GuideTuning(BaseModel):
+    deadband: float = Field(default=3, ge=.5, le=50)
+    averaging_seconds: float = Field(default=1, ge=.25, le=15)
+    correction_fraction: float = Field(default=.7, ge=.1, le=1)
 
 
 class CenterRequest(CameraRequest):
@@ -155,8 +177,12 @@ class CenterRequest(CameraRequest):
     tolerance: float = Field(default=10, ge=2, le=100)
     # Degrees around the ephemeris to search when the GoTo misses the target.
     search_radius: float = Field(default=2, ge=0, le=15)
+    guide_camera: int | None = Field(default=None,ge=1)
+    guide_focal_length: float | None = Field(default=None,gt=0,le=20000)
+    guide_exposure_ms: float = Field(default=100,ge=1,le=2000)
     # Start closed-loop mount guiding on the target after centering.
     lock: bool = False
+    guiding: GuideTuning = Field(default_factory=GuideTuning)
 
 
 @asynccontextmanager
@@ -444,6 +470,9 @@ class CameraROIController:
         raise ValueError("No full-resolution preview exposure was received")
 
     async def first_frame(self, settings, *, allow_snapshot):
+        if allow_snapshot and not settings.track_roi and not self.capable:
+            await self.start_snapshots(settings)
+            return self.window, await self.snapshot()
         if settings.track_roi:
             roi = self.validate_roi(settings.roi or self.sensor)
             if roi == self.sensor:
@@ -669,6 +698,12 @@ class VideoRun:
     recording: bool = False
     completed_videos: int = 0
     total_videos: int = 1
+    current_filter: str | None = None
+    prominence: dict | None = None
+    histogram: dict | None = None
+    focus_task: asyncio.Task | None = None
+    focus_stop: asyncio.Event | None = None
+    focus_status: dict | None = None
     pause_until: float | None = None
     exposure_ms: float | None = None
     preview_note: str = ""
@@ -681,8 +716,11 @@ class VideoRun:
 
     def status(self):
         result = {name:getattr(self,name) for name in
-                  ("state","error","tracking","frames","dropped","fps","version","last_file","crop","position","mode","recording","preview_note","exposure_ms","completed_videos","total_videos","pause_until")}
+                  ("state","error","tracking","frames","dropped","fps","version","last_file","crop","position","mode","recording","preview_note","exposure_ms","completed_videos","total_videos","pause_until","current_filter")}
         result["lock"] = self.lock.status() if self.lock else None
+        result["prominence"] = self.prominence
+        result["histogram"] = self.histogram
+        result["focus"] = self.focus_status
         return result
 
 
@@ -713,9 +751,40 @@ async def acquire(settings, record, ready):
     camera = writer = path = None
     tracker = PlanetaryTracker()
     stack = ExitStack()
+    groups = settings.groups if record else []
+    group_index = group_completed = 0
+    filter_owned = False
+    filter_label = None
+    original_settings = settings
+    last_limb_check = last_histogram = 0.
+    limb = None
+
+    async def configure_group():
+        nonlocal settings, filter_label
+        if not groups:
+            return
+        group = groups[group_index]
+        run.state = "Changing filter"
+        _, name, _ = await acq.prepare_filter(acq.server_url(settings.server), settings.filterwheel, group.filter_slot, run.stop)
+        if name.strip().upper() == "NONE":
+            raise ValueError("An empty EFW slot cannot be used in a filter sequence")
+        run.current_filter = name
+        filter_label = "".join(c if c.isalnum() or c in "-_" else "_" for c in name)[:64]
+        settings = original_settings.model_copy(update={"seconds":group.seconds,"count":group.count,"exposure_ms":group.exposure_ms,"gain":group.gain})
+
+    def recording_name():
+        return settings.target + ("_"+filter_label if filter_label else "")
+
     try:
         async with reserve_camera(acq.server_url(settings.server), settings.camera):
             try:
+                if groups:
+                    async with acq.coordinator.controls:
+                        if acq.coordinator.active or acq.coordinator.mount_job or acq.coordinator.video_filterwheel is not None or not await acq.coordinator.accessories_idle():
+                            raise ValueError("Wait for active filter or focus operations to finish")
+                        acq.coordinator.video_filterwheel = settings.filterwheel
+                        filter_owned = True
+                    await configure_group()
                 camera = CameraROIController(settings.server, settings.camera)
                 run.endpoint, run.source = (settings.server,settings.camera), camera
                 radius = None
@@ -726,7 +795,7 @@ async def acquire(settings, record, ready):
                 if settings.track_roi and settings.method in {"disk","partial","prominence"} and radius is None:
                     raise ValueError("A valid observing site and focal length are required for limb tracking")
                 if record:
-                    path, root, relative = record_path(settings.target, stack)
+                    path, root, relative = record_path(recording_name(), stack)
                     storage_space(path.parent)
                 roi, first = await camera.first_frame(settings,allow_snapshot=not record)
                 run.state = "Recording" if record else "Snapshot Preview" if camera.snapshotting else "Preview"
@@ -770,10 +839,21 @@ async def acquire(settings, record, ready):
                             if await asyncio.to_thread(writer.close):
                                 run.last_root, run.last_file = root, relative
                                 run.completed_videos += 1
+                                group_completed += 1
                             writer = None
                             stack.close()
-                            if run.completed_videos >= settings.count:
+                            if run.completed_videos >= run.total_videos:
                                 break
+                            if groups and group_completed >= settings.count:
+                                group_index += 1
+                                group_completed = 0
+                                await camera.stop()
+                                run.raw = None
+                                await configure_group()
+                                roi, first = await camera.first_frame(settings,allow_snapshot=False)
+                                run.exposure_ms = settings.exposure_ms
+                                tracker = PlanetaryTracker()
+                                position = None
                             # Start the full pause after the SER has been finalized.
                             record_after = time.monotonic() + settings.interval_seconds
                             run.pause_until = time.time() + settings.interval_seconds if settings.interval_seconds else None
@@ -782,7 +862,7 @@ async def acquire(settings, record, ready):
                             path = None
                             continue
                         if path is None:
-                            path, root, relative = record_path(settings.target, stack)
+                            path, root, relative = record_path(recording_name(), stack)
                             storage_space(path.parent)
                         if now-last_disk_check >= 1:
                             acq.check_storage_mount()
@@ -801,8 +881,31 @@ async def acquire(settings, record, ready):
                     if show:
                         run.crop = x,y,roi.width,roi.height
                         depth = 16 if cropped.dtype.itemsize>1 else 8
-                        run.preview = await asyncio.to_thread(make_preview, cropped,depth,camera.bayer,
-                                                             preview_white_balance_enabled(settings.camera))
+                        if now-last_histogram >= 1:
+                            data = luminance(cropped[::5,::5])
+                            counts,_ = np.histogram(data,bins=64,range=(0,2**depth))
+                            run.histogram = {"bins":counts.tolist(),"clipped_percent":round(100*float(np.mean(data>=2**depth-1)),2)}
+                            last_histogram = now
+                        display = cropped
+                        prominence = run.prominence
+                        if settings.mode == "solar" and prominence and prominence["enabled"] and radius:
+                            if now-last_limb_check >= 1:
+                                try:
+                                    (cx,cy), fitted = await asyncio.to_thread(limb_center,luminance(frame),radius,True)
+                                    limb = (cx,cy,fitted)
+                                    prominence["limb"] = [limb[0]+camera.window.x,limb[1]+camera.window.y,limb[2]]
+                                except TargetLost:
+                                    limb = None
+                                    prominence["limb"] = None
+                                last_limb_check = now
+                            if limb:
+                                with suppress(TargetLost):
+                                    display = await asyncio.to_thread(prominence_view,cropped,limb[0]+camera.window.x-x,
+                                        limb[1]+camera.window.y-y,limb[2],gamma=prominence["gamma"],disk_level=prominence["disk_level"])
+                        if display is cropped:
+                            run.preview = await asyncio.to_thread(make_preview,cropped,depth,camera.bayer,preview_white_balance_enabled(settings.camera))
+                        else:
+                            run.preview = await asyncio.to_thread(make_preview,display,8)
                         run.version += 1
                         run.fps = (None if camera.snapshotting else camera.max_rate()) or run.frames/max(.001, now-begin)
                         last_preview = now
@@ -827,6 +930,8 @@ async def acquire(settings, record, ready):
     finally:
         run.endpoint = run.source = run.raw = None
         run.pause_until = None
+        if filter_owned:
+            acq.coordinator.video_filterwheel = None
         stack.close()
 
 
@@ -853,7 +958,7 @@ def preview():
 async def begin_capture(kind, settings):
     if run.task and not run.task.done():
         raise ValueError("Stop the active video session first")
-    if kind == "record" and settings.count > 1 and settings.seconds is None:
+    if kind == "record" and not settings.groups and settings.count > 1 and settings.seconds is None:
         raise ValueError("Set a duration for each video in the sequence")
     run.stop = asyncio.Event()
     run.state, run.error, run.tracking, run.mode = "Starting", "", "", settings.mode
@@ -863,7 +968,10 @@ async def begin_capture(kind, settings):
     run.position = run.crop = run.preview = run.fps = None
     run.feature = ((settings.feature_x, settings.feature_y)
                    if settings.feature_x is not None and settings.feature_y is not None else None)
-    run.completed_videos, run.total_videos = 0, settings.count
+    run.completed_videos, run.total_videos = 0, sum(group.count for group in settings.groups) if kind=="record" and settings.groups else settings.count
+    run.current_filter = None
+    run.histogram = None
+    run.prominence = None
     run.pause_until = None
     run.recording = kind == "record"
     run.settings = settings
@@ -919,7 +1027,157 @@ async def feature(body: Feature):
     return {"queued": True}
 
 
+class ProminenceSettings(BaseModel):
+    enabled: bool
+    gamma: float = Field(default=.45,ge=.2,le=1.5)
+    disk_level: float = Field(default=0,ge=0,le=1)
+    solar_permit: str | None = None
+
+
+@router.put("/prominence")
+async def set_prominence(body: ProminenceSettings,digest=Depends(security.require_session)):
+    require_solar_http("solar",body.solar_permit,digest)
+    if run.mode!="solar" or run.source is None or run.settings is None or not run.settings.focal_length or not run.settings.mount:
+        raise HTTPException(409,"Start a solar preview with the observing site and focal length configured")
+    run.prominence=body.model_dump(exclude={"solar_permit"}) | {"limb":None}
+    return run.prominence
+
+
+class VideoFocusRequest(BaseModel):
+    server: int = Field(ge=1)
+    camera: int = Field(ge=1)
+    focuser: int = Field(ge=1)
+    step: int = Field(default=30,ge=1,le=10000)
+    steps_each_side: int = Field(default=3,ge=2,le=6)
+    frames: int = Field(default=5,ge=3,le=20)
+    backlash: int = Field(default=0,ge=0,le=10000)
+    method: Literal["edges","fourier"] = "edges"
+    feature_x: float | None = Field(default=None,ge=0)
+    feature_y: float | None = Field(default=None,ge=0)
+    solar_permit: str | None = None
+
+
+async def focus_video(body, device, origin, source, stop):
+    status = run.focus_status
+    low,high = origin-body.step*body.steps_each_side,origin+body.step*body.steps_each_side
+    chosen_center = None
+    fixed_width = None
+
+    async def score():
+        nonlocal chosen_center, fixed_width
+        values = []
+        stamp = time.time_ns()
+        deadline = time.monotonic()+max(12,body.frames*(run.exposure_ms or 0)/1000+7)
+        while len(values)<body.frames:
+            motion.ensure_not_cancelled(stop)
+            if run.source is not source or time.monotonic()>deadline:
+                raise ValueError("No fresh video frames arrived for autofocus")
+            raw = run.raw
+            if not raw or raw[1]<=stamp:
+                await asyncio.sleep(.04)
+                continue
+            image,stamp = raw
+            gray = luminance(image)
+            if chosen_center is None:
+                if body.feature_x is not None and body.feature_y is not None:
+                    chosen_center=(body.feature_x-source.window.x,body.feature_y-source.window.y)
+                elif run.mode=="planetary":
+                    chosen_center=await asyncio.to_thread(centroid,gray)
+                else:
+                    chosen_center=await asyncio.to_thread(contrast_point,gray)
+                fixed_width=min(160,min(gray.shape)//2)
+            x,y=map(round,chosen_center)
+            x=max(0,min(gray.shape[1]-2,x))
+            y=max(0,min(gray.shape[0]-2,y))
+            left,top=max(0,x-fixed_width),max(0,y-fixed_width)
+            patch=image[top:y+fixed_width+1,left:x+fixed_width+1]
+            def measure():
+                bayer=getattr(source,"bayer",None)
+                if bayer and patch.ndim==2:
+                    return detail_score(debayer(patch,bayer_at_origin(0,0,left,top,bayer)),body.method)
+                return detail_score(patch,body.method)
+            values.append(await asyncio.to_thread(measure))
+        return float(np.median(values))
+
+    try:
+        baseline=await score()
+        if baseline<=0:
+            raise ValueError("The focus region has too little contrast. Select a visible limb or surface detail")
+        for position in range(high,low-1,-body.step):
+            if position==high and body.backlash:
+                await device.move(high+body.backlash,stop)
+            await device.move(position,stop)
+            status.update(state="Measuring",position=position)
+            status["samples"].append({"position":position,"score":await score()})
+        ordered=sorted(status["samples"],key=lambda item:item["position"])
+        peak=max(range(len(ordered)),key=lambda i:ordered[i]["score"])
+        if peak in (0,len(ordered)-1):
+            raise ValueError("The focus peak is outside the sweep. Adjust rough focus or the step size")
+        best=ordered[peak]
+        if best["score"] < 1.03*max(ordered[0]["score"],ordered[-1]["score"]):
+            raise ValueError("The video detail curve has no distinct focus peak")
+        left,right=ordered[peak-1]["score"],ordered[peak+1]["score"]
+        curvature=left-2*best["score"]+right
+        offset=float(np.clip(.5*(left-right)/curvature,-.5,.5)) if curvature<0 else 0.
+        fitted=round(best["position"]+offset*body.step)
+        for position in dict.fromkeys((fitted,best["position"])):
+            await device.move(high+body.backlash,stop)
+            await device.move(position,stop)
+            verified=await score()
+            if verified>=max(.85*best["score"],.90*baseline):
+                status.update(state="Completed",position=position,best=position,verification=verified)
+                return
+        raise ValueError("The verification frames did not confirm the focus peak")
+    except Exception as exc:
+        status.update(state="Stopped" if stop.is_set() else "Failed", error=str(exc))
+        try:
+            await device.move(origin,asyncio.Event())
+            status["position"]=origin
+        except Exception as restore:
+            status["error"] += f" · Could not restore focus: {restore}"
+    finally:
+        acq.coordinator.manual_focus_moves.pop((device.url,device.base),None)
+
+
+@router.post("/autofocus",status_code=202)
+async def start_video_focus(body: VideoFocusRequest,digest=Depends(security.require_session)):
+    from .focus import FocusDevice
+    if run.state not in {"Preview","Snapshot Preview"} or run.source is None or run.endpoint!=(body.server,body.camera):
+        raise HTTPException(409,"Start a live preview on the selected camera before autofocusing")
+    require_solar_http(run.mode,body.solar_permit,digest)
+    coordinator=acq.coordinator
+    async with coordinator.controls:
+        if coordinator.active or coordinator.mount_job not in {None,"video-lock"} or not await coordinator.accessories_idle():
+            raise HTTPException(409,"Wait for active acquisition, focus and pointing operations")
+        if run.focus_task and not run.focus_task.done():
+            raise HTTPException(409,"Video autofocus is already running")
+        device=FocusDevice(acq.server_url(body.server),body.focuser,None)
+        try:
+            origin=await device.initialize()
+            span=body.step*body.steps_each_side
+            if origin-span<device.minimum or origin+span+body.backlash>device.maximum:
+                raise ValueError("The focus sweep exceeds focuser travel")
+        except ValueError as exc:
+            raise HTTPException(409,str(exc)) from exc
+        run.focus_stop=asyncio.Event()
+        coordinator.manual_focus_moves[(device.url,device.base)]=run.focus_stop
+        run.focus_status={"state":"Preparing","samples":[],"position":origin}
+        run.focus_task=asyncio.create_task(focus_video(body,device,origin,run.source,run.focus_stop))
+    return run.focus_status
+
+
+@router.post("/autofocus/stop")
+async def stop_video_focus():
+    if run.focus_stop:
+        run.focus_stop.set()
+    return {"state":"Stopping"}
+
+
 async def shutdown():
+    if run.focus_stop:
+        run.focus_stop.set()
+    if run.focus_task and not run.focus_task.done():
+        await run.focus_task
     await stop_lock()
     if run.stop:
         run.stop.set()
@@ -930,6 +1188,8 @@ async def shutdown():
 
 @router.post("/stop")
 async def stop():
+    if run.focus_stop:
+        run.focus_stop.set()
     if run.stop:
         run.stop.set()
     return run.status()
@@ -1347,15 +1607,20 @@ async def stop_lock():
 async def point(body: CenterRequest, digest=Depends(security.require_session)):
     try:
         body.verify(digest)
+        tracking_method=body.method
         if body.slew_first and body.mode in {"lunar","solar"} and body.feature_x is None:
             body = body.model_copy(update={"method":"disk"})
         if body.mount is None:
             raise ValueError("Select a connected mount and observing location")
         if body.center and (not body.focal_length or body.camera is None):
             raise ValueError("Connect a video camera and enter the effective focal length before visual centering")
+        if body.guide_camera is not None and (body.guide_camera==body.camera or body.mode=="solar" or not body.guide_focal_length):
+            raise ValueError("Finder assist requires a separate aligned camera and focal length and is unavailable for solar pointing")
         if body.lock and not body.center:
             raise ValueError("Target lock needs visual centering")
         url = acq.server_url(body.mount.server_id)
+        if run.focus_task and not run.focus_task.done():
+            raise ValueError("Stop video autofocus before pointing the mount")
         # The lock owns the mount; release it before any GoTo or centering.
         await stop_lock()
 
@@ -1428,6 +1693,7 @@ async def point(body: CenterRequest, digest=Depends(security.require_session)):
                         logging.getLogger("uvicorn.error").warning("Could not resume video preview: %s",exc)
             calibration = details.pop("_calibration", None)
             if calibration is not None and body.camera is not None:
+                calibration.mount_identity = body.mount.identity
                 CALIBRATIONS[(body.server, body.camera)] = calibration
             if body.lock:
                 try:
@@ -1437,7 +1703,8 @@ async def point(body: CenterRequest, digest=Depends(security.require_session)):
                             body.model_dump().items() if key in fields}|{"seconds": None, "feature_x": None, "feature_y": None}))
                     details["lock"] = start_target_lock(LockRequest(
                         server=body.server, camera=body.camera, mount=body.mount, mode=body.mode, target=body.target,
-                        method=body.method, focal_length=body.focal_length, solar_permit=body.solar_permit))
+                        method=tracking_method, focal_length=body.focal_length, solar_permit=body.solar_permit,
+                        **body.guiding.model_dump()))
                 except (ValueError, OSError) as exc:
                     details["lock_warning"] = str(exc)
             return {**result, **{key: value for key, value in details.items() if not key.startswith("_")}}
@@ -1480,12 +1747,13 @@ class LockCalibration:
     pier: int | None
     scale: float
     created: float
+    mount_identity: str | None = None
 
 
 CALIBRATIONS: dict[tuple[int, int], LockCalibration] = {}
 
 
-class LockRequest(BaseModel):
+class LockRequest(GuideTuning):
     server: int = Field(ge=1)
     camera: int = Field(ge=1)
     mount: motion.MountConfig
@@ -1494,8 +1762,24 @@ class LockRequest(BaseModel):
     method: Method
     focal_length: float = Field(gt=0, le=20000)
     solar_permit: str | None = None
-    deadband: float = Field(default=3, ge=.5, le=50)
+    feature_x: float | None = Field(default=None, ge=0)
+    feature_y: float | None = Field(default=None, ge=0)
     enabled: bool = True
+
+
+class LiveGuideTuning(GuideTuning):
+    solar_permit: str | None = None
+
+
+@router.put("/lock/settings")
+async def tune_target_lock(body: LiveGuideTuning,digest=Depends(security.require_session)):
+    lock=run.lock
+    if not lock or not lock.active:
+        raise HTTPException(409,"Start target guiding first")
+    require_solar_http(lock.request.mode,body.solar_permit,digest)
+    for name,value in body.model_dump(exclude={"solar_permit"}).items():
+        setattr(lock.request,name,value)
+    return lock.status()
 
 
 @dataclass
@@ -1509,10 +1793,14 @@ class TargetLock:
     error_px: float | None = None
     active: bool = True
     anchor: tuple[float, float] | None = None
+    point: tuple[float, float] | None = None
+    radius: float | None = None
+    guide_rates: dict | None = None
 
     def status(self):
         return {"state": self.state, "method": self.method, "corrections": self.corrections,
                 "error_px": None if self.error_px is None else round(self.error_px, 2), "active": self.active,
+                "point": self.point, "radius_px": self.radius, "guide_rates": self.guide_rates,
                 "anchor": None if self.anchor is None else [round(value, 1) for value in self.anchor]}
 
 
@@ -1551,8 +1839,12 @@ async def lock_loop(lock):
         with suppress(ValueError, indi.Unsupported):
             observed = await mount.read("sideofpier")
             pier = observed if observed in (0, 1) else None
+        with suppress(ValueError, KeyError, indi.Unsupported):
+            lock.guide_rates = (await mount.read("motioncontrols")).get("axis_guide_rates")
         tracker = PlanetaryTracker()
         mode = "planet" if request.mode == "planetary" else request.method
+        if mode == "feature":
+            mode = "surface"
         state = {"stamp": 0, "origin": None, "radius": None, "scale": None}
 
         def measure(image, origin):
@@ -1561,6 +1853,12 @@ async def lock_loop(lock):
                 tracker.last = (tracker.last[0]+state["origin"][0]-origin[0], tracker.last[1]+state["origin"][1]-origin[1])
             state["origin"] = origin
             if mode == "surface":
+                if tracker.template is None:
+                    if request.feature_x is not None and request.feature_y is not None:
+                        x,y=request.feature_x-origin[0],request.feature_y-origin[1]
+                    else:
+                        x,y=contrast_point(image)
+                    tracker.lock(image,x,y)
                 return tracker.feature(image)
             return tracker.measure(image, mode, state["radius"])
 
@@ -1582,8 +1880,11 @@ async def lock_loop(lock):
                     try:
                         x, y = await asyncio.to_thread(measure, image, origin)
                     except TargetLost as exc:
+                        lock.point = None
                         return "lost", str(exc), image
-                    return "ok", np.array([x+origin[0], y+origin[1]]), image
+                    lock.point = (float(x+origin[0]),float(y+origin[1]))
+                    lock.radius = None if mode=="surface" else state["radius"]
+                    return "ok", np.array(lock.point), image
                 if time.monotonic() >= deadline:
                     return "video", None, None
                 await asyncio.sleep(.04)
@@ -1615,15 +1916,24 @@ async def lock_loop(lock):
             mode = "surface"
         lock.method = {"planet": "planetary disk", "surface": "surface detail"}.get(mode, "disk limb")
         anchor = await steady()
+        if mode in {"planet","disk","partial"} and run.crop:
+            x,y,width,height = run.crop
+            if mode=="planet" or 2*(state["radius"] or math.inf)<min(width,height):
+                anchor = np.array([x+(width-1)/2,y+(height-1)/2])
         lock.anchor = tuple(map(float, anchor))
         scale = state["scale"]
 
         calibration = CALIBRATIONS.get(endpoint)
-        if calibration is None or calibration.pier != pier or time.monotonic()-calibration.created > 6*3600 \
+        if calibration is None or calibration.pier != pier or calibration.mount_identity != config.identity or time.monotonic()-calibration.created > 6*3600 \
                 or abs(calibration.scale-scale) > .02*scale:
             lock.state = "Calibrating mount response"
-            probe = min(30., max(4*scale, 40*scale))
             start = await steady()
+            # Keep the followed detail inside a small ROI at any camera angle.
+            window = run.source.window if run.source else None
+            clearance = math.inf if window is None or mode != "surface" else min(
+                start[0]-window.x, window.x+window.width-1-start[0],
+                start[1]-window.y, window.y+window.height-1-start[1])-16
+            probe = min(30., 40*scale, max(4*scale, clearance*scale/3))
             east = await SolarSystemAutoCenter.move_offset(mount, probe, 0, lock.stop, pier)
             after_east = await steady()
             north = await SolarSystemAutoCenter.move_offset(mount, 0, probe, lock.stop, pier)
@@ -1635,8 +1945,12 @@ async def lock_loop(lock):
             singular = np.linalg.svd(response, compute_uv=False)*scale
             if not (.25 <= singular[-1] <= singular[0] <= 4 and singular[0]/singular[-1] < 4):
                 raise ValueError("Lock calibration did not agree with the mount motion. Check the focal length")
-            calibration = LockCalibration(response, pier, scale, time.monotonic())
+            calibration = LockCalibration(response, pier, scale, time.monotonic(),config.identity)
             CALIBRATIONS[endpoint] = calibration
+            # Undo the calibration moves before the drift integral starts learning.
+            east, north = SolarSystemAutoCenter.correction(after_north-start, response, 3*probe)
+            await SolarSystemAutoCenter.move_offset(mount, east, north, lock.stop, pier)
+            state["stamp"] = time.time_ns()
 
         width = min(run.source.width, run.source.height) if run.source else 1000
         maximum = min(20., .2*width*scale)
@@ -1648,10 +1962,18 @@ async def lock_loop(lock):
         # drift (imperfect lunar/solar rate, polar alignment) and cancels it.
         integral = np.zeros(2)
         while not lock.stop.is_set():
+            if run.focus_task and not run.focus_task.done():
+                lock.state = "Holding corrections during autofocus"
+                await asyncio.sleep(.2)
+                continue
             points = []
-            window_end = time.monotonic()+1.
+            window_end = time.monotonic()+request.averaging_seconds
             kind = message = None
-            while time.monotonic() < window_end and len(points) < 5:
+            # Average more frames only while the target sits still. Under drift
+            # a quick correction matters more than resisting seeing.
+            samples_per_second = 5 if np.linalg.norm(integral)<request.deadband/2 else 2
+            wanted = min(60,max(2,round(samples_per_second*request.averaging_seconds)))
+            while time.monotonic() < window_end and len(points) < wanted:
                 kind, message, _ = await sample(2.)
                 if kind == "ok":
                     points.append(message)
@@ -1671,16 +1993,18 @@ async def lock_loop(lock):
                 continue
             missing_since = lost_since = None
             if pier is not None:
+                observed = -1
                 with suppress(ValueError, indi.Unsupported):
-                    if await mount.read("sideofpier") not in (pier, -1):
-                        raise ValueError("Lock released: the mount changed pier side")
+                    observed = await mount.read("sideofpier")
+                if observed not in (pier, -1):
+                    raise ValueError("Lock released: the mount changed pier side")
             error = np.median(points, axis=0)-anchor
             lock.error_px = float(np.linalg.norm(error))
             integral = integral+.3*error
             limit = 4*request.deadband+10
             if np.linalg.norm(integral) > limit:
                 integral *= limit/np.linalg.norm(integral)
-            command = .7*error+integral
+            command = request.correction_fraction*error+integral
             if lock.error_px <= request.deadband and np.linalg.norm(command) < max(.5, request.deadband/2):
                 lock.state = f"Locked on {lock.method} · {lock.error_px:.1f} px"
                 continue
@@ -1708,10 +2032,12 @@ async def lock_loop(lock):
 
 @router.post("/lock")
 async def target_lock(body: LockRequest, digest=Depends(security.require_session)):
-    require_solar_http(body.mode, body.solar_permit, digest)
     if not body.enabled:
         await stop_lock()
         return run.lock.status() if run.lock else None
+    require_solar_http(body.mode, body.solar_permit, digest)
+    if run.settings is None or (body.mode,body.target)!=(run.settings.mode,run.settings.target):
+        raise HTTPException(409,"Start live video in the selected target mode before guiding")
     try:
         if run.endpoint != (body.server, body.camera) or run.source is None:
             raise ValueError("Start a video preview or recording on this camera first")

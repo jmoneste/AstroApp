@@ -23,7 +23,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse, Response
 from pydantic import AwareDatetime, BaseModel, Field, field_validator, model_validator
 
-from . import local_indi, security, diagnostic_trace, dslr, comets
+from . import flats, automation, local_indi, security, diagnostic_trace, dslr, comets
 from .database import connection, database_path
 from .camera_defaults import camera_equipment, camera_key
 from .refocus import RefocusPolicy, RefocusProgress
@@ -33,65 +33,6 @@ from .meridian import MeridianFlip, PointingMismatch, flip_if_due, imaging_point
 
 router = APIRouter(prefix="/api", dependencies=[Depends(security.require_session)])
 ACTIVE = ("PREPARING", "EXPOSING", "DOWNLOADING")
-
-
-def flat_adu_window(model, sensor, max_adu):
-    model_key = camera_key(model)
-    imx294 = (any(alias in model_key for alias in ("asi294mc", "artemisc", "atr294c", "qhy294c", "sv405cc"))
-              or "imx294" in camera_key(sensor) or "imx294" in model_key)
-    if imx294:
-        target = 24000
-        return target, target * .85, min(max_adu, target * 1.15)
-    return max_adu * .5, max_adu * .40, max_adu * .60
-
-
-def flat_measurement(pixels, max_adu, bayer=None):
-    import numpy as np
-    data = np.asarray(pixels)
-    if data.ndim == 2 and bayer in {"RGGB", "BGGR", "GRBG", "GBRG"}:
-        channels = {}
-        for index, color in enumerate(bayer):
-            # Sample each CFA phase independently, including both green planes.
-            channels.setdefault(color, []).append(data[index//2::8, index%2::8].reshape(-1))
-        samples = {color: np.concatenate(planes) for color, planes in channels.items()}
-    elif data.ndim == 3 and data.shape[-1] == 3:
-        samples = {color: data[::5, ::5, index].reshape(-1) for index, color in enumerate("RGB")}
-    else:
-        samples = {"Mono": data[::5, ::5].reshape(-1)}
-    medians = {color: float(np.median(values)) for color, values in samples.items()}
-    clipped = max(float(np.mean(values >= .98*max_adu)) for values in samples.values())
-    return medians, clipped
-
-
-def flat_exposure_factor(medians, clipped, target, lower, upper, max_adu=None):
-    """Aim the strongest channel at half scale, protecting every CFA channel.
-
-    Color response depends on the panel spectrum, filter and sensor sensitivity.
-    Matching channel medians is unnecessary for linear flat-field calibration.
-    Retain a minimum useful signal in weaker channels and reject saturation.
-    """
-    minimum, maximum = min(medians.values()), max(medians.values())
-    if clipped > .001:
-        return min(.8, target/max(maximum, 1))
-
-    # The 15% recommendation is a preference, not an exposure constraint.
-    # A weaker channel can still carry substantial signal. Reserve rejection
-    # for extremely weak exposures (below 5% of the native ADU range).
-    minimum_signal = .05*(max_adu if max_adu is not None else 2*target)
-    if maximum > upper:
-        return max(.25, target/max(maximum, 1))
-    if lower <= maximum <= upper and minimum >= minimum_signal:
-        return None
-
-    # If the weak channel needs additional exposure, allow it up to the
-    # brightest-channel headroom rather than requiring equal RGB medians.
-    required = minimum_signal/max(minimum, 1)
-    available = upper/max(maximum, 1)
-    if required > available:
-        raise ValueError("Flat illumination leaves too little signal in a color channel: " +
-                         ", ".join(f"{color}={value:.0f} ADU" for color,value in medians.items()) +
-                         ". Increase illumination of the weak channel or use a more suitable light source.")
-    return min(4, max(.25, min(available, max(required, target/max(maximum, 1)))))
 
 
 class Group(BaseModel):
@@ -104,6 +45,8 @@ class Group(BaseModel):
     delay: float = Field(default=0, ge=0, le=3600, allow_inf_nan=False)
     filter_slot: int | None = Field(default=None, ge=0, le=63)
     auto_flat: bool = False
+    matching_dark: int | None = None
+    flat_reference: str | None = None
     frame: Literal["Light", "Dark", "Flat", "Bias", "Dark flat"] = "Light"
 
 
@@ -140,7 +83,7 @@ class Plan(BaseModel):
     server_id: int = Field(ge=1)
     camera: int = Field(ge=0)
     target: str = Field(min_length=1, max_length=100)
-    groups: list[Group] = Field(min_length=1, max_length=32)
+    groups: list[Group] = Field(min_length=1, max_length=64)
     start: AwareDatetime | None = None
     acknowledge_unmonitored_schedule: bool = False
     acknowledge_manual_pointing: bool = False
@@ -165,6 +108,7 @@ class Plan(BaseModel):
     refocus: RefocusPolicy | None = None
     focus_group: bool = False
     focus_owner: int | None = None
+    focus_focuser: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def validate_motion(self):
@@ -274,15 +218,22 @@ def check_usb_cancel(cancel):
         raise UsbTransferCancelled
 
 
-def move_images_to_usb(data, progress, cancel=None):
-    mount = next((item for item in mounted_storage() if item["usb"] and item["id"] == data.mount_id), None)
+def usb_destination(mount_id):
+    mount = next((item for item in mounted_storage() if item["usb"] and item["id"] == mount_id), None)
     if not mount:
         raise HTTPException(409, "The selected USB drive is unavailable")
+    if not mount.get("writable", True):
+        raise HTTPException(409, "The USB drive is mounted read-only")
     target = Path(mount["path"])
     if not os.access(target, os.W_OK | os.X_OK):
         target /= "Astro Exports"
     if target.is_symlink() or not os.access(target, os.W_OK | os.X_OK):
-        raise HTTPException(409, "The AstroApp service cannot write to the USB drive")
+        raise HTTPException(409, "The AstroApp service needs write access to the USB drive or its Astro Exports folder.")
+    return mount, target
+
+
+def move_images_to_usb(data, progress, cancel=None):
+    mount, target = usb_destination(data.mount_id)
     moved, errors = 0, []
     with connection() as db:
         rows = db.execute(f"""SELECT e.job_id,e.sequence,e.fits_path,s.root
@@ -534,6 +485,7 @@ def state(job, name, detail=None, ends=None):
     with connection() as db:
         db.execute("UPDATE acquisition_jobs SET state=?, detail=?, exposure_ends=? WHERE id=?",
                    (name, detail, ends, job))
+    automation.job_finished(job, name, detail)
 
 
 def server_url(server):
@@ -806,10 +758,11 @@ def store_preview(relative, pixels, bayer, max_adu, white_balance=False, frame_t
 POWEROFF_COMMAND = ("/usr/bin/systemctl", "--no-block", "poweroff")
 
 
-async def poweroff_service(*, verify=False):
+async def poweroff_service(*, verify=False, action: Literal["poweroff", "reboot"] = "poweroff"):
+    command = POWEROFF_COMMAND if action == "poweroff" else ("/usr/bin/systemctl", "--no-block", "reboot")
     args = ("-l",) if verify else ()
     process = await asyncio.create_subprocess_exec(
-        "/usr/bin/sudo", "-n", *args, "--", *POWEROFF_COMMAND,
+        "/usr/bin/sudo", "-n", *args, "--", *command,
         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
     )
     try:
@@ -818,9 +771,9 @@ async def poweroff_service(*, verify=False):
         with suppress(ProcessLookupError):
             process.kill()
         await process.wait()
-        raise ValueError("Server shutdown command timed out") from None
+        raise ValueError("Server power command timed out") from None
     if code:
-        raise ValueError("Server shutdown permission is unavailable" if verify else "The server refused shutdown")
+        raise ValueError("Server power command permission is unavailable" if verify else "The server refused the power command")
 
 
 async def park_mount(url, base, stop=None):
@@ -909,6 +862,26 @@ async def prepare_filter(url, wheel, target, stop):
     return position,names[position],original
 
 
+async def apply_filter_offset(url, wheel, previous, slot, focuser, limit, stop):
+    """Move the focuser by the difference between two saved filter offsets."""
+    from .focus import FocusDevice
+    offsets = await local_indi.get(url, f"/devices/filterwheel/{wheel}/focusoffsets")
+    if not 0 <= previous < len(offsets) or not 0 <= slot < len(offsets):
+        return 0
+    steps = offsets[slot]-offsets[previous]
+    if steps:
+        device = FocusDevice(url, focuser, limit)
+        await device.move(await device.initialize()+steps, stop)
+    return steps
+
+
+def assigned_focuser():
+    with connection() as db:
+        row = db.execute("""SELECT configuration FROM rig_profiles WHERE id=
+                            (SELECT value FROM app_metadata WHERE key='active_rig_profile')""").fetchone()
+    return json.loads(row[0]).get("slots", {}).get("eaf") if row else None
+
+
 class Coordinator:
     def __init__(self):
         self.active = {}
@@ -916,8 +889,10 @@ class Coordinator:
         self.quick_frames = {}
         self.controls = asyncio.Lock()
         self.pausing = set()
+        self.cover_requests = {}
         self.mount_job = None
         self.video_cameras = set()
+        self.video_filterwheel = None
         self.manual_slew = None
         self.manual_hold = None
         self.capture_barriers = {}
@@ -936,18 +911,25 @@ class Coordinator:
             return
         self.cloud_home_pending = True
         self.cloud_warning = warning
-        for _, _, stop, _ in self.active.values():
-            stop.set()
+        action = "home"
         # Prevent another queued plan from moving the mount after it goes home.
         with connection() as db:
+            for ident, (_, _, stop, _) in self.active.items():
+                row = db.execute("SELECT plan FROM acquisition_jobs WHERE id=?", (ident,)).fetchone()
+                if row:
+                    plan = json.loads(row["plan"])
+                    mount = (plan.get("mount") or {}).get("number", plan.get("pre_tasks", {}).get("guide_mount"))
+                    if mount == number and plan.get("after_completion", {}).get("mount") == "park":
+                        action = "park"
+                stop.set()
             db.execute("""UPDATE acquisition_jobs SET state='PAUSED',detail=?
                           WHERE state='SCHEDULED' AND
                           (json_extract(plan,'$.mount.number')=? OR
                            json_extract(plan,'$.pre_tasks.guide_mount')=?)""",
                        (warning, number, number))
-        asyncio.create_task(self.cloud_home(number, session, warning))
+        asyncio.create_task(self.cloud_home(number, session, warning, action))
 
-    async def cloud_home(self, number, session, warning):
+    async def cloud_home(self, number, session, warning, action="home"):
         from .guiding import guider
         message = warning
         try:
@@ -956,12 +938,16 @@ class Coordinator:
             async with self.controls:
                 self.mount_job = "cloud-home"
                 base = f"/devices/telescope/{number}/"
-                await local_indi.put(local_indi.URL, base+"gohome", Stop=asyncio.Event())
-                if await local_indi.get(local_indi.URL, base+"tracking"):
-                    await local_indi.put(local_indi.URL, base+"tracking", Tracking=False)
-                message = warning + " Mount reached home and tracking is off."
+                if action == "park":
+                    await park_mount(local_indi.URL, base)
+                    message = warning + " Mount parked."
+                else:
+                    await local_indi.put(local_indi.URL, base+"gohome", Stop=asyncio.Event())
+                    if await local_indi.get(local_indi.URL, base+"tracking"):
+                        await local_indi.put(local_indi.URL, base+"tracking", Tracking=False)
+                    message = warning + " Mount reached home and tracking is off."
         except Exception as exc:
-            message = warning + f" GoTo Home failed: {exc}"
+            message = warning + f" {'Park' if action == 'park' else 'GoTo Home'} failed: {exc}"
         finally:
             self.cloud_warning = message
             guider.error = message
@@ -986,12 +972,14 @@ class Coordinator:
                 for job in queued:
                     if (self.pending_accessories or self.manual_focus_moves) and not await self.accessories_idle():
                         break
-                    if self.powering_off or self.cloud_home_pending or len(self.active) >= 4:
+                    if self.powering_off or self.cloud_home_pending or automation.watch.tripped or len(self.active) >= 4:
                         break
                     from .guiding import guider
                     if guider.camera == job["camera"] or (job["url"],job["camera"]) in self.video_cameras:
                         continue
                     plan = json.loads(job["plan"])
+                    if self.video_filterwheel is not None and plan.get("filterwheel") == self.video_filterwheel:
+                        continue
                     guide_camera = plan.get("pre_tasks", {}).get("guide_camera")
                     camera_only_preview = plan.get("preview") and not (plan.get("mount") or guide_camera or plan.get("polar"))
                     if self.mount_job and not (camera_only_preview and
@@ -1043,9 +1031,11 @@ class Coordinator:
             self.manual_hold.stop.set()
             if self.manual_hold.task is not None:
                 await self.manual_hold.task
+        interrupted = list(self.active)
         for _, _, stop, _ in self.active.values():
             stop.set()
         await asyncio.gather(*(value[3] for value in self.active.values()), return_exceptions=True)
+        automation.pause_jobs(interrupted, automation.INTERRUPTED)
         await asyncio.gather(*self.previews, return_exceptions=True)
 
     async def capture(self, job, stop):
@@ -1058,6 +1048,7 @@ class Coordinator:
         comet_guiding = False
         comet_table = None
         restore_solve_gain = None
+        panel = None
         try:
             if await camera_identity(job["url"], job["camera"]) != job["identity"]:
                 raise ValueError("The configured camera identity changed")
@@ -1156,8 +1147,38 @@ class Coordinator:
             if plan.preview and plan.refocus and plan.refocus.preview_session:
                 focus_key = (plan.refocus.preview_session,plan.camera,plan.refocus.focuser)
                 focus_progress = self.preview_focus.get(focus_key,focus_progress)
+            # Focus belongs to the filter in the wheel when the plan starts.
+            focus_slot = offset_focuser = None
+            if plan.filterwheel and plan.workspace in ("planner", "autorun"):
+                offset_focuser = plan.refocus.focuser if plan.refocus else plan.focus_focuser or assigned_focuser()
             index = 0
             frame_overhead = 5.0
+            flat_settings = flats.settings(job["identity"])
+            panel = cap = None
+            covered = False
+            if any(g.auto_flat or g.matching_dark for g in plan.groups):
+                panel, cap = flats.accessories(camera.url)
+            async def confirm_illumination(dark, *, probe=False):
+                if dark and panel:
+                    await flats.switch(camera.url,panel,"FLAT_LIGHT_CONTROL","FLAT_LIGHT_OFF")
+                if cap:
+                    await flats.switch(camera.url,cap,"CAP_PARK","PARK" if dark or panel is cap else "UNPARK")
+                    if panel and not dark:
+                        await flats.switch(camera.url,panel,"FLAT_LIGHT_CONTROL","FLAT_LIGHT_ON")
+                    return
+                event = self.cover_requests[ident] = asyncio.Event()
+                if dark:
+                    purpose = "a matching dark probe" if probe else "the matching dark flats"
+                    state(ident,"WAITING_COVER",f"Turn off the panel and cover the telescope for {purpose}.")
+                else:
+                    state(ident,"WAITING_LIGHT","Uncover the telescope and restore flat illumination to continue.")
+                while not event.is_set():
+                    motion.ensure_not_cancelled(stop)
+                    await asyncio.sleep(.25)
+                self.cover_requests.pop(ident,None)
+                if panel and not dark:
+                    await flats.switch(camera.url,panel,"FLAT_LIGHT_CONTROL","FLAT_LIGHT_ON")
+
             for panel_index,pointing in enumerate(pointings):
                 lights = 0
                 flipped = panel_index + 1 in flipped_panels
@@ -1199,14 +1220,44 @@ class Coordinator:
                             await restart_guider(stop,guide_profile)
                             comet_guiding=True
                     elif plan.pre_tasks.center:
-                        await motion.center(camera,mount,pointing,stop,update)
+                        await motion.center(camera,mount,pointing,stop,update,meridian_options=plan.meridian_flip)
                     if not plan.comet and (resume_guiding or plan.pre_tasks.guide_camera):
                         update("PREPARING", "Waiting for guiding to settle")
                         if guide_profile:
                             self.plan_guiding[plan.cohort or ident] = guide_profile[0]
                         await restart_guider(stop,guide_profile)
                 for group in plan.groups:
+                    if (group.matching_dark or group.auto_flat) and all(i in saved for i in range(index+1,index+group.count+1)):
+                        index += group.count
+                        continue
                     flat_tuned = False
+                    if group.matching_dark:
+                        with connection() as db:
+                            source = db.execute("SELECT metadata FROM exposure_records WHERE job_id=? AND sequence=?",
+                                                (ident,group.matching_dark)).fetchone()
+                        if not source:
+                            raise ValueError("Matching flat is missing. Cannot capture dark flats.")
+                        original = json.loads(source[0])
+                        await flats.restore_format(camera,original)
+                        group = group.model_copy(update={"seconds":original["EXPTIME"],"gain":original.get("GAIN"),
+                                                         "offset":original.get("OFFSET"),"binning":original.get("XBINNING"),
+                                                         "temperature":original.get("SET-TEMP")})
+                        if not covered:
+                            await confirm_illumination(True)
+                            covered = True
+                    if group.auto_flat and group.flat_reference:
+                        reference = flats.reference(group.flat_reference,job["identity"])
+                        await flats.restore_format(camera,reference)
+                        group = group.model_copy(update={"gain":reference.get("GAIN"),"offset":reference.get("OFFSET"),
+                                                         "binning":reference.get("XBINNING"),
+                                                         "temperature":reference.get("SET-TEMP",reference.get("CCD-TEMP"))})
+                        if reference.get("FOCUSPOS") is not None:
+                            if not plan.focus_focuser:
+                                raise ValueError("Assign the focuser used for the reference light.")
+                            from .focus import FocusDevice
+                            focuser = FocusDevice(camera.url,plan.focus_focuser,None)
+                            await focuser.initialize()
+                            await focuser.move(int(reference["FOCUSPOS"]),stop)
                     temperature_ready = False
                     for _ in (itertools.count() if plan.preview_loop else range(group.count)):
                         index += 1
@@ -1249,7 +1300,7 @@ class Coordinator:
                         if await camera.read("camerastate") != 0:
                             raise ValueError("Camera is busy or in an error state")
                         low, high = await camera.read("exposuremin"), await camera.read("exposuremax")
-                        if not low <= group.seconds <= high:
+                        if not group.auto_flat and not low <= group.seconds <= high:
                             raise ValueError(f"Exposure must be between {low} and {high} seconds")
                         for member, value in (("gain", group.gain), ("offset", group.offset)):
                             if value is not None:
@@ -1299,6 +1350,17 @@ class Coordinator:
                                 slot = None
                                 if plan.filterwheel:
                                     slot,filter_name,previous_slot = await prepare_filter(camera.url,plan.filterwheel,group.filter_slot,stop)
+                                    if offset_focuser and slot != focus_slot and group.frame == "Light":
+                                        from .filter_settings import read
+                                        filter_names = await local_indi.get(camera.url, f"/devices/filterwheel/{plan.filterwheel}/names")
+                                        position = read(plan.filterwheel, filter_names)[slot]["position"]
+                                        if position is not None:
+                                            from .focus import FocusDevice
+                                            device = FocusDevice(camera.url, offset_focuser, plan.refocus.limit if plan.refocus else None)
+                                            await device.initialize()
+                                            update("FOCUSING", f"Moving to {filter_name} focus position {position}")
+                                            await device.move(position, stop)
+                                        focus_slot = slot
                                     if focus_progress.filter_slot is None and previous_slot>=0:
                                         focus_progress.filter_slot=previous_slot
                                 if plan.refocus and group.frame=="Light":
@@ -1326,39 +1388,6 @@ class Coordinator:
                             raise ValueError("Camera dimensions exceed acquisition limits")
                         max_adu = await camera.read("maxadu")
                         camera_name = str(await camera.read("name"))
-                        if group.auto_flat and group.frame == "Flat" and not flat_tuned:
-                            import numpy as np
-                            _, equipment = camera_equipment(camera_name)
-                            target_adu, lower, upper = flat_adu_window(
-                                camera_name, equipment.get("sensor_model") or equipment.get("sensor"), max_adu)
-                            if max_adu < target_adu:
-                                raise ValueError(f"Automatic flats need a capture format that can represent {target_adu:g} ADU")
-                            seconds = group.seconds
-                            flat_bayer = sensor_pattern if not tethered and await camera.read("binx", optional=True)==1 and await camera.read("biny", optional=True)==1 else None
-                            for _probe in range(8):
-                                issued = True
-                                state(ident, "EXPOSING", "Measuring flat illumination", ends=time.time()+seconds)
-                                await camera.write("startexposure", Duration=seconds, Light=True, FrameType="Flat")
-                                deadline = time.monotonic()+seconds+(180 if tethered else 90)
-                                while not await camera.read("imageready"):
-                                    motion.ensure_not_cancelled(stop)
-                                    if time.monotonic() >= deadline or await camera.read("camerastate") == 5:
-                                        raise ValueError("The camera did not deliver an automatic flat probe")
-                                    await asyncio.sleep(.25)
-                                probe = await local_indi.camera_image(camera.url, camera.base+"imagearray", width, height, max_adu)
-                                issued = False
-                                medians, clipped = flat_measurement(probe, max_adu, flat_bayer)
-                                factor = flat_exposure_factor(medians, clipped, target_adu, lower, upper, max_adu)
-                                if factor is None:
-                                    group = group.model_copy(update={"seconds": seconds})
-                                    flat_tuned = True
-                                    break
-                                next_seconds = min(high, max(low, seconds*factor))
-                                if abs(next_seconds-seconds) < .000001:
-                                    break
-                                seconds = next_seconds
-                            if not flat_tuned:
-                                raise ValueError(f"Could not reach {lower:g}–{upper:g} ADU. Adjust the flat panel brightness and try again.")
                         stamp = datetime.now(timezone.utc)
                         metadata = {"OBJECT": plan.target.encode("ascii", "replace").decode(),
                                     "INSTRUME": camera_name.encode("ascii", "replace").decode(),
@@ -1394,6 +1423,82 @@ class Coordinator:
                             with suppress(ValueError):
                                 if await local_indi.get(camera.url,rotator_path+"connected") is True:
                                     metadata["ROTANGLE"] = float(await local_indi.get(camera.url,rotator_path+"position"))
+                        if group.frame in ("Light","Flat","Dark","Dark flat") and not tethered:
+                            metadata.update(WIDTH=width, HEIGHT=height)
+                            with suppress(ValueError):
+                                metadata.update(flats.capture_format(camera))
+                            if plan.focus_focuser and group.frame in ("Light","Flat"):
+                                with suppress(ValueError):
+                                    metadata["FOCUSPOS"] = await local_indi.get(camera.url, f"/devices/focuser/{plan.focus_focuser}/position")
+                        if group.auto_flat and group.flat_reference:
+                            for key in ("GAIN","OFFSET","XBINNING","YBINNING","CAPFMT","READMODE","FOCUSPOS","FILTER"):
+                                if key in reference and metadata.get(key)!=reference[key]:
+                                    raise ValueError(f"Flat {key} differs from the reference light. Restore the light settings.")
+                        if group.matching_dark:
+                            for key in ("GAIN","OFFSET","XBINNING","YBINNING","CAPFMT","READMODE"):
+                                if metadata.get(key)!=original.get(key):
+                                    raise ValueError(f"Dark flat {key} differs from the flat. Restore camera settings.")
+                            if "CCD-TEMP" in original and abs(metadata.get("CCD-TEMP",999)-original["CCD-TEMP"])>1:
+                                raise ValueError("Dark flat temperature differs from the flat by more than 1 °C.")
+                        if group.auto_flat and group.frame == "Flat" and not flat_tuned:
+                            _, equipment = camera_equipment(camera_name)
+                            sensor = equipment.get("sensor_model") or equipment.get("sensor")
+                            fraction = flats.target_fraction(camera_name,sensor,flat_settings)
+                            minimum = max(low,flat_settings.minimum or 0)
+                            maximum = min(high,flat_settings.maximum or high)
+                            if minimum > maximum:
+                                raise ValueError("Flat exposure limits do not overlap camera limits.")
+                            intensity = None
+                            seconds = min(maximum,max(minimum,group.seconds))
+                            if cap:
+                                await flats.switch(camera.url,cap,"CAP_PARK","PARK" if panel is cap else "UNPARK")
+                            if panel:
+                                await flats.switch(camera.url,panel,"FLAT_LIGHT_CONTROL","FLAT_LIGHT_ON")
+                                if "FLAT_LIGHT_INTENSITY" in panel:
+                                    intensity = flats.Panel(camera.url,panel)
+                                    seconds = flat_settings.panel_seconds or (5 if flats.family(camera_name,sensor) else group.seconds)
+                                    if not minimum<=seconds<=maximum:
+                                        raise ValueError("Fixed panel exposure is outside the configured limits.")
+                            async def capture_probe(seconds, frame, detail):
+                                nonlocal issued
+                                motion.ensure_not_cancelled(stop)
+                                issued = True
+                                state(ident,"EXPOSING",f"{detail} · {seconds:g} s",ends=time.time()+seconds)
+                                await camera.write("startexposure",Duration=seconds,Light=frame=="Flat",FrameType=frame)
+                                deadline = time.monotonic()+seconds+90
+                                while not await camera.read("imageready"):
+                                    motion.ensure_not_cancelled(stop)
+                                    if time.monotonic()>=deadline or await camera.read("camerastate")==5:
+                                        raise ValueError("Camera did not deliver a flat probe.")
+                                    await asyncio.sleep(.25)
+                                data = await local_indi.camera_image(camera.url,camera.base+"imagearray",width,height,max_adu)
+                                issued = False
+                                return data
+
+                            async def probe(seconds, attempt):
+                                data = await capture_probe(seconds,"Flat",f"Flat probe {attempt}/10")
+                                result = await asyncio.to_thread(flats.measure,data,max_adu,metadata.get("BAYERPAT"))
+                                target = fraction * result.scale
+                                offset = None
+                                if (not intensity and attempt < 10 and not result.too_bright
+                                        and abs(result.mean-target) > .05*target):
+                                    offset = await asyncio.to_thread(flats.dark_offset,metadata,seconds,saved_fits)
+                                    if offset is None:
+                                        await confirm_illumination(True,probe=True)
+                                        dark = await capture_probe(seconds,"Dark flat","Measuring matching dark offset")
+                                        offset = float(flats.crop(dark).mean())
+                                        await confirm_illumination(False)
+                                flats.log.info("Flat %s probe %d: target %.1f mean %.1f channels %s exposure %.6f s dark %s",
+                                               camera_name,attempt,fraction*result.scale,result.mean,result.channels,seconds,
+                                               offset if offset is not None else "not needed")
+                                return result,offset
+                            seconds,target_adu = await flats.tune(probe,fraction,seconds,minimum,maximum,intensity)
+                            group = group.model_copy(update={"seconds":seconds})
+                            flat_tuned = True
+                        if group.auto_flat:
+                            metadata["EXPTIME"] = group.seconds
+                            metadata["DATE-OBS"] = datetime.now(timezone.utc).isoformat().removesuffix("+00:00")
+                            stamp = datetime.now(timezone.utc)
                         if pointing:
                             metadata.update(OBJRA=pointing.ra,OBJDEC=pointing.dec,PANEL=panel_index+1)
                             if flipped:
@@ -1425,6 +1530,10 @@ class Coordinator:
                         await camera.write("triggerexposure" if plan.cohort else "startexposure", Duration=group.seconds, Light=group.frame in ("Light", "Flat"), FrameType=group.frame)
                         deadline = time.monotonic() + group.seconds + (180 if tethered else 90)
                         while not await camera.read("imageready"):
+                            if guide_profile and group.frame=="Light":
+                                from .guiding import guider
+                                if guider.error and guider.mode=="Error":
+                                    raise ValueError(f"Guiding failed during the exposure: {guider.error}")
                             if stop.is_set():
                                 raise Cancelled("Acquisition cancelled")
                             if time.monotonic() >= deadline or await camera.read("camerastate") == 5:
@@ -1440,17 +1549,15 @@ class Coordinator:
                         pixels = await local_indi.camera_image(camera.url, camera.base + "imagearray", width, height, max_adu)
                         issued = False
                         if group.auto_flat and group.frame == "Flat":
-                            medians, clipped = flat_measurement(pixels, max_adu, metadata.get("BAYERPAT"))
-                            if flat_exposure_factor(medians, clipped, target_adu, lower, upper, max_adu) is not None:
-                                raise ValueError("Automatic flat illumination changed before capture: " +
-                                                 ", ".join(f"{color}={value:.0f} ADU" for color,value in medians.items()) +
-                                                 ". Adjust illumination and restart the flat group.")
-                            metadata.update({"FLATCLIP":round(clipped*100,5),
-                                             "FLATLOW":round(100*min(medians.values())/max_adu,2)})
-                            for color, value in medians.items():
-                                metadata["FLATMED"+("M" if color=="Mono" else color)] = value
-                            logging.getLogger(__name__).info("Validated flat %.4fs: %s, clipped %.4f%%",
-                                                            group.seconds, medians, clipped*100)
+                            result = await asyncio.to_thread(flats.measure,pixels,max_adu,metadata.get("BAYERPAT"))
+                            flats.log.info("Flat %s: target %.1f mean %.1f channels %s exposure %.6f s",
+                                           camera_name,target_adu,result.mean,result.channels,group.seconds)
+                            if result.factor(target_adu,0,.10) is not None:
+                                raise ValueError(f"Flat rejected. Mean {result.mean:.0f} ADU, target {target_adu:.0f}. "
+                                                 f"Check saturation, channel levels and illumination: {result.channels}")
+                            metadata.update(FLATTGT=target_adu,FLATMEAN=result.mean,MAXADU=result.scale)
+                            for color,value in result.channels.items():
+                                metadata["FLAT"+color.upper()] = value
                         frame_overhead = max(2, time.monotonic() - exposure_started - group.seconds)
                         if plan.preview:
                             jpeg = await asyncio.to_thread(jpeg_preview,pixels,max_width=1920,max_height=1080,
@@ -1526,6 +1633,11 @@ class Coordinator:
                 detail = self.cloud_warning
             state(ident, "ABORTED" if isinstance(exc, Cancelled) else "FAILED", detail)
         finally:
+            if panel:
+                try:
+                    await flats.switch(camera.url,panel,"FLAT_LIGHT_CONTROL","FLAT_LIGHT_OFF")
+                except Exception:
+                    flats.log.exception("Failed to turn off flat panel")
             if restore_solve_gain is not None:
                 with suppress(ValueError):
                     await camera.write("gain", Gain=restore_solve_gain)
@@ -1548,6 +1660,7 @@ class Coordinator:
                         await guider.stop_capture()
                     except Exception:
                         logging.getLogger(__name__).exception("Could not release the plan's guide camera")
+            self.cover_requests.pop(ident,None)
             meridian_progress.pop(ident,None)
             self.active.pop(ident, None)
             if self.mount_job == ident:
@@ -1630,9 +1743,7 @@ def acquire_controller():
         stream.close()
         raise RuntimeError("Another process owns this AstroApp database controller") from None
     with connection() as db:
-        db.execute("""UPDATE acquisition_jobs SET state='FAILED', exposure_ends=NULL,
-                      detail='Interrupted by server restart; verify physical camera state'
-                      WHERE state IN ('PREPARING', 'EXPOSING', 'DOWNLOADING','SLEWING','PLATE_SOLVING','FINISHING','MERIDIAN_FLIP','FOCUSING')""")
+        automation.recover_interrupted(db)
     return stream
 
 
@@ -1738,6 +1849,23 @@ async def prepare_plan(plan):
 async def queue_plans(plans):
     if any(plan.workspace == "autorun" and any(group.frame != "Light" for group in plan.groups) for plan in plans):
         raise HTTPException(422, "AutoRun captures Light frames only")
+    for plan in plans:
+        if len(plan.groups)>32 or any(group.matching_dark is not None for group in plan.groups):
+            raise HTTPException(422, "Use up to 32 exposure groups. Matching dark flats are generated automatically.")
+        if any(group.auto_flat and group.frame!="Flat" for group in plan.groups):
+            raise HTTPException(422, "Automatic flat exposure requires a Flat group.")
+        if any(group.auto_flat for group in plan.groups):
+            if plan.preview or plan.mount or dslr.device_is_dslr(plan.camera):
+                raise HTTPException(422, "Automatic flats require a raw INDI camera in Calibration Frames.")
+            if len(plans)>1 and any(flats.accessories(local_indi.URL)):
+                raise HTTPException(409, "Use one camera at a time with a shared flat panel or motorized cap.")
+            start = 1
+            darks = []
+            for group in plan.groups:
+                if group.auto_flat and group.frame == "Flat":
+                    darks.append(group.model_copy(update={"frame":"Dark flat","auto_flat":False,"matching_dark":start}))
+                start += group.count
+            plan.groups.extend(darks)
     identities = [await prepare_plan(plan) for plan in plans]
     if len(set(identities)) != len(identities):
         raise HTTPException(422, "Select a different camera for every slot")
@@ -1753,6 +1881,32 @@ async def queue_plans(plans):
                 for ident, plan, identity in zip(ids, plans, identities)
             ])
     return ids
+
+
+@router.post("/acquisition/{job}/covered")
+async def confirm_cover(job: str):
+    event = coordinator.cover_requests.get(job)
+    if event is None:
+        raise HTTPException(409, "This job is not waiting for an illumination change.")
+    event.set()
+    return {"confirmed":True}
+
+
+@router.get("/acquisition/flat-settings/{server}/{camera}")
+async def flat_settings_get(server: int, camera: int):
+    url = server_url(server)
+    identity = await camera_identity(url,camera)
+    model = await Camera(url,camera).read("name")
+    _, equipment = camera_equipment(model)
+    sensor = equipment.get("sensor_model") or equipment.get("sensor")
+    panel, cap = flats.accessories(url)
+    return {**flats.settings(identity).model_dump(), "default_percent":100*flats.target_fraction(model,sensor,flats.Settings()),
+            "panel":panel.devicename if panel else None,"cap":cap.devicename if cap else None}
+
+
+@router.put("/acquisition/flat-settings/{server}/{camera}")
+async def flat_settings_put(server: int, camera: int, data: flats.Settings):
+    return flats.settings(await camera_identity(server_url(server),camera),data)
 
 
 @router.post("/acquisition/{job}/cancel")
@@ -1798,7 +1952,7 @@ async def pause(job: str):
 @router.post("/acquisition/{job}/resume")
 async def resume(job: str):
     with connection() as db:
-        changed = db.execute("UPDATE acquisition_jobs SET state='SCHEDULED' WHERE id=? AND state='PAUSED'", (job,))
+        changed = db.execute("UPDATE acquisition_jobs SET state='SCHEDULED',detail=NULL WHERE id=? AND state='PAUSED'", (job,))
         if not changed.rowcount:
             raise HTTPException(409, "Job must be paused")
     return {"state": "SCHEDULED"}
@@ -1869,8 +2023,10 @@ async def connect(server: int, kind: str, number: int, body: Connect):
     async with coordinator.controls:
         if kind=="camera" and (url,number) in coordinator.video_cameras:
             raise HTTPException(409,"Stop video capture before reconnecting its camera")
+        if kind=="filterwheel" and coordinator.video_filterwheel==number:
+            raise HTTPException(409,"Stop the video filter sequence before reconnecting its EFW")
         from .focus import run as focus_run
-        if coordinator.mount_job=="focus" and kind in ("camera","focuser") and focus_run.state.get(kind)==number:
+        if coordinator.mount_job=="focus" and kind in ("camera","focuser","filterwheel") and focus_run.state.get(kind)==number:
             raise HTTPException(409,"Stop the focus session before reconnecting its equipment")
         from .guiding import guider
         with connection() as db:
@@ -2115,6 +2271,8 @@ def background_estimate(data: BackgroundAnalysis):
 class FilterNames(BaseModel):
     names: list[str] = Field(min_length=1, max_length=64)
     offsets: list[int] | None = Field(default=None, max_length=64)
+    filter_ids: list[int | None] | None = Field(default=None, max_length=64)
+    positions: list[int | None] | None = Field(default=None, max_length=64)
 
     @field_validator("names")
     @classmethod
@@ -2132,7 +2290,7 @@ async def set_filter_names(server: int, number: int, body: FilterNames):
     url = server_url(server)
     base = f"/devices/filterwheel/{number}/"
     async with coordinator.controls:
-        if coordinator.active or coordinator.mount_job or not await coordinator.accessories_idle():
+        if coordinator.video_filterwheel == number or coordinator.active or coordinator.mount_job or not await coordinator.accessories_idle():
             raise HTTPException(409, "Wait for active hardware operations to finish")
         try:
             if await local_indi.get(url, base + "connected") is not True:
@@ -2141,7 +2299,17 @@ async def set_filter_names(server: int, number: int, body: FilterNames):
                 raise HTTPException(409, "Wait for the filter wheel to finish moving")
             if body.offsets is not None and (len(body.offsets) != len(body.names) or any(abs(value)>1000000 for value in body.offsets)):
                 raise ValueError("Enter one focus offset per slot")
+            if body.filter_ids is not None:
+                from . import filter_settings
+                if body.positions is None or len(body.filter_ids) != len(body.names) or len(body.positions) != len(body.names) or any(pos is not None and not 0 <= pos <= 100000000 for pos in body.positions):
+                    raise ValueError("Enter a valid absolute focus position or leave it blank for each slot")
+                slots = filter_settings.from_inventory(body.filter_ids, body.positions)
+                body.names = [slot["name"] for slot in slots]
+            else:
+                slots = None
             await local_indi.put(url, base + "names", Names=body.names)
+            if slots is not None:
+                filter_settings.save(number, slots)
             if body.offsets is not None:
                 with connection() as db:
                     db.execute("INSERT OR REPLACE INTO app_metadata VALUES(?,?)", (f"filter_offsets:{number}",json.dumps(body.offsets)))
@@ -2181,7 +2349,7 @@ async def accessory_position(server: int, kind: Literal["focuser","filterwheel",
     if kind == "focuser":
         return await manual_focuser_position(url, base, body.position)
     async with coordinator.controls:
-        if coordinator.active or coordinator.mount_job or not await coordinator.accessories_idle():
+        if kind == "filterwheel" and coordinator.video_filterwheel == number or coordinator.active or coordinator.mount_job or not await coordinator.accessories_idle():
             raise HTTPException(409,"Wait for active acquisitions or accessory motion to finish")
         try:
             if await local_indi.get(url,base+"connected") is not True:
@@ -2666,6 +2834,7 @@ async def goto_mount(body: GoTo):
 
 
 class CenterFrame(GoTo):
+    recenter: bool = False
     camera: int = Field(ge=1)
     camera_server: int = Field(ge=1)
 
@@ -2679,7 +2848,8 @@ async def center_frame(body: CenterFrame):
     async def center(mount, stop):
         if await camera.read("connected") is not True or await camera.read("camerastate") != 0:
             raise ValueError("Connect an idle main camera for centering")
-        await motion.center(camera,mount,body.target,stop,manual_motion_update)
+        await motion.center(camera,mount,body.target,stop,manual_motion_update,
+                            **({"reframe": True} if body.recenter else {}))
 
     return await run_manual_motion(body.mount,lambda mount:body.target.sky(),center=center,check_altitude=True)
 

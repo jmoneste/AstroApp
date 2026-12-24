@@ -1,0 +1,26 @@
+[Unit]
+Description=AstroApp phone alerts (private ntfy server)
+# Listens on every address, so it follows changes between Wi-Fi, cable and the hotspot.
+After=network.target
+
+[Service]
+Type=simple
+User=ntfy
+Group=ntfy
+ExecStart=/usr/bin/ntfy serve --no-log-dates --config /etc/astroapp/alerts.yml
+Restart=always
+RestartSec=5
+StateDirectory=astroapp-alerts
+StateDirectoryMode=0700
+LimitNOFILE=10000
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectClock=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+
+[Install]
+WantedBy=multi-user.target

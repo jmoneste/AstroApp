@@ -1,1 +1,1 @@
-astroapp ALL=(root) NOPASSWD: /usr/bin/systemctl --no-block poweroff
+astroapp ALL=(root) NOPASSWD: /usr/bin/systemctl --no-block poweroff, /usr/bin/systemctl --no-block reboot

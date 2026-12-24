@@ -58,6 +58,7 @@ export function RigDevices({api,server,canOperate,openMount,equipment,visible=tr
   const countValid=countDraft===null||/^[23]$/.test(countDraft);
   const centering=rig.centering||{...mountDefaults(),filters:{} as FilterCentering};
   const [filterNames,setFilterNames]=useState<string[]>([]);
+  const [filterNB,setFilterNB]=useState<boolean[]>([]);
   useEffect(()=>{
     const refresh=()=>setRefreshKey(n=>n+1);
     window.addEventListener('astro-filter-names-changed',refresh);
@@ -67,8 +68,18 @@ export function RigDevices({api,server,canOperate,openMount,equipment,visible=tr
   useEffect(()=>{
     if(menu!=='efw'||!visible||!server||!wheel){setFilterNames([]);return}
     const request=new AbortController();
-    void api<{readings:{names?:{value?:string[]}}}>(`/api/servers/${server}/devices/filterwheel/${wheel.DeviceNumber}`,{signal:request.signal})
-      .then(result=>{if(!request.signal.aborted)setFilterNames(result.readings.names?.value??[])})
+    void api<{readings:{names?:{value?:string[]};filtersettings?:{value?:{narrowband:boolean}[]}}}>(`/api/servers/${server}/devices/filterwheel/${wheel.DeviceNumber}`,{signal:request.signal})
+      .then(result=>{if(!request.signal.aborted){
+        setFilterNames(result.readings.names?.value??[]);
+        const values=result.readings.filtersettings?.value??[];
+        setFilterNB(values.map(item=>item.narrowband));
+        if(values.length){
+          const current=loadRig(), centering=current.centering||mountDefaults();
+          const previous=current.centering?.filters??{};
+          const filters=Object.fromEntries(values.map((item,i)=>[i,{...(previous[i]??{exposure:'',gain:''}),narrowband:item.narrowband}]));
+          if(JSON.stringify(previous)!==JSON.stringify(filters))save({...current,centering:{...centering,filters}});
+        }
+      }})
       .catch(()=>{if(!request.signal.aborted)setFilterNames([])});
     return ()=>request.abort();
   },[api,server,wheel?.DeviceNumber,refreshKey,menu,visible]);
@@ -159,12 +170,12 @@ export function RigDevices({api,server,canOperate,openMount,equipment,visible=tr
         {key==='mount'&&<fieldset disabled={!canOperate||!selected?.Connected}><legend>Centering</legend>
           <MountPointing values={centering} update={change=>save({...rig,centering:{...centering,...change}})}/>
         </fieldset>}
-        {key==='efw'&&<fieldset disabled={!canOperate||!selected?.Connected}><legend>Centering by filter</legend>
+        {key==='efw'&&<details className="filter-centering-menu"><summary>Centering by filter</summary><fieldset disabled={!canOperate||!selected?.Connected}>
           {!!filterNames.length&&<>
             <p className="muted">Blank fields use the GoTo/Center defaults from Plate Solving.</p>
             {filterNames.map((name,slot)=>{
               const settings=centering.filters?.[slot]??{exposure:'',gain:''};
-              return <div key={slot} className="rig-device"><strong>{name||`Slot ${slot+1}`}</strong><label className="check"><input type="checkbox" checked={settings.narrowband===true} onChange={e=>save({...rig,centering:{...centering,filters:{...centering.filters,[slot]:{...settings,narrowband:e.target.checked}}}})}/>NB</label>
+              return <div key={slot} className="rig-device"><strong>{name||`Slot ${slot+1}`}</strong>{filterNB[slot]&&<small> · NB</small>}
                 <div className="row">{(['exposure','gain'] as const).map(field=><label key={field}>
                   {field==='exposure'?'Exposure (s)':'Gain'}<NumberInput min={field==='exposure'?'.001':'0'}
                     max={field==='exposure'?'120':'1000000'} step={field==='exposure'?'any':'1'} value={settings[field]??''}
@@ -177,7 +188,7 @@ export function RigDevices({api,server,canOperate,openMount,equipment,visible=tr
             <option value="">Keep current filter</option>{filterNames.map((name,slot)=><option key={slot} value={slot}>{name||'Slot '+(slot+1)}</option>)}
           </select></label>}
           {!filterNames.length&&<p className="muted">Connect the assigned filter wheel to read its slots.</p>}
-        </fieldset>}
+        </fieldset></details>}
       </section>;
     })}</div>
     {menu==='guide'&&<Guiding api={api} server={server} canOperate={canOperate} visible={visible} settingsOnly

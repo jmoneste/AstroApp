@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Stand-in for Astrometry.net that solves frames from tools/indi_simulator.py only.
+
+Put this folder first in PATH when running AstroApp against the simulator."""
+import json
+import math
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from astropy.io import fits
+
+arguments = sys.argv[1:]
+option = {name: arguments[index+1] for index, name in enumerate(arguments[:-1]) if name.startswith("--")}
+pointing = json.loads((Path(tempfile.gettempdir())/"astroapp-simulator-pointing.json").read_text())
+if "--width" in option:
+    width, height = int(option["--width"]), int(option["--height"])
+else:
+    header = fits.getheader(arguments[-1])
+    width, height = header["NAXIS1"], header["NAXIS2"]
+scale, turn = pointing["scale"]/3600, math.radians(pointing["angle"])
+wcs = fits.Header({"WCSAXES": 2, "CTYPE1": "RA---TAN", "CTYPE2": "DEC--TAN", "CUNIT1": "deg", "CUNIT2": "deg",
+                   "CRVAL1": pointing["ra"], "CRVAL2": pointing["dec"], "CRPIX1": (width+1)/2, "CRPIX2": (height+1)/2,
+                   "CD1_1": -scale*math.cos(turn), "CD1_2": -scale*math.sin(turn),
+                   "CD2_1": scale*math.sin(turn), "CD2_2": -scale*math.cos(turn),
+                   "IMAGEW": width, "IMAGEH": height, "EQUINOX": 2000.0, "RADESYS": "ICRS"})
+time.sleep(1)
+fits.PrimaryHDU(header=wcs).writeto(option["--wcs"], overwrite=True)
+Path(option["--solved"]).write_bytes(b"\x01")

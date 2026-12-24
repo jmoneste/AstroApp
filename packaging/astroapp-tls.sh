@@ -5,10 +5,10 @@ configure_astroapp_tls() {
     install -d -m 0755 "$tls_dir"
     addresses=$(ip -4 -o addr show scope global | awk '{sub(/\/.*/, "", $4); print $4}' | sort -u)
     name=$(hostname -s)
-    san="DNS:localhost,IP:127.0.0.1"
+    san="DNS:localhost,IP:127.0.0.1,IP:10.42.0.1"
     if [[ "$name" =~ ^[a-zA-Z0-9-]+$ ]]; then san+=",DNS:$name,DNS:$name.local"; fi
     while IFS= read -r address; do
-        if [[ -n "$address" ]]; then san+=",IP:$address"; fi
+        if [[ -n "$address" && "$address" != 10.42.0.1 ]]; then san+=",IP:$address"; fi
     done <<< "$addresses"
     if [[ ! -s "$tls_dir/local-ca.key" || ! -s "$tls_dir/local-ca.crt" ]]; then
         (umask 077; openssl req -x509 -newkey rsa:3072 -nodes -sha256 -days 3650 \

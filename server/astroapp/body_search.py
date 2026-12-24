@@ -360,6 +360,37 @@ class BodyLocator:
         return None
 
 
+async def assist_with_finder(body, mount, stop, details, progress):
+    """Use an aligned wide-field camera, then let the main sensor verify."""
+    from . import video
+    if not getattr(body,"guide_camera",None) or body.mode=="solar":
+        return False
+    finder_settings=body.model_copy(update={"camera":body.guide_camera,"focal_length":body.guide_focal_length,
+        "gain":None,"exposure_ms":body.guide_exposure_ms,"roi":None,"track_roi":False,"feature_x":None,"feature_y":None})
+    try:
+        async with video.reserve_camera(acq.server_url(body.server),body.guide_camera):
+            finder=video.CameraROIController(body.server,body.guide_camera)
+            _,distance=video.topocentric(body.target,mount.location,Time.now())
+            radius=video.apparent_radius(body.target,distance,finder.pitch,body.guide_focal_length)
+            locator=BodyLocator(finder,finder_settings,mount,stop,radius,{},progress)
+            try:
+                if progress:
+                    progress("Checking the aligned guide camera for the target")
+                await locator.start()
+                hit=await locator.look()
+                if hit is None:
+                    return False
+            finally:
+                await finder.stop()
+            await video.SolarSystemAutoCenter.center(finder,finder_settings,mount,radius,stop)
+            details["finder_assist"] = True
+            return True
+    except (ValueError,OSError) as exc:
+        motion.ensure_not_cancelled(stop)
+        logger.info("Finder assist did not center %s: %s",body.target,exc)
+        return False
+
+
 async def locate_and_center(controller, body, mount, stop, details, progress=None):
     """GoTo has already been sent. Find, center and sync on the body."""
     from . import video
@@ -371,6 +402,8 @@ async def locate_and_center(controller, body, mount, stop, details, progress=Non
     try:
         await locator.start()
         hit = await locator.look()
+        if hit is None and await assist_with_finder(body,mount,stop,details,progress):
+            hit = await locator.look(time.time_ns())
         if hit is None and locator.can_solve() and await locator.solve_and_sync():
             sky, _ = video.topocentric(body.target, mount.location, Time.now())
             hit = await locator.look(await locator.move_to(mount.corrected(sky)))

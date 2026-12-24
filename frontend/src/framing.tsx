@@ -10,7 +10,7 @@ import {useEffect,useState} from 'react';
 import {AccessorySelect,EquipmentSelect,cameraCategories,profileCamera,type Equipment} from './equipment-optics';
 
 type Api=<T>(path:string, init?:RequestInit)=>Promise<T>;
-export type FramingSelection={target:string;ra:number;dec:number;panels:Panel[];rotation:number;focalLength?:number};
+export type FramingSelection={target:string;ra:number;dec:number;panels:Panel[];rotation:number;focalLength?:number;fromFraming?:boolean};
 export type Panel={row:number;column:number;ra:number;dec:number;plane_corners:[number,number][]};
 type CatalogObject={name:string;aliases:string;ra:number;dec:number};
 type Values=Record<string,string>;

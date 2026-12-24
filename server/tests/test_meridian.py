@@ -47,7 +47,8 @@ def test_meridian_flip_waits_recenters_and_restarts_guiding(monkeypatch, changes
     async def set_mount(url, path, *, Tracking):
         events.append("tracking-on" if Tracking else "tracking-off")
 
-    async def center(*args, already_pointed):
+    async def center(*args, already_pointed, meridian_options):
+        assert meridian_options is options
         assert already_pointed
         events.append("center")
 
@@ -126,3 +127,37 @@ def test_already_flipped_mount_does_not_slew_with_time_only_policy(monkeypatch):
             return 0
     assert asyncio.run(meridian.flip_if_due(None, Mount(), Pointing(ra=85,dec=-2), 10,
                        meridian.MeridianFlip(use_pier_side=False), asyncio.Event(), lambda *_: None)) is False
+
+
+@pytest.mark.parametrize("already_pointed", [False, True])
+def test_centering_does_not_slew_back_across_meridian(monkeypatch, already_pointed):
+    from types import SimpleNamespace
+    actions = []
+
+    class Mount:
+        location = None
+        config = SimpleNamespace(solve_filterwheel=None, solve_filter_slot=None, solve_focal_mm=450,
+                                 pointing_tolerance_arcsec=30, solve_exposure=3)
+        async def read(self, field):
+            return 0
+        async def slew(self, sky, stop, **kw):
+            actions.append(sky.ra.deg)
+
+    class Camera:
+        async def read(self, member, **kwargs):
+            return 1920
+
+    async def probe(*args, **kwargs):
+        return {"ra_icrs_deg": 97.5, "dec_icrs_deg": 5}, None
+
+    async def configuration(*args):
+        return meridian.motion.SolveDefaults(), None
+
+    monkeypatch.setattr(meridian, "minutes_from_meridian", lambda sky, loc: (98.25 - sky.ra.deg)*4)
+    monkeypatch.setattr(meridian.motion, "solve_configuration", configuration)
+    monkeypatch.setattr(meridian.motion, "probe", probe)
+    with pytest.raises(ValueError, match="reverse flip"):
+        asyncio.run(meridian.motion.center(Camera(), Mount(), Pointing(ra=98, dec=5), asyncio.Event(),
+                                           lambda *_: None, already_pointed=already_pointed,
+                                           meridian_options=meridian.MeridianFlip()))
+    assert actions == ([] if already_pointed else [98])

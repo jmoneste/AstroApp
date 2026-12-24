@@ -42,7 +42,7 @@ def test_initial_inventory_import_is_explicit_and_idempotent(tmp_path, monkeypat
             "V 60 mm + Reducer":270, "V 60 mm + Flattener":360, "V 60 mm + Extender":446,
             "V 80 mm + Reducer":384, "V 80 mm + Flattener":495, "V 80 mm + Extender":600,
         }
-        assert len([i for i in items if i["model"] == "ASI294MM Pro"]) == 3
+        assert len([i for i in items if i["model"] == "ASI294MM Pro"]) == 1
         scopes = [i for i in items if i["model"]=="RedCat 71"]
         assert all(scope["properties"]["focal_length_mm"]==348 for scope in scopes)
         assert all(i["properties"] == {} for i in items if i["category"]=="Mount")
@@ -236,3 +236,44 @@ def test_hyperstar_upgrade_and_profile_effective_focal_length(tmp_path, monkeypa
             "location":{"latitude":10,"longitude":-84,"elevation":100},"minimum_altitude":20})
         assert result.status_code==201,result.text
         assert telescope_metadata(scope,result.json()["optical_multiplier"])["FOCALLEN"]==390
+
+
+def test_duplicate_equipment_and_filter_inventory(tmp_path, monkeypatch):
+    from astroapp import filter_settings
+    monkeypatch.setenv("ASTROAPP_DB", str(tmp_path / "state.sqlite"))
+    monkeypatch.setenv("ASTROAPP_DATA", str(tmp_path))
+    with TestClient(app) as client:
+        initialize_admin("test-password-long-enough")
+        client.post("/api/login", json={"password":"test-password-long-enough"})
+        item = {"category":"Filter","manufacturer":"Antlia","model":"H-alpha","properties":{"narrowband":True}}
+        created = client.post("/api/equipment",json=item)
+        assert created.status_code == 201
+        ident = created.json()["id"]
+        assert client.post("/api/equipment",json={**item,"model":" h-ALPHA "}).status_code == 409
+        slots = filter_settings.from_inventory([ident,None],[12345,999])
+        assert slots == [
+            {"name":"Antlia H-alpha","filter_id":ident,"position":12345,"narrowband":True},
+            {"name":"NONE","filter_id":None,"position":None,"narrowband":False},
+        ]
+        filter_settings.save(2, slots)
+        assert filter_settings.read(2,["Antlia H-alpha","NONE"]) == slots
+        assert filter_settings.read(2,["Different filter","NONE"])[0]["position"] is None
+
+
+def test_duplicate_migration_keeps_profile_references(tmp_path, monkeypatch):
+    import json
+    from astroapp.database import connection, migrate
+    monkeypatch.setenv("ASTROAPP_DB", str(tmp_path / "state.sqlite"))
+    migrate()
+    with connection() as db:
+        db.execute("DROP INDEX equipment_model_unique")
+        db.execute("DELETE FROM schema_migrations WHERE version=17")
+        for ident, props in [(10,{"focal_length_mm":400}),(11,{"aperture_mm":80})]:
+            db.execute("INSERT INTO equipment VALUES(?,'Telescope','Maker','Scope',?)",(ident,json.dumps(props)))
+        db.execute("INSERT INTO rig_profiles(name,configuration) VALUES('Test',?)",(json.dumps({"telescope_id":11}),))
+    migrate()
+    with connection() as db:
+        rows=db.execute("SELECT id,properties FROM equipment").fetchall()
+        assert len(rows)==1 and rows[0]["id"]==10
+        assert json.loads(rows[0]["properties"]) == {"focal_length_mm":400,"aperture_mm":80}
+        assert json.loads(db.execute("SELECT configuration FROM rig_profiles").fetchone()[0])["telescope_id"]==10

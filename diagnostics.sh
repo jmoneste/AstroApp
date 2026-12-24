@@ -5,7 +5,7 @@ printf '%s\n' "$PRETTY_NAME" "$(uname -m)"
 for tool in python3 node nginx solve-field indiserver phd2; do
     command -v "$tool" || true
 done
-for service in astroapp nginx astroapp-indi; do
+for service in astroapp nginx astroapp-indi astroapp-network astroapp-alerts NetworkManager; do
     printf '%s ' "$service"
     systemctl is-active "$service" || true
 done

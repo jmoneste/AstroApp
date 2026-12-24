@@ -82,7 +82,7 @@ def profiles():
 
 SETTING_READS = {
     "camera": ("gain", "offset", "binx", "biny", "cooleron", "auto_white_balance", "antidew"),
-    "filterwheel": ("names", "position", "focusoffsets"),
+    "filterwheel": ("names", "position", "filtersettings"),
     "switch": ("powerstatus",),
     "focuser": ("position",),
     "rotator": ("position",),
@@ -146,6 +146,10 @@ async def capture_profile(profile, existing=None):
                 continue
             if value is not None:
                 settings[member] = value
+        if kind == "filterwheel" and settings.get("filtersettings"):
+            filters = data["centering"]["filters"]
+            for index, slot in enumerate(settings["filtersettings"]):
+                filters.setdefault(str(index), {})["narrowband"] = slot["narrowband"]
         if kind == "camera":
             setpoint = acquisition.Camera(local_indi.URL, number).saved_setpoint()
             if setpoint is not None and item.get("CanSetTemperature"):
@@ -331,6 +335,9 @@ async def restore_settings(entry, settings):
             await camera.write("cooleron", CoolerOn=cooler)
     elif kind == "filterwheel" and settings.get("names"):
         await local_indi.put(url, base+"names", Names=settings["names"])
+        if settings.get("filtersettings"):
+            from . import filter_settings
+            filter_settings.save(number, settings["filtersettings"])
         offsets = settings.get("focusoffsets")
         if isinstance(offsets, list) and len(offsets) == len(settings["names"]):
             with connection() as db:
@@ -352,7 +359,7 @@ async def disconnect_all():
     coordinator = acquisition.coordinator
     url = local_indi.URL
     async with coordinator.controls:
-        if coordinator.active or coordinator.mount_job or not await coordinator.accessories_idle():
+        if coordinator.active or coordinator.mount_job or coordinator.video_filterwheel is not None or not await coordinator.accessories_idle():
             raise HTTPException(409, "Wait for active hardware operations to finish")
         try:
             from .guiding import guider
@@ -377,10 +384,11 @@ async def connect_rig(rig: ConnectRig):
             raise HTTPException(404, "Profile not found")
         saved = json.loads(record[0])
         rig = ConnectRig.model_validate({**saved, "profile_id": rig.profile_id,
+                                         "discover_all": rig.discover_all and not saved.get("slots"),
                                          "guiding_disabled": rig.guiding_disabled or saved.get("guiding_disabled", False)})
     async with acquisition.coordinator.controls:
         coordinator = acquisition.coordinator
-        if coordinator.active or coordinator.mount_job or not await coordinator.accessories_idle():
+        if coordinator.active or coordinator.mount_job or coordinator.video_filterwheel is not None or not await coordinator.accessories_idle():
             raise HTTPException(409,"Wait for active hardware operations to finish")
         from .guiding import guider
         if guider.alive:

@@ -120,8 +120,8 @@ export function DeviceControls({api,path,kind,dslr=false,canOperate,openMount,vi
         </form>}
       </>}
       {kind==='telescope'&&<>
-        <dl className="device-values"><div><dt>RA</dt><dd>{value('rightascension',' h')}</dd></div>
-          <div><dt>Declination</dt><dd>{value('declination','°')}</dd></div>
+        <dl className="device-values"><div><dt>RA</dt><dd>{typeof reading.rightascension?.value==='number'?reading.rightascension.value.toFixed(4)+' h':value('rightascension',' h')}</dd></div>
+          <div><dt>Declination</dt><dd>{typeof reading.declination?.value==='number'?reading.declination.value.toFixed(3)+'°':value('declination','°')}</dd></div>
           <div><dt>Tracking</dt><dd>{reading.tracking?.value===true?'On':reading.tracking?.value===false?'Off':'Unavailable'}</dd></div></dl>
         {canOperate&&motion&&<div className="mount-card-rates">
           <label>Tracking mode<select disabled={busy||!motion.tracking_modes.length} value={motion.tracking_mode??''}

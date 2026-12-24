@@ -1,5 +1,6 @@
 """Per-panel automatic meridian flip timing and execution."""
 import asyncio
+import logging
 import time
 
 import astropy.units as u
@@ -128,6 +129,20 @@ async def meridian_pier_side(mount, options):
     return None
 
 
+async def guard_centering(mount, target, correction, pier):
+    """A GoTo correction can trigger a second flip even for a small offset."""
+    if pier is not None and await mount.read("sideofpier") != pier:
+        raise ValueError("Pier side changed during centering. Stopped before another GoTo.")
+    if correction is None:
+        return
+    target_minutes = minutes_from_meridian(target, mount.location)
+    command_minutes = minutes_from_meridian(correction, mount.location)
+    if (target_minutes >= 0) != (command_minutes >= 0):
+        raise ValueError("Centering correction crosses the meridian. Stopped to prevent a reverse flip.")
+    if pier is not None and pier != (0 if command_minutes >= 0 else 1):
+        raise ValueError("Centering correction would request the opposite pier side. Stopped before another GoTo.")
+
+
 async def flip_if_due(camera, mount, pointing, seconds, options, stop, update, progress=None):
     sky = pointing.sky()
     minutes = minutes_from_meridian(sky, mount.location)
@@ -150,6 +165,7 @@ async def flip_if_due(camera, mount, pointing, seconds, options, stop, update, p
     if progress:
         progress("flipping")
     update("MERIDIAN_FLIP", "Slewing to the target on the opposite side")
+    logging.getLogger(__name__).info("Meridian flip: slewing from pier %s to the target after transit", before)
     await mount.slew(sky, stop)
     await wait(options.settle_seconds, stop)
     if before is not None and await mount.read("sideofpier") != 0:
@@ -158,7 +174,8 @@ async def flip_if_due(camera, mount, pointing, seconds, options, stop, update, p
         update("MERIDIAN_FLIP", "Recentering after the flip")
         def recenter_progress(state, detail=None, ends=None):
             update("MERIDIAN_FLIP", detail or "Recentering after the flip", ends)
-        await motion.center(camera, mount, pointing, stop, recenter_progress, already_pointed=True)
+        await motion.center(camera, mount, pointing, stop, recenter_progress, already_pointed=True,
+                            meridian_options=options)
         if before is not None and await mount.read("sideofpier") != 0:
             raise ValueError("The mount changed back to the previous pier side during recentering")
     if resume_guiding:

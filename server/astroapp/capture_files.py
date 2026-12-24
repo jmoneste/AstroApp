@@ -3,6 +3,7 @@ import asyncio
 import os
 import stat
 import tempfile
+import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Literal
@@ -157,15 +158,51 @@ def remove_selection(data):
     return {"removed": removed, "errors": errors}
 
 
+def measure_usb_write(mount_id):
+    _, destination = acquisition.usb_destination(mount_id)
+    size = 100 * 1024**2
+    block = bytes(1024**2)
+    with directory(destination) as fd:
+        # Pin the selected mount, even if the drive is unplugged during the test.
+        info = Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines()
+        if f"mnt_id:\t{mount_id.partition(':')[0]}" not in info:
+            raise HTTPException(409, "The USB mount changed. Refresh the drive list and try again.")
+        space = os.fstatvfs(fd)
+        if space.f_bavail * space.f_frsize < size:
+            raise HTTPException(409, "The USB speed test needs 100 MiB of free space.")
+        test = tempfile.NamedTemporaryFile(dir=f"/proc/self/fd/{fd}", prefix=".astroapp-speed-", suffix=".bin", delete=False)
+        try:
+            with test:
+                start = time.perf_counter()
+                for _ in range(100):
+                    test.write(block)
+                test.flush()
+                os.fsync(test.fileno())
+                elapsed = time.perf_counter() - start
+                if test.tell() != size:
+                    raise OSError("Incomplete USB test write")
+        finally:
+            os.unlink(Path(test.name).name, dir_fd=fd)
+    speed = size / elapsed / 1_000_000
+    return {"bytes": size, "seconds": elapsed, "mb_per_second": speed, "slow": speed < 100}
+
+
+@router.post("/usb-speed")
+async def usb_speed(data: acquisition.UsbMove):
+    coordinator = acquisition.coordinator
+    if (coordinator.controls.locked() or coordinator.active or coordinator.previews or coordinator.video_cameras
+            or (acquisition.usb_task and not acquisition.usb_task.done())):
+        raise HTTPException(409, "Finish acquisition, video or file transfers before testing USB speed.")
+    async with coordinator.controls:
+        try:
+            return await asyncio.to_thread(measure_usb_write, data.mount_id)
+        except OSError as exc:
+            raise HTTPException(409, f"USB speed test failed: {exc.strerror or exc}") from exc
+
+
 def transfer_selection(data, progress, cancel=None):
     root = capture_root(data.root)
-    mount = next((item for item in acquisition.mounted_storage() if item["usb"] and item["id"] == data.mount_id), None)
-    if mount is None:
-        raise HTTPException(409, "The selected USB drive is unavailable")
-    usb_root = Path(mount["path"])
-    destination = usb_root if os.access(usb_root, os.W_OK | os.X_OK) else usb_root / "Astro Exports"
-    if not os.access(destination, os.W_OK | os.X_OK):
-        raise HTTPException(409, "The AstroApp service cannot write to the USB drive")
+    mount, destination = acquisition.usb_destination(data.mount_id)
     if destination.is_relative_to(root) or root.is_relative_to(destination):
         raise HTTPException(409, "Choose a different destination drive")
     files, folders = selected_files(root, data.paths, cancel)

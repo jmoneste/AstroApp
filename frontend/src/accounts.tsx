@@ -1,3 +1,4 @@
+import {PasswordInput} from './password-input';
 import {useEffect, useState} from 'react';
 
 type Api = <T>(path:string, init?:RequestInit)=>Promise<T>;
@@ -32,8 +33,8 @@ export function Accounts({api, administrator, onSignedOut}: {api:Api; administra
       await api('/api/account/password',post({current_password:current,new_password:replacement}));
       setCurrent('');setReplacement('');setMessage('Password changed. Other sessions were signed out.');
     })}}>
-      <label>Current password<input autoComplete="current-password" type="password" required value={current} onChange={e=>setCurrent(e.target.value)}/></label>
-      <label>New password<input autoComplete="new-password" type="password" minLength={12} required value={replacement} onChange={e=>setReplacement(e.target.value)}/></label>
+      <label>Current password<PasswordInput autoComplete="current-password"  required value={current} onChange={e=>setCurrent(e.target.value)}/></label>
+      <label>New password<PasswordInput autoComplete="new-password"  minLength={12} required value={replacement} onChange={e=>setReplacement(e.target.value)}/></label>
       <button disabled={busy}>Change password</button>
     </form>
     {administrator&&<>
@@ -56,7 +57,7 @@ export function Accounts({api, administrator, onSignedOut}: {api:Api; administra
         setUsername('');setPassword('');setAccounts(await api<Account[]>('/api/accounts'));
       })}}>
         <label>New account username<input autoComplete="off" required pattern="[a-zA-Z0-9_.\-]{2,40}" value={username} onChange={e=>setUsername(e.target.value)}/></label>
-        <label>Initial password<input type="password" autoComplete="new-password" minLength={12} required value={password} onChange={e=>setPassword(e.target.value)}/></label>
+        <label>Initial password<PasswordInput  autoComplete="new-password" minLength={12} required value={password} onChange={e=>setPassword(e.target.value)}/></label>
         <label>Role<select value={role} onChange={e=>setRole(e.target.value)}><option value="viewer">Viewer</option><option value="operator">Operator</option></select></label>
         <button disabled={busy}>Create account</button>
       </form>

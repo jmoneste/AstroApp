@@ -1,4 +1,5 @@
 import {readPreference,writePreference} from './profile-preferences';
+import {FlatSettings} from './flat-settings';
 import {NumberInput} from './number-input';
 import {Projects,object,range} from './projects';
 import {CaptureFiles} from './capture-files';
@@ -9,7 +10,7 @@ import {PolarCorrection,type Baseline} from './polar-correction';
 import {SkyThumbnail} from './sky-thumbnail';
 import {useRigDevices,cameraName,rotatorFor} from "./rig-state";
 import {OffsetCalibration} from "./offset";
-import {useEffect, useState} from 'react';
+import {useEffect, useMemo, useState} from 'react';
 import {cameraCategories, type Equipment} from './equipment-optics';
 import {mountRequest,confirmUnpark} from './mount-plan';
 import type {FramingSelection} from './framing';
@@ -33,7 +34,7 @@ type ImageRef={job_id:string;sequence:number};
 const imageKey=(item:ImageRef)=>item.job_id+'/'+item.sequence;
 type Image = {camera:number; server_id:number;job_id: string; sequence: number; metadata: Record<string, string | number>; created_at: number; preview_ready: boolean; quality: Record<string,number|null> | null};
 type Server = {id: number; name: string};
-type Group = {seconds: string; count: string; gain: string; offset: string; binning: string; temperature: string; delay: string; frame: string; filter_slot?:string; auto_flat?:boolean};
+type Group = {seconds: string; count: string; gain: string; offset: string; binning: string; temperature: string; delay: string; frame: string; filter_slot?:string; auto_flat?:boolean; flat_reference?:string};
 
 const newGroup = (frame = 'Light'): Group => ({seconds: '5', count: '1', gain: '0', offset: '', binning: '1', temperature: '', delay: '0', frame});
 function readExposureGroups(key:string):Group[]|null {
@@ -84,7 +85,8 @@ function GroupTable({groups,update,calibration,lightOnly,iso,canSetTemperature,t
       {visibleFields.map(([key,label])=>iso&&key==='gain'?<label key={key}>ISO<select value={iso.includes(+group.gain)?group.gain:''} onChange={e=>setDraft({...group,gain:e.target.value})}>
         <option value="">Current ISO</option>{iso.map(value=><option key={value}>{value}</option>)}
       </select></label>:<label key={key}>{label}<NumberInput min={minimum(key)} max={key==='temperature'?30:key==='binning'?16:undefined} step={['seconds','temperature','delay'].includes(key)?'any':1} value={group[key]} onChange={e=>setDraft({...group,[key]:e.target.value})}/></label>)}
-      {calibration&&group.frame==='Flat'&&<label className="check"><input type="checkbox" checked={!!group.auto_flat} onChange={e=>setDraft({...group,auto_flat:e.target.checked})}/>Automatic flat exposure (IMX294: 24,000 ADU ±15%. Other sensors: 40–60% of maximum ADU. Brightest channel targets this range; 15% or more is preferred for weaker channels; lower levels are accepted when usable and unclipped.)</label>}
+      {calibration&&group.frame==='Flat'&&group.flat_reference&&<p>Using the selected light for camera settings and recorded focus position.</p>}
+      {calibration&&group.frame==='Flat'&&<label className="check"><input type="checkbox" checked={!!group.auto_flat} onChange={e=>setDraft({...group,auto_flat:e.target.checked})}/>Automatic flat exposure and matching dark flats. Cover the telescope when prompted.</label>}
       <button type="button" className="secondary" disabled={!valid||(editing===null&&groups.length>=32)} onClick={()=>{
         update(editing===null?[...groups,group]:groups.map((item,index)=>index===editing?group:item));setDraft(null);setEditing(null);
       }}>{editing===null?'Add exposure group':'Update exposure group'}</button>
@@ -208,6 +210,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
   useEffect(()=>{if(view==='Polar Alignment')writePreference('astroapp.polar.settings',JSON.stringify({rotationStep,rotationDirection}))},[rotationStep,rotationDirection,view]);
   const [expanded,setExpanded]=useState<number|null>(null);
   const [testJob,setTestJob]=useState('');
+  const [analyzing,setAnalyzing]=useState(false);
   const [estimate,setEstimate]=useState<{suggested_seconds:number;current_seconds:number;sky_adu:number;background_noise_adu:number;clipped_percent:number;limit:string}|null>(null);
   const [jobs, setJobs] = useState<Job[]>([]);
   useEffect(()=>{
@@ -242,6 +245,11 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
     }
   }
   const [reference,setReference]=useState<Group|null>(null);
+  const [referenceImage,setReferenceImage]=useState<Image|null>(null);
+  const referenceFilter=String(referenceImage?.metadata.FILTER??'').trim();
+  const matchingFilterSlots=filters.flatMap((name,index)=>name.trim().toLowerCase()===referenceFilter.toLowerCase()?[index]:[]);
+  const referenceFilterSlot=referenceFilter&&matchingFilterSlots.length===1?String(matchingFilterSlots[0]):'';
+  const matchedReference=useMemo(()=>reference?{...reference,filter_slot:referenceFilterSlot}:null,[reference,referenceFilterSlot]);
   const [temporary,setTemporary]=useState<Image|null>(null);
   const [start, setStart] = useState('');
   const [preTasks,setPreTasks]=useState({guide:false,cooler_on:false,center:true});
@@ -296,7 +304,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
     if(!planning)return;
     const saved=loadRig().planner;
     if(!saved)return;
-    setPreTasks(old=>({...old,...saved.preTasks as typeof old}));
+    setPreTasks(old=>({...old,...saved.preTasks as typeof old,...(framing?.fromFraming?{center:true}:{})}));
     setAfterCompletion(old=>({...old,...saved.afterCompletion as typeof old}));
     setFlip(old=>({...old,...saved.flip as typeof old}));
     setFlipEnabled(saved.flipEnabled===true);
@@ -417,6 +425,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
   };
   const selectedCamera=cameras.find(device=>String(device.DeviceNumber)===camera);
   const deviceName=selectedCamera?.DeviceName;
+  const referenceCameraUnavailable=referenceImage!==null&&(referenceImage.server_id!==+server||!cameras.some(item=>item.DeviceNumber===referenceImage.camera)||+camera!==referenceImage.camera);
   const tethered=!!selectedCamera?.DSLR;
   const canSetTemperature=selectedCamera?.CanSetTemperature===true;
   const canSwitchCooler=selectedCamera?.CanSwitchCooler===true;
@@ -458,18 +467,23 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
   const visible=view==='Exposure'?images.filter(item=>item.metadata.IMAGETYP==='Light')
     :view==='Offset'?images.filter(item=>item.metadata.OBJECT==='Offset calibration')
     :view==='Calibration Frames'?images.filter(item=>['Dark','Bias','Flat','Dark flat'].includes(String(item.metadata.IMAGETYP))):images;
+  const activeTest=view==='Exposure'?jobs.find(item=>item.mode==='preview'&&item.target==='Exposure measurement'&&!terminal.includes(item.state)):undefined;
+  const testExposure=jobs.find(item=>item.id===testJob)??activeTest;
+  useEffect(()=>{
+    if(!testJob&&!analyzing&&activeTest)setTestJob(activeTest.id);
+  },[testJob,analyzing,activeTest?.id]);
   useEffect(()=>{
     if(!testJob)return;
     const job=jobs.find(item=>item.id===testJob);
     if(job?.state==='FAILED'||job?.state==='ABORTED'){setError(job.detail||'Test exposure stopped.');setTestJob('');return}
     if(job?.state!=='COMPLETED')return;
-    setTestJob('');
+    setAnalyzing(true);setTestJob('');
     void api<Image[]>('/api/quick-preview').then(frames=>{
       const frame=frames.find(item=>item.job_id===job.id);
       if(!frame)throw new Error('Test exposure expired. Take a new test exposure.');
       setTemporary(frame);
       return api<NonNullable<typeof estimate>>(`/api/quick-preview/${job.id}/1/single-frame-exposure`);
-    }).then(setEstimate).catch(e=>setError(e.message));
+    }).then(setEstimate).catch(e=>setError(e.message)).finally(()=>setAnalyzing(false));
   },[api,jobs,testJob]);
 
   const selected=selection?visible.find(item=>item.job_id===selection.job_id&&item.sequence===selection.sequence):undefined;
@@ -485,7 +499,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
   const polarBaseline=polarJob?{...JSON.parse(polarJob.detail!),camera:polarJob.camera,server_id:polarJob.server_id} as Baseline:null;
   const summary = view === 'Dashboard';
   const queueJobs=jobs.filter(job=>polar?job.mode==='polar':view==='Imaging'?job.mode==='preview':
-    planning||view==='AutoRun'?workspaceJobs([job],view).length>0:!['polar','preview'].includes(job.mode||''));
+    view==='Exposure'?job.mode==='preview'&&job.target==='Exposure measurement':planning||view==='AutoRun'?workspaceJobs([job],view).length>0:!['polar','preview'].includes(job.mode||''));
   const deleteFinished=canOperate&&<button type="button" className="danger" disabled={pending} onClick={()=>{
     if(confirm('Remove all completed, failed and aborted jobs from every acquisition queue? Saved images are kept.'))
       void act(()=>api('/api/acquisition/finished',{method:'DELETE'}));
@@ -509,6 +523,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
         {editing ? <form onSubmit={event => {
           event.preventDefault();
           void act(async () => {
+            if(view==='Calibration Frames'&&referenceCameraUnavailable)throw new Error('Connect and assign the camera used for the selected reference frame.');
             if((planning||view==='AutoRun')&&startGuiding&&(!rig.slots.guide||!rig.slots.mount)){
               alert('Guiding is not configured for this plan. Assign a guide camera in Profile management.');
               throw new Error('Assign a guide camera before starting the plan.');
@@ -518,7 +533,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
             const refocus=['Imaging','AutoRun','Session Planner'].includes(view)&&groups.some(group=>group.frame==='Light')
               ? acquisitionRefocus(view==='Imaging',+camera,rig.slots.eaf):null;
             const plan={
-            refocus,filterwheel:wheel?.DeviceNumber??null,
+            refocus,filterwheel:wheel?.DeviceNumber??null,focus_focuser:rig.slots.eaf?+rig.slots.eaf:null,
             ...((polar||planning)?{mount:{...mountRequest(mount),solve_focal_mm:planning?framing?.focalLength:undefined}}:{}),
             ...(polar?{polar:{degrees:+rotationStep,direction:+rotationDirection}}:{}),
             ...(planning?{pointings:framing?.panels.map(({ra,dec})=>({ra,dec})),after_completion:{...afterCompletion,cooler_off:canSwitchCooler&&afterCompletion.cooler_off},workspace:'planner',
@@ -533,7 +548,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
             rotator:rotatorFor(rig,camera)&&!polar?+rotatorFor(rig,camera):null,
             start: view!=='Imaging'&&start ? new Date(start).toISOString() : null,
             acknowledge_unmonitored_schedule: unmonitored,
-            groups: groups.map(group => ({...group, filter_slot:group.filter_slot==null||group.filter_slot===''?null:+group.filter_slot, seconds: Number(group.seconds), count: view==='Imaging'?1:Number(group.count),
+            groups: groups.map(group => ({...group, flat_reference:group.auto_flat?group.flat_reference:null, filter_slot:group.filter_slot==null||group.filter_slot===''?null:+group.filter_slot, seconds: Number(group.seconds), count: view==='Imaging'?1:Number(group.count),
               gain: group.gain === '' || (tethered&&!iso.includes(+group.gain)) ? null : Number(group.gain), offset: tethered||group.offset === '' ? null : Number(group.offset),
               binning: tethered||group.binning === '' ? null : Number(group.binning),
               temperature: !canSetTemperature||group.temperature === '' ? null : Number(group.temperature),
@@ -541,11 +556,11 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
             };
             if(view==='Exposure') {
               const result=await api<{id:string}>('/api/acquisition',json({...plan,start:null,groups:[{...plan.groups[0],frame:'Light',count:1}]}));
-              setEstimate(null);
+              setEstimate(null);setTemporary(null);
               setTestJob(result.id);
             } else if(parallel&&slotNumbers.length>1) {
               const plans=slotNumbers.map((number,index)=>({...plan,camera:number,refocus:index===0?plan.refocus:null,rotator:rotatorFor(rig,number)?+rotatorFor(rig,number):null,
-                groups:index===0?plan.groups:plan.groups.map(group=>({...group,gain:null,offset:null,temperature:view==='Calibration Frames'&&cameras.some(device=>device.DeviceNumber===number&&device.CanSetTemperature)?group.temperature:null}))}));
+                groups:index===0?plan.groups:plan.groups.map(group=>({...group,flat_reference:null,gain:null,offset:null,temperature:view==='Calibration Frames'&&cameras.some(device=>device.DeviceNumber===number&&device.CanSetTemperature)?group.temperature:null}))}));
               try{await api('/api/acquisition/parallel',json({plans}))}
               catch(error){
                 if(planning&&String(error).includes('Plan pointing mismatch.')&&confirm(String(error)+'\n\nIf you have verified the actual camera framing, press OK to image at the current position.')){
@@ -567,7 +582,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
             }
           });
         }}>
-          {rig.side&&<label>Camera<select required value={parallel?'sbs':camera} onChange={e=>setCamera(e.target.value)}>
+          {rig.side&&<label>Camera<select required value={parallel?'sbs':camera} onChange={e=>{setCamera(e.target.value);setReferenceImage(null);setReference(null)}}>
             {canBatch&&<option value="sbs">Side by Side · all assigned cameras</option>}
             <option value="">Select a connected camera</option>{cameras.map(c=><option key={c.DeviceNumber} value={c.DeviceNumber}>{cameraName(rig,c)}</option>)}
           </select></label>}
@@ -584,7 +599,7 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
               <div><dt>Pointings</dt><dd>{framing.panels.length}</dd></div></dl>
               <SkyThumbnail ra={framing.ra} dec={framing.dec} label="Planned field"/>
             </>:<p>Import a framing to set the object, coordinates and angle.</p>}
-            <p className="muted">Each pointing slews, takes and solves a short exposure, and verifies centering before the exposure groups start.</p>
+            <p className="muted">{preTasks.center?'The plan slews to the imported coordinates and verifies centering before starting exposures.':'GoTo and Center is off. The mount must already be pointed at the planned coordinates.'}</p>
           </>}
           {!polar&&!grouped&&groups.map((group, index) => {
             function assign<K extends keyof Group>(key: K, value: Group[K]) {
@@ -607,21 +622,25 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
               {groups.length > 1 && <button type="button" className="secondary" onClick={() => updateGroups(groups.filter((_, i) => i !== index))}>Remove group</button>}
             </fieldset>;
           })}
-          {view==='Calibration Frames'&&<label>Match a light or flat from the gallery<select defaultValue="" onChange={e=>{
-            const source=images.find(item=>item.job_id+'/'+item.sequence===e.target.value);
+          {view==='Calibration Frames'&&<><label>Match a light or flat from the gallery<select value={referenceImage?imageKey(referenceImage):''} onChange={e=>{
+            const source=images.find(item=>imageKey(item)===e.target.value);
+            setReferenceImage(source??null);
             if(!source){setReference(null);return}
-            if(source.server_id!==+server||!cameras.some(item=>item.DeviceNumber===source.camera)){
-              setError('Connect and assign the camera used for this source frame.');e.target.value='';setReference(null);return;
-            }
             setCamera(String(source.camera));
             const m=source.metadata;
-            setReference({...newGroup(m.IMAGETYP==='Flat'?'Dark flat':'Dark'),
+            setReference({...newGroup(m.IMAGETYP==='Flat'?'Dark flat':'Dark'),flat_reference:m.IMAGETYP==='Light'?imageKey(source):undefined,
               seconds:String(m.EXPTIME),temperature:String(m['SET-TEMP']??m['CCD-TEMP']??''),
               gain:String(m.GAIN??''),offset:String(m.OFFSET??''),binning:String(m.XBINNING??1)});
             setError('');
-          }}><option value="">Select a reference frame</option>{images.filter(item=>['Light','Flat'].includes(String(item.metadata.IMAGETYP))).map(item=>
-            <option key={item.job_id+'/'+item.sequence} value={item.job_id+'/'+item.sequence}>{item.metadata.OBJECT} · {item.metadata.IMAGETYP} · {item.metadata.EXPTIME} s · {item.metadata['DATE-OBS']}</option>)}</select></label>}
-          {grouped&&<GroupTable groups={groups} update={updateGroups} lightOnly={lightOnly} iso={tethered?iso:undefined} canSetTemperature={canSetTemperature} calibration={view==='Calibration Frames'} reference={reference} filters={filters}
+          }}><option value="">Select a reference frame</option>{referenceImage&&!images.some(item=>imageKey(item)===imageKey(referenceImage))&&
+            <option value={imageKey(referenceImage)}>{referenceImage.metadata.OBJECT} · {referenceImage.metadata.IMAGETYP} · {referenceImage.metadata.FILTER||'Filter unknown'} · {referenceImage.metadata.EXPTIME} s</option>}
+            {images.filter(item=>['Light','Flat'].includes(String(item.metadata.IMAGETYP))).map(item=>
+            <option key={imageKey(item)} value={imageKey(item)}>{item.metadata.OBJECT} · {item.metadata.IMAGETYP} · {item.metadata.FILTER||'Filter unknown'} · {item.metadata.EXPTIME} s · {item.metadata['DATE-OBS']}</option>)}</select></label>
+            {referenceImage&&<p role="status">Reference loaded from {referenceImage.metadata.INSTRUME}. Review the matched settings and add the exposure group.</p>}
+            {referenceFilter&&<p role="status">{referenceFilterSlot!==''?'Matched filter: '+referenceFilter:wheel?'Reference filter '+referenceFilter+' has no unique matching wheel slot. Select the correct filter manually.':'Reference filter: '+referenceFilter+'. If using a manual filter, match it before capturing.'}</p>}
+            {referenceImage&&referenceCameraUnavailable&&<div className="error-box" role="alert">Camera unavailable: {referenceImage.metadata.INSTRUME}. Connect and assign this camera in Profile management before starting calibration acquisition.</div>}</>}
+          {view==='Calibration Frames'&&camera&&server&&<FlatSettings key={server+'/'+camera} api={api} server={String(server)} camera={camera} canOperate={canOperate}/>}
+          {grouped&&<GroupTable groups={groups} update={updateGroups} lightOnly={lightOnly} iso={tethered?iso:undefined} canSetTemperature={canSetTemperature||!!(referenceImage&&referenceCameraUnavailable&&view==='Calibration Frames'&&reference?.temperature!=='')} calibration={view==='Calibration Frames'} reference={matchedReference} filters={filters}
             template={{...newGroup(view==='Calibration Frames'?'Dark':'Light'),gain:defaultGain,offset:defaultOffset,binning:defaultBinning,temperature:defaultTemperature}}/>}
           {hasLegacyFrames&&<p role="status">Quick Run captures Light frames only. Edit or delete saved calibration groups before starting.</p>}
           {!polar&&!['Exposure','Offset','Imaging'].includes(view)&&<label>Optional start time (browser local time)<input type="datetime-local" value={start} onChange={e => setStart(e.target.value)}/></label>}
@@ -669,7 +688,12 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
           {view==='Imaging'&&<p>Preview frames stay in memory and are excluded from the Image Gallery.</p>}
           {planning&&<><button type="button" className="secondary" disabled={!canOperate||pending||!localStorage.getItem('astroapp.profile.id')} onClick={()=>void act(savePlanner)}>Save planner settings to profile</button>
             {plannerNotice&&<p role="status">{plannerNotice}</p>}</>}
-          <button disabled={pending || hasLegacyFrames || (grouped&&!groups.length) || !deviceName || !canOperate || ((planning||polar)&&(!ready)) || (planning&&!framing)}>{view==='Imaging'?'Take preview':view==='Exposure'?'Capture and estimate':polar?'Start three-point alignment':start?'Schedule acquisition':planning?'Start now':'Start Acquisition'}</button>
+          {view==='Exposure'&&(testJob||analyzing)&&<p role="status">{analyzing?'Analyzing test exposure…':
+            testExposure?.state==='EXPOSING'&&testExposure.exposure_ends? 'Test exposure · '+Math.max(0,Math.ceil(testExposure.exposure_ends-now/1000))+' s remaining':
+            testExposure?.state==='SCHEDULED'||!testExposure?'Test exposure queued. Waiting for the camera…':
+            'Test exposure · '+testExposure.state.toLowerCase().replaceAll('_',' ')}</p>}
+          {view==='Exposure'&&testJob&&<button type="button" className="secondary" onClick={()=>void act(()=>api('/api/acquisition/'+testJob+'/cancel',json({})))}>Cancel test exposure</button>}
+          <button disabled={pending || view==='Exposure'&&(!!testJob||!!activeTest||analyzing) || hasLegacyFrames || (view==='Calibration Frames'&&referenceCameraUnavailable) || (grouped&&!groups.length) || !deviceName || !canOperate || ((planning||polar)&&(!ready)) || (planning&&!framing)}>{view==='Imaging'?'Take preview':view==='Exposure'?'Capture and estimate':polar?'Start three-point alignment':start?'Schedule acquisition':planning?'Start now':'Start Acquisition'}</button>
           {view==='Imaging'&&<button type="submit" value="loop" disabled={pending||!deviceName||!canOperate}>Loop preview</button>}
         </form> : jobs.length ? jobs.slice(0, 10).map(job => <div className="list-row" key={job.id}><span>{job.target} · {job.state.toLowerCase()} · {job.completed}/{job.total}</span>
           {canOperate&&removable.includes(job.state)&&<button className="danger" onClick={()=>{if(confirm('Remove this activity from history? Saved images are kept.'))void act(()=>api('/api/acquisition/'+job.id,{method:'DELETE'}))}}>Delete</button>}</div>) : <p>No acquisition history.</p>}
@@ -734,7 +758,8 @@ export function Acquisition({view, servers, equipment, api, canOperate, visible:
         {planning&&job.detail?.includes("Plan pointing mismatch.")&&<button className="secondary" type="button" onClick={onCorrectPlan}>Update plan</button>}
         {job.mode!=='polar'&&job.mode!=='preview'&&<><a href={`/api/acquisition/${job.id}/report?format=csv`}>CSV</a><a href={`/api/acquisition/${job.id}/report`}>JSON</a></>}
         {canOperate&&removable.includes(job.state)&&<button className="danger" onClick={()=>{if(confirm('Remove this activity? Saved FITS files are kept.'))void act(()=>api('/api/acquisition/'+job.id,{method:'DELETE'}))}}>Delete</button>}
-        {canOperate && !terminal.includes(job.state) && <div className="row"><button disabled={pending} className="secondary" hidden={job.mode==='polar'||job.mode==='preview'||job.parallel||job.state==='FINISHING'||job.state==='MERIDIAN_FLIP'} onClick={() =>
+        {canOperate&&['WAITING_COVER','WAITING_LIGHT'].includes(job.state)&&<button type="button" disabled={pending} onClick={()=>void act(()=>api('/api/acquisition/'+job.id+'/covered',json({})))}>{job.state==='WAITING_COVER'?'Panel off and telescope covered':'Illumination restored'}</button>}
+        {canOperate && !terminal.includes(job.state) && <div className="row"><button disabled={pending} className="secondary" hidden={job.state.startsWith('WAITING_')||job.mode==='polar'||job.mode==='preview'||job.parallel||job.state==='FINISHING'||job.state==='MERIDIAN_FLIP'} onClick={() =>
           void act(() => api(`/api/acquisition/${job.id}/${job.state==='PAUSED'?'resume':'pause'}`,json({})))}>
           {job.state==='PAUSED'?'Resume':'Pause after current frame'}</button><button disabled={pending} className="danger" onClick={() => void act(() => api(`/api/acquisition/${job.id}/cancel`, json({})))}>Cancel job</button></div>}
       </div>)}

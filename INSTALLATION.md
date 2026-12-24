@@ -45,6 +45,26 @@ sudo ASTROAPP_INSTALL_GPS=1 bash ./install.sh
 
 If you already manage the same localhost INDI service and its drivers, `ASTROAPP_INSTALL_LOCAL_DRIVERS=0` skips AstroApp's managed driver setup. An idle external INDI service must use the local endpoint expected by the app. Drivers without camera hardware, incompatible glibc packages and an already occupied INDI port each require separate diagnosis. On releases without the complete package set, use compatible upstream builds or select a supported Ubuntu release rather than forcing packages from another Ubuntu suite. [INDI Ubuntu packages](https://indilib.org/download/ubuntu.html)
 
+## Installation permissions
+
+Run the installer in an interactive terminal. Root access is needed for packages, service accounts, NGINX, systemd and device rules. Without it, installation stops. AstroApp itself runs under the unprivileged `astroapp` account.
+
+The installer asks you to allow or deny each optional permission.
+
+| Permission | If denied |
+| --- | --- |
+| Local INDI drivers and hardware access | The bundled local equipment service cannot connect cameras, mounts or accessories. |
+| Prepare selected capture folders | AstroApp cannot change permissions on a custom folder. Folders already writable by `astroapp` remain usable. |
+| USB automount and safe eject | USB drives need manual mounting and unmounting. The in-app eject button fails. A manually mounted drive can be used if `astroapp` can write to it. |
+| Server shutdown and restart | In-app power actions and a plan's shutdown task fail. Use Ubuntu's system controls. |
+| Wi-Fi and hotspot service | In-app network switching and automatic hotspot are unavailable. Ubuntu's existing network connection continues to work. |
+
+Choices are stored in `/etc/astroapp/install-permissions.conf` and reused on updates. Edit the file as root and rerun the installer to change them. Removing an automount rule does not unmount a drive already in use. Denying a service on a previously configured system does not remove all operating-system packages or other independently configured permissions.
+
+For unattended installation, explicitly set all five choices to `1` (allow) or `0` (deny) through `ASTROAPP_INSTALL_LOCAL_DRIVERS`, `ASTROAPP_PERMISSION_STORAGE`, `ASTROAPP_PERMISSION_USB`, `ASTROAPP_PERMISSION_POWER` and `ASTROAPP_INSTALL_NETWORK`. First-time administrator setup still requires an interactive terminal. Device access also depends on the installed driver's own USB rules and the permissions of its serial or USB device.
+
+AstroApp is distributed as a Git checkout and installer. It does not currently provide a signed APT repository or .deb package, so `apt update` updates Ubuntu dependencies but does not update AstroApp. To update the application from a checkout, run `git pull --ff-only` followed by `sudo bash ./update.sh`. The update script backs up the database and settings before installation.
+
 ## 3. Open the WebApp
 
 1. On a client connected to the same LAN, open the printed HTTP URL, such as `http://SERVER-IP/`.
@@ -73,6 +93,35 @@ ls -l /dev/serial/by-id /dev/serial/by-path
 6. Confirm mount clearance, firmware travel limits, tracking and pier-side reporting before commanding motion. Set up guiding using a separate camera and verify a calibration. Start with a short attended plan and test cancellation. Repeat with all cameras before leaving a Side by Side plan unattended.
 
 For detailed operating steps use [Help or the operator manual](frontend/src/manual.md).
+
+## Wi-Fi, hotspot and changing networks
+
+The installer adds NetworkManager and the `astroapp-network` service. On Ubuntu Server, NetworkManager controls Wi-Fi only, so a wired connection keeps its existing settings. Use `ASTROAPP_INSTALL_NETWORK=0` to skip this part.
+
+If you joined Wi-Fi while installing Ubuntu, netplan controls the adapter. The installer skips this part while Wi-Fi is the only connection, because the change could cut your access. Connect a network cable, run the installer again, then hand Wi-Fi to NetworkManager by adding one line under `wifis:` in the file in `/etc/netplan/`:
+
+```yaml
+network:
+  version: 2
+  wifis:
+    renderer: NetworkManager
+    wlan0:            # keep your existing adapter name and settings
+      dhcp4: true
+```
+
+Run `sudo netplan try`. It restores the old settings unless you confirm within two minutes.
+
+Before relying on the hotspot in the field, test it at home: open **Settings → Network → Start hotspot now**, join it from your phone and open `http://10.42.0.1/`. The Wi-Fi adapter must support access point mode. If a firewall such as UFW is enabled, allow DHCP, DNS and HTTP on the Wi-Fi adapter.
+
+Check the service with `sudo journalctl -u astroapp-network -n 50`.
+
+## Automatic backups, certificates and remote access
+
+The installer adds two timers. `astroapp-backup.timer` saves the database and settings to `/var/backups/astroapp` every day at noon and keeps 14 copies. `astroapp-certificate.timer` renews the HTTPS certificate 45 days before it expires. Check them with `systemctl list-timers 'astroapp*'`. Backups contain private keys and are readable by root only. Images are not included.
+
+Phone alerts use a private ntfy server on port 2586 that needs no internet after installation. The installer adds it from the official ntfy package repository. To add or repair it alone, run `sudo bash ./install-alerts.sh`. To leave it out, install with `sudo env ASTROAPP_INSTALL_ALERTS=0 bash ./install.sh`. Its settings are in `/etc/astroapp/alerts.yml`. Do not forward this port on your router.
+
+For private access from anywhere, install Tailscale with `sudo bash ./install-vpn.sh`, then open **Settings → Remote access**. To include it during installation, use `sudo env ASTROAPP_INSTALL_VPN=1 bash ./install.sh`.
 
 ## Optional offline N.I.N.A. sky cache
 
@@ -111,7 +160,7 @@ git pull
 sudo bash ./update.sh
 ```
 
-Create a database backup in a path that does not already exist. Back up configuration, private TLS material if needed, and image roots separately using your usual backup tool.
+Create an extra backup of the database and settings in a path that does not already exist. Back up image folders separately.
 
 ```bash
 sudo bash ./backup.sh /var/tmp/astroapp-backup.tar.gz

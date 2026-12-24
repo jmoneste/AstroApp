@@ -1,6 +1,7 @@
 import logging
 import asyncio
 import stat
+import sqlite3
 import os
 import platform
 import shutil
@@ -28,6 +29,7 @@ async def lifespan(app: FastAPI):
         backfill_verified_optics()
         worker = asyncio.create_task(acquisition.coordinator.run())
         hardware = asyncio.create_task(local_indi.run())
+        upkeep = asyncio.create_task(automation.run())
         async def discover_serial():
             async with acquisition.coordinator.controls:
                 try:
@@ -43,6 +45,9 @@ async def lifespan(app: FastAPI):
                 discovery.cancel()
                 with suppress(asyncio.CancelledError):
                     await discovery
+            upkeep.cancel()
+            with suppress(asyncio.CancelledError):
+                await upkeep
             worker.cancel()
             await video.shutdown()
             await focus.shutdown()
@@ -60,7 +65,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="AstroApp", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
-from . import profiles, polar_refinement, guiding, focus, diagnostic_trace, capture_files, dslr, forecast, comets, video
+from . import profiles, polar_refinement, guiding, focus, diagnostic_trace, capture_files, dslr, forecast, comets, video, network, automation
 app.include_router(profiles.router)
 app.include_router(diagnostic_trace.router)
 app.include_router(guiding.router)
@@ -73,6 +78,8 @@ app.include_router(comets.router)
 app.include_router(video.router)
 app.include_router(astronomy.router)
 app.include_router(catalog.router)
+app.include_router(network.router)
+app.include_router(automation.router)
 
 
 @app.middleware("http")
@@ -135,6 +142,29 @@ def set_session_cookie(response, request, token):
 def bypass_login(response: Response, request: Request):
     set_session_cookie(response, request, security.create_session(bypass=True))
     return {"ok": True}
+
+
+class ServerPowerRequest(BaseModel):
+    action: Literal["poweroff", "reboot"]
+    confirmed: bool
+
+
+@app.post("/api/settings/server-power", dependencies=[Depends(diagnostic_trace.administrator)])
+async def server_power(body: ServerPowerRequest):
+    if not body.confirmed:
+        raise HTTPException(400, "Confirm the server power action first")
+    async with acquisition.coordinator.controls:
+        if acquisition.usb_transfer.get("state") in {"moving", "cancelling"}:
+            raise HTTPException(409, "Wait for the file transfer to finish or cancel it first")
+        if acquisition.coordinator.powering_off:
+            raise HTTPException(409, "A server power action is already in progress")
+        acquisition.coordinator.powering_off = True
+        try:
+            await acquisition.poweroff_service(action=body.action)
+        except (OSError, ValueError) as exc:
+            acquisition.coordinator.powering_off = False
+            raise HTTPException(503, str(exc)) from exc
+    return {"requested": body.action}
 
 
 class LoginBypass(BaseModel):
@@ -249,6 +279,8 @@ class Equipment(BaseModel):
 def equipment_properties(item):
     import json
     properties = dict(item.properties)
+    if "narrowband" in properties and not isinstance(properties["narrowband"], bool):
+        raise HTTPException(422, "Narrowband must be true or false")
     if "antidew" in properties and not isinstance(properties["antidew"], bool):
         raise HTTPException(422, "Anti-dew capability must be true or false")
     for key in ("aperture_mm","focal_length_mm","pixel_um","sensor_width_mm","sensor_height_mm","multiplier"):
@@ -283,9 +315,13 @@ def equipment(_=Depends(security.require_session)):
 
 @app.post("/api/equipment", status_code=201)
 def add_equipment(item: Equipment, _=Depends(security.require_session)):
-    with connection() as db:
-        cursor = db.execute("INSERT INTO equipment(category,manufacturer,model,properties) VALUES(?,?,?,?)", (item.category, item.manufacturer, item.model, equipment_properties(item)))
-        return {"id": cursor.lastrowid}
+    try:
+        with connection() as db:
+            cursor = db.execute("INSERT INTO equipment(category,manufacturer,model,properties) VALUES(?,?,?,?)", (item.category.strip(), item.manufacturer.strip(), item.model.strip(), equipment_properties(item)))
+            return {"id": cursor.lastrowid}
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(409, "This equipment model already exists in the database") from exc
+
 
 
 @app.post("/api/equipment/import-initial", status_code=201)
@@ -295,19 +331,23 @@ def import_initial_inventory(_=Depends(security.require_session)):
     with connection() as db:
         if db.execute("SELECT 1 FROM app_metadata WHERE key='initial_inventory_imported'").fetchone():
             raise HTTPException(409, "Initial inventory has already been imported")
-        db.executemany("INSERT INTO equipment(category,manufacturer,model,properties) VALUES(?,?,?,?)",
+        inserted = db.executemany("INSERT OR IGNORE INTO equipment(category,manufacturer,model,properties) VALUES(?,?,?,?)",
                        [(*item,json.dumps(verified_optics(item[1],item[2]))) for item in ITEMS])
         db.execute("INSERT INTO app_metadata(key,value) VALUES('initial_inventory_imported','1')")
-    return {"imported": len(ITEMS)}
+    return {"imported": inserted.rowcount}
 
 
 @app.put("/api/equipment/{item_id}")
 def update_equipment(item_id: int, item: Equipment, _=Depends(security.require_session)):
-    with connection() as db:
-        result = db.execute("UPDATE equipment SET category=?, manufacturer=?, model=?, properties=? WHERE id=?", (item.category, item.manufacturer, item.model, equipment_properties(item), item_id))
-        if not result.rowcount:
-            raise HTTPException(404, "Equipment not found")
+    try:
+        with connection() as db:
+            result = db.execute("UPDATE equipment SET category=?, manufacturer=?, model=?, properties=? WHERE id=?", (item.category.strip(), item.manufacturer.strip(), item.model.strip(), equipment_properties(item), item_id))
+            if not result.rowcount:
+                raise HTTPException(404, "Equipment not found")
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(409, "This equipment model already exists in the database") from exc
     return {"ok": True}
+
 
 
 @app.delete("/api/equipment/{item_id}")
@@ -473,7 +513,7 @@ READABLE = {
                "cansetccdtemperature", "canswitchcooler", "cfapattern", "auto_white_balance", "antidew", "isochoices", "canabortexposure", "gain", "offset", "binx", "biny", "camerasizex", "camerasizey", "pixelsizex", "pixelsizey"),
     "telescope": ("connected", "rightascension", "declination", "altitude", "azimuth", "tracking", "motioncontrols", "slewing", "atpark", "canpark"),
     "focuser": ("connected", "position", "ismoving", "canstop", "temperature", "absolute", "maxstep", "maxincrement"),
-    "filterwheel": ("connected", "position", "names", "focusoffsets"),
+    "filterwheel": ("connected", "position", "names", "filtersettings"),
     "rotator": ("connected", "position", "ismoving"),
     "dome": ("connected", "azimuth", "shutterstatus", "slewing"),
     "switch": ("connected", "serialport", "powerstatus"),
@@ -524,7 +564,8 @@ def diagnostics(_=Depends(security.require_session)):
         operating_system = platform.freedesktop_os_release()["PRETTY_NAME"]
     except (OSError, KeyError):
         operating_system = platform.system()
-    return {"disk_total": total, "disk_used": used, "disk_free": free,
+    journal = "/var/log/journal" if Path("/var/log/journal").is_dir() else "/run/log/journal"
+    return {"server_logs": journal + " · journalctl -u astroapp", "disk_total": total, "disk_used": used, "disk_free": free,
             "solver_installed": shutil.which("solve-field") is not None, "status": "online",
             "system": operating_system, "architecture": platform.machine(), "version": __version__,
             "database_schema": version, "load_average_1m": os.getloadavg()[0]}

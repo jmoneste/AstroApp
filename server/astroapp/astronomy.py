@@ -541,7 +541,19 @@ def saved_location():
 
 @router.get("/astronomy/location")
 async def gps_location():
-    """Read a fix from a local gpsd receiver."""
+    data = await gps_fix()
+    try:
+        fix = Visibility.model_validate({"ra":0,"dec":0,"latitude":data.get("lat"),
+            "longitude":data.get("lon"), "start":datetime.now(timezone.utc)})
+    except ValueError as exc:
+        raise HTTPException(503, "No GPS fix available from the local gpsd service") from exc
+    altitude = data.get("altMSL") if data.get("mode", 0) >= 3 else None
+    return {"latitude":fix.latitude,"longitude":fix.longitude,
+            "elevation":altitude if isinstance(altitude,(float,int)) and np.isfinite(altitude) else None}
+
+
+async def gps_fix():
+    """Read one position and time report from a local gpsd receiver."""
     writer = None
     try:
         async with asyncio.timeout(3):
@@ -551,11 +563,7 @@ async def gps_location():
             while line := await reader.readline():
                 data = json.loads(line)
                 if isinstance(data,dict) and data.get("class") == "TPV" and data.get("mode", 0) >= 2:
-                    fix = Visibility.model_validate({"ra":0,"dec":0,"latitude":data.get("lat"),
-                        "longitude":data.get("lon"), "start":datetime.now(timezone.utc)})
-                    altitude = data.get("altMSL") if data.get("mode", 0) >= 3 else None
-                    return {"latitude":fix.latitude,"longitude":fix.longitude,
-                            "elevation":altitude if isinstance(altitude,(float,int)) and np.isfinite(altitude) else None}
+                    return data
     except (OSError, ValueError, TimeoutError):
         pass
     finally:

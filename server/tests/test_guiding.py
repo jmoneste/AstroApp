@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import numpy as np
 import pytest
@@ -71,6 +72,7 @@ def test_server_guider_calibrates_and_corrects_a_simulated_mount(tmp_path, monke
     mount_response=np.array([[5.,-2.],[2.,5.]])
     calls=[]
     clouds=False
+    timed_out=False
     profile=guiding.GuideProfile(name="Sim",camera=2,mount=4,focal_length=200,calibration_ms=800,
                                  calibration_steps=5,frame_delay=0,exposure=.05,settle_seconds=1)
     with connection() as db:
@@ -100,6 +102,10 @@ def test_server_guider_calibrates_and_corrects_a_simulated_mount(tmp_path, monke
         return round(seconds*1000)
 
     async def expose(*args):
+        nonlocal timed_out
+        if timed_out:
+            timed_out = False
+            raise guiding.GuideExposureTimeout("Missing guide frame")
         pixels=np.full(x.shape,100.)
         for center in ([] if clouds else origins+xy):
             pixels+=1800*np.exp(-((x-center[0])**2+(y-center[1])**2)/4)
@@ -114,7 +120,7 @@ def test_server_guider_calibrates_and_corrects_a_simulated_mount(tmp_path, monke
         monkeypatch.setattr(guider,name,value)
 
     async def simulate():
-        nonlocal clouds
+        nonlocal clouds, timed_out
         await guider.configure(1,profile,"Calibrating")
         await asyncio.wait_for(guider.task,5)
         assert not guider.error
@@ -132,6 +138,7 @@ def test_server_guider_calibrates_and_corrects_a_simulated_mount(tmp_path, monke
                 await asyncio.sleep(.01)
             assert np.linalg.norm(xy)<1
             assert any(row["ra_ms"] for row in guider.history)
+            timed_out=True
             clouds=True
             for _ in range(100):
                 if guider.tracking_only:
@@ -146,10 +153,11 @@ def test_server_guider_calibrates_and_corrects_a_simulated_mount(tmp_path, monke
                     break
                 await asyncio.sleep(.02)
             assert not guider.tracking_only and guider.alive
+            assert guider.no_stars_since is None
             from astroapp.guide_logs import inspect, export
             report=inspect(guider.session_id)
             assert report["dropped"] >= 1
-            assert {"star_loss","reacquired"} <= {event["event"] for event in report["events"]}
+            assert {"star_loss","guide_timeout","reacquired"} <= {event["event"] for event in report["events"]}
             log=export(guider.session_id).body.decode()
             assert "Guiding Begins at" in log and ",DROP," in log and "Guiding Ends at" in log
         finally:
@@ -384,7 +392,8 @@ def test_restart_guider_never_automatically_calibrates(monkeypatch):
     assert actions == ["Guiding"]
 
 
-def test_cloud_home_waits_for_acquisition_and_records_warning(tmp_path, monkeypatch):
+@pytest.mark.parametrize("action", ["home", "park"])
+def test_cloud_home_waits_for_acquisition_and_records_warning(tmp_path, monkeypatch, action):
     from astroapp.database import migrate, connection
     monkeypatch.setenv("ASTROAPP_DB", str(tmp_path/"cloud.sqlite"))
     migrate()
@@ -394,14 +403,19 @@ def test_cloud_home_waits_for_acquisition_and_records_warning(tmp_path, monkeypa
     commands = []
     async def put(url, path, **params):
         commands.append(path.split("/")[-1])
-    async def get(*args):
-        return True
+    async def get(url, path):
+        if path.endswith("atpark"):
+            return "park" in commands
+        return path.endswith("tracking")
     monkeypatch.setattr(guiding.local_indi, "put", put)
     monkeypatch.setattr(guiding.local_indi, "get", get)
     async def simulate():
         stop = asyncio.Event()
         coordinator.active["job"] = (None, None, stop, None)
-        coordinator.request_cloud_home(2, None, "No guide stars visible for 60 minutes.")
+        with connection() as db:
+            plan = json.dumps({"mount":{"number":2},"after_completion":{"mount":action}})
+            db.execute("INSERT INTO acquisition_jobs VALUES('job',1,0,'fixture','Test',?,0,'EXPOSING',NULL,NULL,0)", (plan,))
+        coordinator.request_cloud_home(2, None, "No guide stars visible for 30 minutes.")
         assert stop.is_set()
         await asyncio.sleep(.01)
         assert not commands
@@ -410,8 +424,8 @@ def test_cloud_home_waits_for_acquisition_and_records_warning(tmp_path, monkeypa
             if not coordinator.cloud_home_pending:
                 break
             await asyncio.sleep(.02)
-        assert commands == ["gohome", "tracking"]
-        assert "Mount reached home" in guide.error
+        assert commands == (["park"] if action == "park" else ["gohome", "tracking"])
+        assert ("Mount parked" if action == "park" else "Mount reached home") in guide.error
         assert not coordinator.cloud_home_pending
     asyncio.run(simulate())
 
@@ -496,3 +510,66 @@ def test_dec_flip_profile_setting_is_persistent_and_only_applies_on_other_pier(t
     assert guide.saved_matrix()==pytest.approx(np.array([[-10,0],[0,20]]))
     guide.context=context
     assert guide.saved_matrix()==pytest.approx(np.array([[10,0],[0,20]]))
+
+
+@pytest.mark.parametrize("rotated",[False,True])
+def test_live_calibration_check_detects_rotated_oag(monkeypatch,rotated):
+    guide=guiding.Guider()
+    guide.profile=guiding.GuideProfile(name="OAG",camera=1,mount=2,focal_length=450)
+    guide.matrix=np.array([[0,-2.8],[2.7,0]])
+    actual=np.array([[-2.8,-.14],[-.5,-2.2]]) if rotated else guide.matrix
+    original=[{"x":60.+i*35,"y":65.+i*27,"snr":40.,"hfd":3.} for i in range(4)]
+    guide.star_set=guiding.GuideStarSet(original)
+    position=np.zeros(2)
+    pulses=[]
+    async def pulse(axis,seconds):
+        pulses.append((axis,seconds))
+        position[:]+=actual[:,axis]*seconds
+        return round(seconds*1000)
+    async def measure():
+        return [dict(star,x=star["x"]+position[0],y=star["y"]+position[1]) for star in original]
+    monkeypatch.setattr(guide,"pulse",pulse)
+    if rotated:
+        with pytest.raises(ValueError,match="does not match RA response"):
+            asyncio.run(guide.verify_calibration(measure,np.zeros(2)))
+        assert not guide.calibration_verified
+        assert len(pulses)==2
+    else:
+        asyncio.run(guide.verify_calibration(measure,np.zeros(2)))
+        assert guide.calibration_verified
+        assert len(pulses)==4
+    assert np.linalg.norm(position)<.005
+
+
+def test_runaway_guiding_stops_before_another_pulse(monkeypatch):
+    guide=guiding.Guider()
+    guide.profile=guiding.GuideProfile(name="Watchdog",camera=1,mount=2,focal_length=450)
+    guide.matrix=np.eye(2)*3
+    guide.scale=2
+    pulses=[]
+    async def pulse(axis,seconds):
+        pulses.append(seconds)
+        return round(seconds*1000)
+    monkeypatch.setattr(guide,"pulse",pulse)
+    for n in range(3):
+        asyncio.run(guide.correct(np.array([6.+n,0.]),1.+n,50))
+    with pytest.raises(ValueError,match="increased the error"):
+        asyncio.run(guide.correct(np.array([9.,0.]),4.,50))
+    assert len(pulses)==6
+
+
+def test_guide_loss_stops_at_thirty_minutes(monkeypatch):
+    guide = guiding.Guider()
+    guide.profile = guiding.GuideProfile(name="Test", camera=8, mount=2, focal_length=450)
+    guide.session_id = 68
+    events = []
+    actions = []
+    monkeypatch.setattr(guide, "log_event", lambda event, detail: events.append(event))
+    monkeypatch.setattr(guiding.acquisition.coordinator, "request_cloud_home", lambda *args: actions.append(args))
+    assert not guide.missing_stars(100, timeout=True)
+    assert guide.tracking_only
+    assert not guide.missing_stars(1899.99)
+    assert not actions
+    assert guide.missing_stars(1900)
+    assert events == ["star_loss", "cloud_timeout"]
+    assert actions == [(2, 68, guide.error)]

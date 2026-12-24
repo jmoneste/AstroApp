@@ -63,7 +63,56 @@ Choices are stored in `/etc/astroapp/install-permissions.conf` and reused on upd
 
 For unattended installation, explicitly set all five choices to `1` (allow) or `0` (deny) through `ASTROAPP_INSTALL_LOCAL_DRIVERS`, `ASTROAPP_PERMISSION_STORAGE`, `ASTROAPP_PERMISSION_USB`, `ASTROAPP_PERMISSION_POWER` and `ASTROAPP_INSTALL_NETWORK`. First-time administrator setup still requires an interactive terminal. Device access also depends on the installed driver's own USB rules and the permissions of its serial or USB device.
 
-AstroApp is distributed as a Git checkout and installer. It does not currently provide a signed APT repository or .deb package, so `apt update` updates Ubuntu dependencies but does not update AstroApp. To update the application from a checkout, run `git pull --ff-only` followed by `sudo bash ./update.sh`. The update script backs up the database and settings before installation.
+## APT package installation and updates
+
+The repository contains a Debian package builder and a GitHub Actions workflow that publishes a signed APT repository to GitHub Pages whenever a release is published. Before the first publication, the maintainer must create the archive signing key, store its private key and passphrase as GitHub Actions secrets, and set **Settings → Pages → Build and deployment → Source** to **GitHub Actions**. These are one-time repository setup steps. Until the workflow has successfully deployed, use the source checkout instructions above.
+
+### Maintainer: configure and publish the APT repository
+
+Run this on a trusted development computer with GnuPG and GitHub CLI installed. The script creates the public key tracked in the repository and keeps the encrypted private export and passphrase in a mode-0700 directory under your home folder. Keep both private files; do not add them to Git.
+
+The initial RC1 archive key fingerprint is `7E6A08A274506FD45B481C5D68AC92E184991B3D`. The published key and fingerprint should be checked before adding it to a client.
+
+```bash
+bash packaging/create-apt-signing-key.sh
+git add packaging/astroapp-archive-key.asc
+```
+
+Authenticate the GitHub CLI if needed, then upload the protected files as Actions secrets. The command reads them from disk and does not print their contents:
+
+```bash
+gh auth login
+gh secret set ASTROAPP_APT_SIGNING_KEY -R jmoneste/AstroApp \
+  < "$HOME/.local/share/astroapp/apt-signing/private.asc"
+gh secret set ASTROAPP_APT_SIGNING_PASSPHRASE -R jmoneste/AstroApp \
+  < "$HOME/.local/share/astroapp/apt-signing/passphrase"
+```
+
+Commit and push the public key and APT workflow using a GitHub-verified signed commit. In the repository, set Pages to deploy from **GitHub Actions**. Then run **Actions → Publish signed AstroApp APT repository → Run workflow** on `main` for the existing release. Check that the workflow completed and that the site contains `dists/stable/InRelease` before installing from APT. Later published releases trigger the same workflow automatically.
+
+### Install on a new Ubuntu server
+
+After the workflow has published the repository, run:
+
+```bash
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://jmoneste.github.io/AstroApp/astroapp-archive-key.asc \
+  | sudo tee /etc/apt/keyrings/astroapp-archive-key.asc >/dev/null
+gpg --show-keys --with-fingerprint /etc/apt/keyrings/astroapp-archive-key.asc
+echo 'deb [signed-by=/etc/apt/keyrings/astroapp-archive-key.asc] https://jmoneste.github.io/AstroApp stable main' \
+  | sudo tee /etc/apt/sources.list.d/astroapp.list >/dev/null
+sudo apt update
+sudo apt install astroapp
+sudo astroapp-install
+```
+
+The first package install stages the application source and installer. `sudo astroapp-install` then asks which equipment access, storage, USB, power and network permissions to allow, and prompts for first administrator setup. A denied permission leaves the corresponding optional feature unavailable; the permission table above describes each effect.
+
+On a machine already configured with AstroApp, `sudo apt update && sudo apt upgrade` installs a newer `astroapp` package and runs the existing transactional installer using saved permission choices. It preserves `/etc/astroapp`, the database, profiles, image files and prior working release if the new service fails its health check. To upgrade only AstroApp, use `sudo apt install --only-upgrade astroapp`.
+
+Git commit signatures prove who signed source commits. APT verifies the separately signed `InRelease` metadata using the archive public key installed above. Both checks are required for their respective purpose.
+
+If GitHub Pages or the signing-key secrets are unavailable, update from a checkout instead: run `git pull --ff-only`, then `sudo bash ./update.sh`. That script backs up the database and settings before installation.
 
 ## 3. Open the WebApp
 

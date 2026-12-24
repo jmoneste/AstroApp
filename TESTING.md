@@ -45,3 +45,15 @@ Use it on a development computer only. It listens on the same port as the real I
 Use a spare rig or arrange an attended test. Verify the driver, controller limits, permissions and actual hardware position first. With authorization for the specific movement, test discovery, one preview per camera, FITS readback, plate-solving and a short centered plan. Test cancelling an exposure and starting another job with the guide camera. For Side by Side, verify that cameras finish their current exposures before the shared dither and that none resume until the dither reaches its configured outcome.
 
 Record software, simulator and real-hardware results separately. See [validation status](VALIDATION_REPORT.md) for the existing evidence.
+
+## Debian package and APT repository
+
+Build and inspect a local `.deb` without installing it on the development machine:
+
+```bash
+bash packaging/build-deb.sh
+dpkg-deb --info dist-deb/astroapp_*_all.deb
+dpkg-deb --contents dist-deb/astroapp_*_all.deb
+```
+
+The release workflow builds `Packages` indexes for amd64 and arm64, signs both `Release.gpg` and `InRelease`, and deploys the repository to GitHub Pages. `packaging/build-apt-repo.sh` requires the matching archive signing key and passphrase as environment variables; do not place the private key in the repository. Before enabling an APT source on a host, verify that the Pages deployment completed and that `apt update` accepts its signed `InRelease`.

@@ -13,6 +13,8 @@ frontend/*.tsbuildinfo
 /Framing Cache/
 /GUI Example/
 /releases/
+/dist-deb/
+/apt-site/
 .env
 .env.*
 *.sqlite
